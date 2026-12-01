@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Core: creation on Windows reads a directory's current modification time instead of the possibly stale one from the directory listing.
+- Core: creation on Windows reads a directory's current modification time instead of the possibly stale one from the directory listing (#1378).
 
 ## [0.12.0] - 2026-11-25
 

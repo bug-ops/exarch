@@ -146,8 +146,21 @@ impl<'a> FilteredWalker<'a> {
         relative: &Path,
     ) -> Result<Option<WalkItem>> {
         let metadata = entry.metadata().map_err(|e| walk_error(e, entry.path()))?;
+        #[cfg(windows)]
+        let metadata = current_directory_metadata(entry.path(), metadata)?;
         classify(entry.path(), relative, &metadata, self.config)
     }
+}
+
+// NTFS updates the times in a directory listing lazily, so two walks of one
+// tree could disagree.
+#[cfg(windows)]
+fn current_directory_metadata(path: &Path, listed: Metadata) -> Result<Metadata> {
+    if !listed.is_dir() {
+        return Ok(listed);
+    }
+    let current = std::fs::symlink_metadata(path).map_err(|e| source_error(path, e))?;
+    Ok(if current.is_dir() { current } else { listed })
 }
 
 /// The one decision creation takes about a filesystem object, whether the

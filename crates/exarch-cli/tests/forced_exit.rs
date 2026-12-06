@@ -17,6 +17,7 @@ use std::process::Stdio;
 use assert_cmd::cargo::cargo_bin_cmd;
 use tempfile::TempDir;
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod stall_support;
 
 const STALL_ENTRY: usize = 1;

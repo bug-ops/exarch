@@ -46,9 +46,7 @@ fn solid_copy(files: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 fn crc32(data: &[u8]) -> u64 {
-    let mut crc = flate2::Crc::new();
-    crc.update(data);
-    u64::from(crc.sum())
+    u64::from(super::wire::crc32(data))
 }
 
 /// How the callback reads an entry before returning to the decoder.
@@ -127,7 +125,7 @@ fn with_block_crc(bytes: &[u8], block_crc: u64, file_crcs: &[u64]) -> SevenZHead
         file.has_crc = true;
         file.crc = *crc;
     }
-    SevenZHeader::assume_checked(archive)
+    SevenZHeader::assume_checked(archive, std::num::NonZeroU64::MAX)
 }
 
 fn checksum_looking_error() -> Error {

@@ -5,7 +5,7 @@ use std::io;
 
 /// No value exists, so no mark can be held.
 #[derive(Clone, Copy)]
-#[allow(
+#[expect(
     clippy::empty_enums,
     reason = "an alias of `!` makes the callers' match arms unreachable code"
 )]

@@ -47,6 +47,7 @@ use crate::formats::short_name;
 use crate::formats::short_name::AliasedName;
 use crate::formats::short_name::Spelling;
 use crate::security::fs_view::LinkBase;
+use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::MAX_SYMLINK_HOPS;
 use crate::security::fs_view::Occupant;
 use crate::security::fs_view::ParentBlocker;
@@ -70,6 +71,9 @@ pub(crate) enum Refusal {
     NameTooLong(io::Error),
     /// The host ran out of descriptors or memory; says nothing about the path.
     Resource(io::Error),
+    /// The destination itself could not be opened; says nothing about the
+    /// path.
+    Unopenable(io::Error),
     /// A component is an alternate 8.3 spelling of another entry.
     ShortNameAlias(AliasedName),
 }
@@ -79,7 +83,9 @@ impl Refusal {
     pub(crate) fn into_blocker(self) -> ParentBlocker {
         match self {
             Self::Escape => ParentBlocker::Escape,
-            Self::Unresolvable | Self::NameTooLong(_) | Self::Resource(_) => ParentBlocker::Symlink,
+            Self::Unresolvable | Self::NameTooLong(_) | Self::Resource(_) | Self::Unopenable(_) => {
+                ParentBlocker::Symlink
+            }
             Self::ShortNameAlias(alias) => ParentBlocker::ShortNameAlias(alias),
         }
     }
@@ -92,24 +98,35 @@ impl Refusal {
     /// Returns `self` for a verdict on the path.
     pub(crate) fn into_failure(self) -> std::result::Result<ArchiveError, Self> {
         match self {
-            Self::NameTooLong(error) | Self::Resource(error) => Ok(ArchiveError::Io(error)),
+            Self::NameTooLong(error) | Self::Resource(error) | Self::Unopenable(error) => {
+                Ok(ArchiveError::Io(error))
+            }
             other => Err(other),
         }
     }
 
-    /// The error link validation reports for `link`.
-    pub(crate) fn into_error(self, link: &Path) -> ArchiveError {
+    /// The error validation of a link of `kind` at `link` reports.
+    ///
+    /// A verdict on the path becomes the escape error of `kind`; a failure
+    /// that says nothing about the path stays an I/O error for both kinds, so
+    /// a retry with more resources is told apart from a hostile archive.
+    pub(crate) fn into_link_error(self, link: &Path, kind: LinkKind) -> ArchiveError {
         match self {
+            Self::NameTooLong(error) | Self::Resource(error) | Self::Unopenable(error) => {
+                ArchiveError::Io(error)
+            }
             Self::ShortNameAlias(alias) => alias.into_violation().into(),
-            other => other
-                .into_failure()
-                .unwrap_or_else(|_| ArchiveError::SymlinkEscape {
-                    path: link.to_path_buf(),
-                }),
+            Self::Escape | Self::Unresolvable => {
+                let path = link.to_path_buf();
+                match kind {
+                    LinkKind::Symlink => ArchiveError::SymlinkEscape { path },
+                    LinkKind::Hardlink => ArchiveError::HardlinkEscape { path },
+                }
+            }
         }
     }
 
-    fn of_probe(error: &io::Error) -> Self {
+    pub(crate) fn of_probe(error: &io::Error) -> Self {
         if is_resource_exhaustion(error) {
             Self::Resource(io::Error::new(error.kind(), error.to_string()))
         } else if error.kind() == io::ErrorKind::InvalidFilename {
@@ -670,14 +687,48 @@ mod tests {
             let refusal = Refusal::of_probe(&io::Error::from_raw_os_error(errno));
             assert_matches!(refusal, Refusal::Resource(_), "{errno}");
             assert_matches!(
-                refusal.into_error(Path::new("l")),
+                refusal.into_link_error(Path::new("l"), LinkKind::Symlink),
                 ArchiveError::Io(_),
                 "{errno}"
             );
         }
         assert_matches!(
-            Refusal::Unresolvable.into_error(Path::new("l")),
+            Refusal::Unresolvable.into_link_error(Path::new("l"), LinkKind::Symlink),
             ArchiveError::SymlinkEscape { .. }
+        );
+    }
+
+    #[test]
+    fn a_link_failure_is_io_for_both_kinds_and_a_verdict_is_the_kinds_escape() {
+        let link = Path::new("l");
+        let failures = || {
+            [
+                Refusal::NameTooLong(io::Error::from(io::ErrorKind::InvalidFilename)),
+                Refusal::Resource(io::Error::other("no descriptors")),
+                Refusal::Unopenable(io::Error::other("cannot open")),
+            ]
+        };
+        for kind in [LinkKind::Symlink, LinkKind::Hardlink] {
+            for failure in failures() {
+                assert_matches!(failure.into_link_error(link, kind), ArchiveError::Io(_));
+            }
+            assert_matches!(
+                Refusal::ShortNameAlias(AliasedName::of(OsStr::new("LONGNA~1")))
+                    .into_link_error(link, kind),
+                ArchiveError::SecurityViolation {
+                    kind: Violation::ShortNameAlias { .. }
+                }
+            );
+        }
+        for verdict in [Refusal::Escape, Refusal::Unresolvable] {
+            assert_matches!(
+                verdict.into_link_error(link, LinkKind::Hardlink),
+                ArchiveError::HardlinkEscape { path } if path == link
+            );
+        }
+        assert_matches!(
+            Refusal::Escape.into_link_error(link, LinkKind::Symlink),
+            ArchiveError::SymlinkEscape { path } if path == link
         );
     }
 
@@ -686,7 +737,7 @@ mod tests {
         let alias = || Refusal::ShortNameAlias(AliasedName::of(OsStr::new("LONGNA~1")));
 
         assert_matches!(
-            alias().into_error(Path::new("l")),
+            alias().into_link_error(Path::new("l"), LinkKind::Hardlink),
             ArchiveError::SecurityViolation {
                 kind: Violation::ShortNameAlias { .. }
             }

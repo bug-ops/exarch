@@ -1,6 +1,7 @@
 //! Behaviour of `extract_to_sink` that has no path-based counterpart: how it
 //! treats the sink, its inputs and its unsupported shapes.
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
 use std::assert_matches;

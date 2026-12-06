@@ -174,6 +174,33 @@ impl CallbackJob {
     }
 }
 
+/// The trailing arguments of `extractArchiveToCallback`.
+#[napi(object, object_to_js = false)]
+#[derive(Default)]
+pub struct CallbackCallArgs {
+    /// `'host'` (default) or `'portable'`.
+    pub path_model: Option<PathModel>,
+    /// The archive format; detected from the leading bytes if omitted.
+    pub format: Option<ArchiveType>,
+    /// An `AbortSignal` that rejects the call with `ABORT_ERR`.
+    #[napi(ts_type = "AbortSignalLike")]
+    pub signal: Option<AbortBinding>,
+    /// The password of an encrypted ZIP or 7z archive, as a `Uint8Array`.
+    pub password: Option<Uint8Array>,
+}
+
+/// The trailing arguments of `extractArchiveToCallbackSync`.
+#[napi(object, object_to_js = false)]
+#[derive(Default)]
+pub struct CallbackSyncCallArgs {
+    /// `'host'` (default) or `'portable'`.
+    pub path_model: Option<PathModel>,
+    /// The archive format; detected from the leading bytes if omitted.
+    pub format: Option<ArchiveType>,
+    /// The password of an encrypted ZIP or 7z archive, as a `Uint8Array`.
+    pub password: Option<Uint8Array>,
+}
+
 /// Extract an archive held in memory, handing every verified entry to a
 /// callback (async).
 ///
@@ -206,20 +233,22 @@ impl CallbackJob {
 /// * `onEntry` - Called with each entry; may return a promise
 /// * `config` - Optional `SecurityConfig` (uses secure defaults if omitted)
 /// * `options` - Optional `SinkOptions`
-/// * `pathModel` - `'host'` (default) or `'portable'`
-/// * `format` - The archive format; detected from the leading bytes if omitted
-/// * `signal` - Optional `AbortSignal`. Aborting rejects with `ABORT_ERR` (an
-///   `AbortError`, `cause` is `signal.reason`) and frees the worker, even if
-///   `onEntry` returned a promise that never settles or the iterable stalls.
-///   The abort is noticed when the job starts and while it waits for JavaScript
-///   (an `AsyncIterable` chunk or its close, the promise `onEntry` returned)
-///   and at every read of a `Uint8Array` archive. A pending `onEntry` call is
-///   abandoned, not cancelled
-/// * `password` - Optional `Uint8Array` (a `Buffer` works) with the password of
-///   an encrypted ZIP (`WinZip` AES) or 7z (AES-256) archive, as in
-///   `extractArchive`: a string is refused, an empty or over-long password is
-///   `InvalidArg`, exarch wipes its own copy and you wipe yours with
-///   `buf.fill(0)`. It is the last parameter, after `signal`
+/// * `args` - Optional object with the remaining arguments, all optional:
+///   * `pathModel` - `'host'` (default) or `'portable'`
+///   * `format` - The archive format; detected from the leading bytes if
+///     omitted
+///   * `signal` - `AbortSignal`. Aborting rejects with `ABORT_ERR` (an
+///     `AbortError`, `cause` is `signal.reason`) and frees the worker, even if
+///     `onEntry` returned a promise that never settles or the iterable stalls.
+///     The abort is noticed when the job starts and while it waits for
+///     JavaScript (an `AsyncIterable` chunk or its close, the promise `onEntry`
+///     returned) and at every read of a `Uint8Array` archive. A pending
+///     `onEntry` call is abandoned, not cancelled
+///   * `password` - `Uint8Array` (a `Buffer` works) with the password of an
+///     encrypted ZIP (`WinZip` AES) or 7z (AES-256) archive, as in
+///     `extractArchive`: a string is refused, an empty or over-long password is
+///     `InvalidArg`, exarch wipes its own copy and you wipe yours with
+///     `buf.fill(0)`
 ///
 /// # Returns
 ///
@@ -244,18 +273,20 @@ impl CallbackJob {
 /// });
 /// ```
 #[napi]
-#[allow(clippy::too_many_arguments, reason = "the JS signature is positional")]
 pub fn extract_archive_to_callback<'env>(
     env: &'env Env,
     #[napi(ts_arg_type = "Uint8Array | AsyncIterable<Uint8Array>")] data: ArchiveSource,
     #[napi(ts_arg_type = "(entry: MemoryEntry) => void | Promise<void>")] on_entry: EntryCallback,
     config: Option<&SecurityConfig>,
     options: Option<&SinkOptions>,
-    path_model: Option<PathModel>,
-    format: Option<ArchiveType>,
-    #[napi(ts_arg_type = "AbortSignalLike | undefined | null")] signal: Option<AbortBinding>,
-    password: Option<Uint8Array>,
+    args: Option<CallbackCallArgs>,
 ) -> Result<PromiseRaw<'env, ExtractionReport>> {
+    let CallbackCallArgs {
+        path_model,
+        format,
+        signal,
+        password,
+    } = args.unwrap_or_default();
     let password = password_of(password)?;
     let job = CallbackJob::new(config, options, path_model, format, password);
     let EntryCallback(tsfn) = on_entry;
@@ -293,7 +324,8 @@ pub fn extract_archive_to_callback<'env>(
 /// # Arguments
 ///
 /// The arguments of `extractArchiveToCallback`, except that `data` must be a
-/// `Uint8Array`, which is copied before `onEntry` first runs.
+/// `Uint8Array`, which is copied before `onEntry` first runs, and `args`
+/// has no `signal`.
 ///
 /// # Returns
 ///
@@ -310,7 +342,6 @@ pub fn extract_archive_to_callback<'env>(
 /// extractArchiveToCallbackSync(fs.readFileSync('a.zip'), (entry) => names.push(entry.path));
 /// ```
 #[napi]
-#[allow(clippy::too_many_arguments, reason = "the JS signature is positional")]
 pub fn extract_archive_to_callback_sync<'env>(
     env: Env,
     data: Uint8Array,
@@ -321,10 +352,13 @@ pub fn extract_archive_to_callback_sync<'env>(
     >,
     config: Option<&SecurityConfig>,
     options: Option<&SinkOptions>,
-    path_model: Option<PathModel>,
-    format: Option<ArchiveType>,
-    password: Option<Uint8Array>,
+    args: Option<CallbackSyncCallArgs>,
 ) -> Result<ExtractionReport> {
+    let CallbackSyncCallArgs {
+        path_model,
+        format,
+        password,
+    } = args.unwrap_or_default();
     let password = password_of(password)?;
     let job = CallbackJob::new(config, options, path_model, format, password);
     let factory: Function<'_, Unknown<'_>, Function<'_, MemoryEntry, Unknown<'_>>> =

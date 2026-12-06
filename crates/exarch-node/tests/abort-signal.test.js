@@ -106,26 +106,34 @@ const CALLS = [
   ['verifyArchiveBytes', (data, signal) => verifyArchiveBytes(data, null, null, null, signal)],
   [
     'extractArchiveToMemory',
-    (data, signal) => extractArchiveToMemory(data, null, null, null, null, null, signal),
+    (data, signal) => extractArchiveToMemory(data, null, null, { signal }),
   ],
   [
     'extractArchiveToCallback',
-    (data, signal) => extractArchiveToCallback(data, () => {}, null, null, null, null, signal),
+    (data, signal) => extractArchiveToCallback(data, () => {}, null, null, { signal }),
   ],
   [
     'listArchiveBytesWithProgress',
-    (data, signal) => listArchiveBytesWithProgress(data, null, null, null, null, signal),
+    (data, signal) => listArchiveBytesWithProgress(data, null, null, { signal }),
   ],
   [
     'verifyArchiveBytesWithProgress',
-    (data, signal) => verifyArchiveBytesWithProgress(data, null, null, null, null, signal),
+    (data, signal) => verifyArchiveBytesWithProgress(data, null, null, { signal }),
   ],
   [
     'extractArchiveToMemoryWithProgress',
-    (data, signal) =>
-      extractArchiveToMemoryWithProgress(data, null, null, null, null, null, null, signal),
+    (data, signal) => extractArchiveToMemoryWithProgress(data, null, null, { signal }),
   ],
 ];
+
+// These take `signal` as a field of a settings object, where only `undefined` means "no signal".
+const SETTINGS_BASED = new Set([
+  'extractArchiveToMemory',
+  'extractArchiveToCallback',
+  'listArchiveBytesWithProgress',
+  'verifyArchiveBytesWithProgress',
+  'extractArchiveToMemoryWithProgress',
+]);
 
 describe('signal argument', () => {
   for (const [name, call] of CALLS) {
@@ -135,9 +143,11 @@ describe('signal argument', () => {
       }
     });
 
-    it(`${name} accepts null and undefined as no signal`, async () => {
+    it(`${name} accepts no signal`, async () => {
       await settles(call(ARCHIVE, undefined));
-      await settles(call(ARCHIVE, null));
+      if (!SETTINGS_BASED.has(name)) {
+        await settles(call(ARCHIVE, null));
+      }
     });
 
     it(`${name} rejects with ABORT_ERR for a signal aborted before the call`, async () => {
@@ -216,16 +226,10 @@ describe('closing the iterable after an abort', () => {
   it('runs return() when the abort fires inside a progress callback', async () => {
     const state = { closed: false };
     const controller = new AbortController();
-    const pending = extractArchiveToMemoryWithProgress(
-      oneChunkGenerator(state),
-      null,
-      null,
-      null,
-      null,
-      null,
-      () => controller.abort(),
-      controller.signal
-    );
+    const pending = extractArchiveToMemoryWithProgress(oneChunkGenerator(state), null, null, {
+      progress: () => controller.abort(),
+      signal: controller.signal,
+    });
     await assert.rejects(settles(pending), (err) => assertAborted(err));
     await eventually(() => state.closed);
   });
@@ -238,9 +242,7 @@ describe('closing the iterable after an abort', () => {
       () => controller.abort(),
       null,
       null,
-      null,
-      null,
-      controller.signal
+      { signal: controller.signal }
     );
     await assert.rejects(settles(pending), (err) => assertAborted(err));
     await eventually(() => state.closed);
@@ -248,7 +250,10 @@ describe('closing the iterable after an abort', () => {
 
   it('runs return() of an abandoned job whose signal already fired', async () => {
     const source = stalledIterable();
-    const pending = extractArchiveToMemory(source, null, null, 0, null, null, AbortSignal.abort());
+    const pending = extractArchiveToMemory(source, null, null, {
+      maxBytes: 0,
+      signal: AbortSignal.abort(),
+    });
     // The invalid request is refused before the archive is opened, so its own
     // error stays primary over the abort.
     await assert.rejects(settles(pending), (err) => err.code === 'INVALID_CONFIGURATION');
@@ -259,7 +264,10 @@ describe('closing the iterable after an abort', () => {
   it('runs return() of an abandoned job when the signal never fires', async () => {
     const source = stalledIterable();
     const controller = new AbortController();
-    const pending = extractArchiveToMemory(source, null, null, 0, null, null, controller.signal);
+    const pending = extractArchiveToMemory(source, null, null, {
+      maxBytes: 0,
+      signal: controller.signal,
+    });
     await assert.rejects(settles(pending), (err) => err.code === 'INVALID_CONFIGURATION');
     await eventually(() => source.state.returned);
   });
@@ -269,7 +277,7 @@ describe('abort while waiting for JavaScript', () => {
   it('frees a worker stalled on the next chunk', async () => {
     const controller = new AbortController();
     const source = stalledIterable();
-    const pending = extractArchiveToMemory(source, null, null, null, null, null, controller.signal);
+    const pending = extractArchiveToMemory(source, null, null, { signal: controller.signal });
     await eventually(() => source.state.pulled === 1);
     controller.abort(new Error('enough'));
     await assert.rejects(settles(pending), (err) => assertAborted(err, 'enough'));
@@ -298,9 +306,7 @@ describe('abort while waiting for JavaScript', () => {
       },
       null,
       null,
-      null,
-      null,
-      controller.signal
+      { signal: controller.signal }
     );
     await eventually(() => entered);
     controller.abort(new Error('callback stuck'));
@@ -318,9 +324,7 @@ describe('abort while waiting for JavaScript', () => {
       },
       null,
       null,
-      null,
-      null,
-      controller.signal
+      { signal: controller.signal }
     );
     await eventually(() => entered);
     controller.abort(new Error('first'));
@@ -339,9 +343,7 @@ describe('abort while waiting for JavaScript', () => {
           },
           null,
           null,
-          null,
-          null,
-          controller.signal
+          { signal: controller.signal }
         )
       ),
       (err) => {
@@ -423,26 +425,17 @@ describe('abort of an in-memory Uint8Array call', () => {
     [
       'listArchiveBytesWithProgress',
       (progress, signal) =>
-        listArchiveBytesWithProgress(manyEntries, null, null, null, progress, signal),
+        listArchiveBytesWithProgress(manyEntries, null, null, { progress, signal }),
     ],
     [
       'verifyArchiveBytesWithProgress',
       (progress, signal) =>
-        verifyArchiveBytesWithProgress(manyEntries, null, null, null, progress, signal),
+        verifyArchiveBytesWithProgress(manyEntries, null, null, { progress, signal }),
     ],
     [
       'extractArchiveToMemoryWithProgress',
       (progress, signal) =>
-        extractArchiveToMemoryWithProgress(
-          manyEntries,
-          null,
-          null,
-          null,
-          null,
-          null,
-          progress,
-          signal
-        ),
+        extractArchiveToMemoryWithProgress(manyEntries, null, null, { progress, signal }),
     ],
   ];
 

@@ -12,7 +12,6 @@
 //! ```
 
 #![expect(clippy::disallowed_methods, reason = "example fixture setup")]
-#![allow(unsafe_code, reason = "#[global_allocator] expands to unsafe code")]
 #![expect(clippy::unwrap_used, reason = "example code")]
 
 #[global_allocator]

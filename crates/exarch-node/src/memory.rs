@@ -331,6 +331,76 @@ fn into_memory_extraction(
     })
 }
 
+/// The trailing arguments of `extractArchiveToMemory`.
+#[napi(object, object_to_js = false)]
+#[derive(Default)]
+pub struct MemoryCallArgs {
+    /// The most bytes to keep; defaults to the config's `maxTotalSize`.
+    pub max_bytes: Option<f64>,
+    /// `'host'` (default) or `'portable'`.
+    pub path_model: Option<PathModel>,
+    /// The archive format; detected from the leading bytes if omitted.
+    pub format: Option<ArchiveType>,
+    /// An `AbortSignal` that rejects the call with `ABORT_ERR`.
+    #[napi(ts_type = "AbortSignalLike")]
+    pub signal: Option<AbortBinding>,
+    /// The password of an encrypted ZIP or 7z archive, as a `Uint8Array`.
+    pub password: Option<Uint8Array>,
+}
+
+/// The trailing arguments of `extractArchiveToMemorySync`.
+#[napi(object, object_to_js = false)]
+#[derive(Default)]
+pub struct MemorySyncCallArgs {
+    /// The most bytes to keep; defaults to the config's `maxTotalSize`.
+    pub max_bytes: Option<f64>,
+    /// `'host'` (default) or `'portable'`.
+    pub path_model: Option<PathModel>,
+    /// The archive format; detected from the leading bytes if omitted.
+    pub format: Option<ArchiveType>,
+    /// The password of an encrypted ZIP or 7z archive, as a `Uint8Array`.
+    pub password: Option<Uint8Array>,
+}
+
+/// The trailing arguments of `extractArchiveToMemoryWithProgress`.
+#[napi(object, object_to_js = false)]
+#[derive(Default)]
+pub struct MemoryProgressCallArgs {
+    /// The most bytes to keep; defaults to the config's `maxTotalSize`.
+    pub max_bytes: Option<f64>,
+    /// `'host'` (default) or `'portable'`.
+    pub path_model: Option<PathModel>,
+    /// The archive format; detected from the leading bytes if omitted.
+    pub format: Option<ArchiveType>,
+    /// Called once per entry with `(err, [path, total, current,
+    /// bytesWritten])`.
+    #[napi(ts_type = "(err: Error | null, arg: ProgressArgs) => any")]
+    pub progress: Option<ProgressCallback>,
+    /// An `AbortSignal` that rejects the call with `ABORT_ERR`.
+    #[napi(ts_type = "AbortSignalLike")]
+    pub signal: Option<AbortBinding>,
+    /// The password of an encrypted ZIP or 7z archive, as a `Uint8Array`.
+    pub password: Option<Uint8Array>,
+}
+
+/// The trailing arguments of `extractArchiveToMemoryWithProgressSync`.
+#[napi(object, object_to_js = false)]
+#[derive(Default)]
+pub struct MemoryProgressSyncCallArgs {
+    /// The most bytes to keep; defaults to the config's `maxTotalSize`.
+    pub max_bytes: Option<f64>,
+    /// `'host'` (default) or `'portable'`.
+    pub path_model: Option<PathModel>,
+    /// The archive format; detected from the leading bytes if omitted.
+    pub format: Option<ArchiveType>,
+    /// Called once per entry with `(err, [path, total, current,
+    /// bytesWritten])`.
+    #[napi(ts_type = "(err: Error | null, arg: ProgressArgs) => any")]
+    pub progress: Option<ThreadsafeFunction<ProgressArgs>>,
+    /// The password of an encrypted ZIP or 7z archive, as a `Uint8Array`.
+    pub password: Option<Uint8Array>,
+}
+
 /// Extract an archive held in memory into memory with a progress callback
 /// (async).
 ///
@@ -340,11 +410,11 @@ fn into_memory_extraction(
 ///
 /// # Arguments
 ///
-/// The arguments of `extractArchiveToMemory` up to `format`, then:
+/// The arguments of `extractArchiveToMemory` up to `options`, then:
 ///
-/// * `progress` - Optional progress callback
-/// * `signal` - Optional `AbortSignal`, as in `extractArchiveToMemory`
-/// * `password` - Optional password, as in `extractArchiveToMemory`
+/// * `args` - Optional object with the `args` of `extractArchiveToMemory`
+///   (`maxBytes`, `pathModel`, `format`, `signal`, `password`) and
+///   * `progress` - Progress callback
 ///
 /// # Returns
 ///
@@ -366,25 +436,27 @@ fn into_memory_extraction(
 /// ```javascript
 /// const { entries } = await extractArchiveToMemoryWithProgress(
 ///   fs.readFileSync('a.tar.gz'),
-///   null, null, null, null, null,
-///   (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`),
+///   null,
+///   null,
+///   { progress: (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`) },
 /// );
 /// ```
 #[napi]
-#[allow(clippy::too_many_arguments, reason = "the JS signature is positional")]
 pub fn extract_archive_to_memory_with_progress<'env>(
     env: &'env Env,
     #[napi(ts_arg_type = "Uint8Array | AsyncIterable<Uint8Array>")] data: ArchiveSource,
     config: Option<&SecurityConfig>,
     options: Option<&SinkOptions>,
-    max_bytes: Option<f64>,
-    path_model: Option<PathModel>,
-    format: Option<ArchiveType>,
-    #[napi(ts_arg_type = "(((err: Error | null, arg: ProgressArgs) => any)) | undefined | null")]
-    progress: Option<ProgressCallback>,
-    #[napi(ts_arg_type = "AbortSignalLike | undefined | null")] signal: Option<AbortBinding>,
-    password: Option<Uint8Array>,
+    args: Option<MemoryProgressCallArgs>,
 ) -> Result<PromiseRaw<'env, MemoryExtraction>> {
+    let MemoryProgressCallArgs {
+        max_bytes,
+        path_model,
+        format,
+        progress,
+        signal,
+        password,
+    } = args.unwrap_or_default();
     let password = password_of(password)?;
     let (data, detach) = AbortableSource::bind(data, signal);
     let job = MemoryJob::new(
@@ -515,21 +587,23 @@ pub fn create_archive_to_bytes_sync(
 ///   and closed (`return()`) however the call ends
 /// * `config` - Optional `SecurityConfig` (uses secure defaults if omitted)
 /// * `options` - Optional `SinkOptions`
-/// * `maxBytes` - The most bytes to keep: payload (file data, hardlink copies
-///   and symlink targets) plus path bytes plus 256 per entry; defaults to the
-///   config's `maxTotalSize`
-/// * `pathModel` - `'host'` (default) or `'portable'`
-/// * `format` - The archive format; detected from the leading bytes if omitted
-/// * `signal` - Optional `AbortSignal`. Aborting rejects with `ABORT_ERR` (an
-///   `AbortError`, `cause` is `signal.reason`) and frees the worker. The abort
-///   is noticed when the job starts, while it waits for JavaScript (an
-///   `AsyncIterable` chunk or its close), at every read of a `Uint8Array`
-///   archive and, for the `WithProgress` variants, at every progress callback
-/// * `password` - Optional `Uint8Array` (a `Buffer` works) with the password of
-///   an encrypted ZIP (`WinZip` AES) or 7z (AES-256) archive, as in
-///   `extractArchive`: a string is refused, an empty or over-long password is
-///   `InvalidArg`, exarch wipes its own copy and you wipe yours with
-///   `buf.fill(0)`. It is the last parameter, after `signal`
+/// * `args` - Optional object with the remaining arguments, all optional:
+///   * `maxBytes` - The most bytes to keep: payload (file data, hardlink copies
+///     and symlink targets) plus path bytes plus 256 per entry; defaults to the
+///     config's `maxTotalSize`
+///   * `pathModel` - `'host'` (default) or `'portable'`
+///   * `format` - The archive format; detected from the leading bytes if
+///     omitted
+///   * `signal` - `AbortSignal`. Aborting rejects with `ABORT_ERR` (an
+///     `AbortError`, `cause` is `signal.reason`) and frees the worker. The
+///     abort is noticed when the job starts, while it waits for JavaScript (an
+///     `AsyncIterable` chunk or its close), at every read of a `Uint8Array`
+///     archive and, for the `WithProgress` variants, at every progress callback
+///   * `password` - `Uint8Array` (a `Buffer` works) with the password of an
+///     encrypted ZIP (`WinZip` AES) or 7z (AES-256) archive, as in
+///     `extractArchive`: a string is refused, an empty or over-long password is
+///     `InvalidArg`, exarch wipes its own copy and you wipe yours with
+///     `buf.fill(0)`
 ///
 /// # Returns
 ///
@@ -549,18 +623,20 @@ pub fn create_archive_to_bytes_sync(
 /// const { entries } = await extractArchiveToMemory(fs.readFileSync('a.tar.gz'));
 /// ```
 #[napi]
-#[allow(clippy::too_many_arguments, reason = "the JS signature is positional")]
 pub fn extract_archive_to_memory<'env>(
     env: &'env Env,
     #[napi(ts_arg_type = "Uint8Array | AsyncIterable<Uint8Array>")] data: ArchiveSource,
     config: Option<&SecurityConfig>,
     options: Option<&SinkOptions>,
-    max_bytes: Option<f64>,
-    path_model: Option<PathModel>,
-    format: Option<ArchiveType>,
-    #[napi(ts_arg_type = "AbortSignalLike | undefined | null")] signal: Option<AbortBinding>,
-    password: Option<Uint8Array>,
+    args: Option<MemoryCallArgs>,
 ) -> Result<PromiseRaw<'env, MemoryExtraction>> {
+    let MemoryCallArgs {
+        max_bytes,
+        path_model,
+        format,
+        signal,
+        password,
+    } = args.unwrap_or_default();
     let password = password_of(password)?;
     let (data, detach) = AbortableSource::bind(data, signal);
     let job = MemoryJob::new(
@@ -583,7 +659,10 @@ pub fn extract_archive_to_memory<'env>(
 ///
 /// # Arguments
 ///
-/// The arguments of `extractArchiveToMemory`.
+/// The arguments of `extractArchiveToMemory` up to `options`, then:
+///
+/// * `args` - Optional object with the `args` of `extractArchiveToMemory`
+///   except `signal`: `maxBytes`, `pathModel`, `format`, `password`
 ///
 /// # Returns
 ///
@@ -599,17 +678,19 @@ pub fn extract_archive_to_memory<'env>(
 /// const { entries } = extractArchiveToMemorySync(fs.readFileSync('a.zip'));
 /// ```
 #[napi]
-#[allow(clippy::too_many_arguments, reason = "the JS signature is positional")]
 pub fn extract_archive_to_memory_sync(
     env: Env,
     data: Uint8Array,
     config: Option<&SecurityConfig>,
     options: Option<&SinkOptions>,
-    max_bytes: Option<f64>,
-    path_model: Option<PathModel>,
-    format: Option<ArchiveType>,
-    password: Option<Uint8Array>,
+    args: Option<MemorySyncCallArgs>,
 ) -> Result<MemoryExtraction> {
+    let MemorySyncCallArgs {
+        max_bytes,
+        path_model,
+        format,
+        password,
+    } = args.unwrap_or_default();
     let password = password_of(password)?;
     let job = MemoryJob::new(
         &*data, config, options, max_bytes, path_model, format, password,
@@ -628,11 +709,11 @@ pub fn extract_archive_to_memory_sync(
 ///
 /// # Arguments
 ///
-/// The arguments of `extractArchiveToMemorySync`, then:
+/// The arguments of `extractArchiveToMemorySync` up to `options`, then:
 ///
-/// * `progress` - Optional progress callback
-/// * `password` - Optional password, as in `extractArchiveToMemory`; a string
-///   is refused and an empty or over-long one is `InvalidArg`
+/// * `args` - Optional object with the `args` of `extractArchiveToMemorySync`
+///   (`maxBytes`, `pathModel`, `format`, `password`) and
+///   * `progress` - Progress callback
 ///
 /// # Returns
 ///
@@ -647,23 +728,26 @@ pub fn extract_archive_to_memory_sync(
 /// ```javascript
 /// const { entries } = extractArchiveToMemoryWithProgressSync(
 ///   fs.readFileSync('a.tar.gz'),
-///   null, null, null, null, null,
-///   (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`),
+///   null,
+///   null,
+///   { progress: (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`) },
 /// );
 /// ```
 #[napi]
-#[allow(clippy::too_many_arguments, reason = "the JS signature is positional")]
 pub fn extract_archive_to_memory_with_progress_sync(
     env: Env,
     data: Uint8Array,
     config: Option<&SecurityConfig>,
     options: Option<&SinkOptions>,
-    max_bytes: Option<f64>,
-    path_model: Option<PathModel>,
-    format: Option<ArchiveType>,
-    progress: Option<ThreadsafeFunction<ProgressArgs>>,
-    password: Option<Uint8Array>,
+    args: Option<MemoryProgressSyncCallArgs>,
 ) -> Result<MemoryExtraction> {
+    let MemoryProgressSyncCallArgs {
+        max_bytes,
+        path_model,
+        format,
+        progress,
+        password,
+    } = args.unwrap_or_default();
     let password = password_of(password)?;
     let job = MemoryJob::new(
         &*data, config, options, max_bytes, path_model, format, password,

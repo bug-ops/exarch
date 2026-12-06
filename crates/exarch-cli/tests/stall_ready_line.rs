@@ -4,7 +4,9 @@
 
 #![cfg(all(unix, feature = "test-hooks", debug_assertions))]
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod common;
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod stall_support;
 
 use common::Member;

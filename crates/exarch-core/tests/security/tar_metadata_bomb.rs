@@ -29,7 +29,7 @@
 //! (instead of reproducing a multi-gigabyte archive) so the budget can be
 //! verified without allocating large amounts of memory in CI.
 
-#![allow(
+#![expect(
     clippy::cast_possible_truncation,
     reason = "test sizes are far below the target type's limit"
 )]

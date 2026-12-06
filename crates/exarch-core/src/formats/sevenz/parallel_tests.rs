@@ -4,6 +4,7 @@ use super::decode::decode_archive_entries;
 use super::decode::parallel_stream;
 use super::header::HeaderLimit;
 use super::lzma2::DecodeKnobs;
+use super::wire::SIGNATURE_HEADER_SIZE;
 use crate::ParallelDecode;
 use std::io::Cursor;
 
@@ -352,7 +353,7 @@ fn archive_with_empty_file_in_the_span(bytes: &[u8]) -> SevenZHeader {
     archive.files[1].size = 0;
     archive.files[2].size += moved;
     archive.files[2].has_crc = false;
-    SevenZHeader::assume_checked(archive)
+    SevenZHeader::assume_checked(archive, std::num::NonZeroU64::MAX)
 }
 
 #[test]

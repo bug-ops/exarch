@@ -1006,7 +1006,7 @@ fn register_type_aliases(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 #[cfg(test)]
-#[allow(
+#[expect(
     clippy::uninlined_format_args,
     reason = "test assertions use positional format arguments"
 )]

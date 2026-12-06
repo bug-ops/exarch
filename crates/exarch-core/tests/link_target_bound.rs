@@ -13,6 +13,7 @@
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 #[path = "../src/testkit/mod.rs"]
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod testkit;
 
 use exarch_core::IssueCategory;

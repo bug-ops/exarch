@@ -44,6 +44,7 @@ pub use tar_ambiguity::TarExtensionKind;
 pub use tar_ambiguity::TarHeaderField;
 pub use tar_ambiguity::TarNonRegularKind;
 pub use tar_ambiguity::TarPathKey;
+pub use tar_ambiguity::TarRefusalKind;
 pub use tar_trailer::TarTrailerRefusal;
 pub use tar_trailer::TrailerCorruption;
 pub use types::ArchiveError;

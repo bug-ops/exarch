@@ -518,7 +518,7 @@ fn handle_stop(window: &Window, interrupt: &Interrupt, stop: Stop, exit: impl Fn
 /// query that installs nothing. This is the CLI's only `unsafe`: neither std
 /// nor `signal-hook` can read a disposition.
 #[cfg(unix)]
-#[allow(unsafe_code, reason = "queries a signal disposition through libc")]
+#[expect(unsafe_code, reason = "queries a signal disposition through libc")]
 fn ignored_on_entry(signal: std::ffi::c_int) -> bool {
     // SAFETY: a null new action only queries; an all-zero C `sigaction` is
     // valid and is read only after success.
@@ -568,7 +568,7 @@ fn start_reading(mut signals: Handlers, handler: fn(Stop)) -> std::io::Result<()
 }
 
 #[cfg(windows)]
-#[allow(
+#[expect(
     clippy::unnecessary_wraps,
     reason = "matches the Unix registration, which can fail"
 )]

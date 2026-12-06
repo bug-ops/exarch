@@ -554,7 +554,7 @@ impl<'a> ValidatorCore<'a> {
 }
 
 #[cfg(test)]
-#[allow(
+#[expect(
     clippy::field_reassign_with_default,
     reason = "tests adjust a default value field by field"
 )]

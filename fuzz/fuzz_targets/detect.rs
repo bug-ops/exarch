@@ -20,6 +20,7 @@ use exarch_core::ListRequest;
 use libfuzzer_sys::fuzz_target;
 
 #[path = "common.rs"]
+#[expect(dead_code, reason = "helpers are used by only some fuzz targets")]
 mod common;
 
 fuzz_target!(|data: &[u8]| {

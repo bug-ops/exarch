@@ -376,7 +376,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::float_cmp, reason = "tests assert exact float values")]
     fn test_creation_report_compression_ratio() {
         let mut report = CreationReport::new();
 
@@ -412,7 +411,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::float_cmp, reason = "tests assert exact float values")]
     fn test_creation_report_compression_percentage() {
         let mut report = CreationReport::new();
 

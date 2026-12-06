@@ -2,7 +2,6 @@
 //! sparse acceptance tests. Every field of the map can be set to a malformed
 //! value, so the tests build both well-formed and refused archives here.
 
-#![allow(dead_code, reason = "helpers are used by only some test binaries")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
 pub const BLOCK: usize = 512;

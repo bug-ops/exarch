@@ -10,10 +10,8 @@
 //! - ZIP extraction: 300 MB/s
 //! - Path validation: < 1 us
 #![expect(clippy::disallowed_methods, reason = "benchmark fixture setup")]
-#![allow(
+#![expect(
     clippy::items_after_statements,
-    clippy::similar_names,
-    missing_docs,
     reason = "bench binaries have no public API; items sit next to their only use; paired names mirror each other"
 )]
 #![expect(clippy::unwrap_used, reason = "benchmark setup")]
@@ -691,7 +689,7 @@ fn benchmark_file_count_scaling(c: &mut Criterion) {
             zip.finish().unwrap().into_inner()
         };
 
-        #[allow(clippy::cast_sign_loss, reason = "the values are non-negative")]
+        #[expect(clippy::cast_sign_loss, reason = "the values are non-negative")]
         let count_u64 = count as u64;
         group.throughput(Throughput::Elements(count_u64));
         group.bench_with_input(BenchmarkId::new("files", count), &zip_data, |b, data| {

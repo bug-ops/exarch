@@ -200,18 +200,18 @@ export function progressTotals(data: Uint8Array): Promise<unknown>[] {
       // @ts-expect-error total is number | null
       total.toFixed(0)
     }),
-    extractArchiveToMemoryWithProgress(data, null, null, null, null, null, (_err, [, total]) => {
+    extractArchiveToMemoryWithProgress(data, null, null, { progress: (_err, [, total]) => {
       // @ts-expect-error total is number | null
       total.toFixed(0)
-    }),
-    listArchiveBytesWithProgress(data, null, null, null, (_err, [, total]) => {
+    } }),
+    listArchiveBytesWithProgress(data, null, null, { progress: (_err, [, total]) => {
       // @ts-expect-error total is number | null
       total.toFixed(0)
-    }),
-    verifyArchiveBytesWithProgress(data, null, null, null, (_err, [, total]) => {
+    } }),
+    verifyArchiveBytesWithProgress(data, null, null, { progress: (_err, [, total]) => {
       // @ts-expect-error total is number | null
       total.toFixed(0)
-    }),
+    } }),
   ]
 }
 

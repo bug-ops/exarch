@@ -28,7 +28,7 @@ use crate::security::fs_view::Occupant;
 #[cfg(unix)]
 #[derive(Debug)]
 pub(super) struct DestinationHold(
-    #[allow(dead_code, reason = "held open for its lifetime and never read")] VettedDir,
+    #[expect(dead_code, reason = "held open for its lifetime and never read")] VettedDir,
 );
 
 /// Only Unix reuses an inode number that quickly, and only Unix holds the

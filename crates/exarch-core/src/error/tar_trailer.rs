@@ -190,7 +190,7 @@ mod tests {
             assert_eq!(
                 error.into_ffi_message().kind,
                 FfiKind::InvalidArchive {
-                    sub_code: Some(InvalidArchiveSubCode::TarTrailer)
+                    sub_code: Some(InvalidArchiveSubCode::TarTrailer),
                 }
             );
             let issue = VerificationIssue::from_error(&ArchiveError::TarTrailer(refusal), None);

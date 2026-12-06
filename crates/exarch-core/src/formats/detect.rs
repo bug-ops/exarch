@@ -13,7 +13,7 @@ use crate::formats::bounded_read::read_up_to;
 use crate::formats::common::NotARegularFile;
 use crate::formats::common::open_archive;
 use crate::formats::compression::CompressionCodec;
-use crate::formats::sevenz::SEVENZ_MAGIC;
+use crate::formats::sevenz::wire;
 
 /// Number of bytes to read for magic-byte detection: one full TAR header block,
 /// so the USTAR signature at offset 257 and the checksum field at 148 are both
@@ -37,7 +37,7 @@ const MAGIC_SIGNATURES: &[(usize, &[u8], ArchiveType)] = &[
     (0, b"\x50\x4b\x03\x04", ArchiveType::Zip),
     (0, b"\x50\x4b\x05\x06", ArchiveType::Zip),
     (0, b"\x50\x4b\x07\x08", ArchiveType::Zip),
-    (0, &SEVENZ_MAGIC, ArchiveType::SevenZ),
+    (0, &wire::MAGIC, ArchiveType::SevenZ),
     (0, b"\xfd\x37\x7a\x58\x5a\x00", ArchiveType::TarXz),
     (257, b"ustar", ArchiveType::Tar),
 ];
@@ -50,7 +50,7 @@ const MAGIC_SIGNATURES: &[(usize, &[u8], ArchiveType)] = &[
 /// single source of truth so the two call sites don't drift.
 #[cfg_attr(
     not(feature = "testing"),
-    allow(
+    expect(
         unreachable_pub,
         reason = "reachable outside the crate only with the testing feature"
     )

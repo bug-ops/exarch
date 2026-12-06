@@ -3,6 +3,7 @@
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod common;
 
 use std::assert_matches;
@@ -166,7 +167,7 @@ fn zip_corruption_does_not_stop_the_scan() {
 #[test]
 fn zip_corrupt_deflate_stream_fails() {
     let dir = TempDir::new().unwrap();
-    let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    let payload: Vec<u8> = Vec::from_fn(4096, |i| u8::try_from(i % 251).unwrap());
     let mut bytes = zip_fixtures::build(
         &[("a", payload.as_slice())],
         zip::CompressionMethod::Deflated,

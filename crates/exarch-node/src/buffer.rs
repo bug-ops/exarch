@@ -30,6 +30,24 @@ use crate::stream::ArchiveSource;
 use crate::stream::IntoSource;
 use napi::threadsafe_function::ThreadsafeFunction;
 
+/// The trailing arguments of `listArchiveBytesWithProgress` and
+/// `verifyArchiveBytesWithProgress`.
+#[napi(object, object_to_js = false)]
+#[derive(Default)]
+pub struct ProgressCallArgs {
+    /// The archive format; detected from the leading bytes if omitted.
+    pub format: Option<ArchiveType>,
+    /// Called once per entry with `(err, [path, total, current,
+    /// bytesWritten])`.
+    #[napi(ts_type = "(err: Error | null, arg: ProgressArgs) => any")]
+    pub progress: Option<ProgressCallback>,
+    /// An `AbortSignal` that rejects the call with `ABORT_ERR`.
+    #[napi(ts_type = "AbortSignalLike")]
+    pub signal: Option<AbortBinding>,
+    /// The password of an encrypted ZIP or 7z archive, as a `Uint8Array`.
+    pub password: Option<Uint8Array>,
+}
+
 fn list_core(
     data: impl IntoSource,
     config: &exarch_core::SecurityConfig,
@@ -350,16 +368,18 @@ pub fn verify_archive_bytes_sync(
 ///
 /// # Arguments
 ///
-/// The arguments of `listArchiveBytes` up to `format`, then:
+/// The arguments of `listArchiveBytes` up to `options`, then:
 ///
-/// * `progress` - Optional progress callback
-/// * `signal` - Optional `AbortSignal`, as in `listArchiveBytes`
-/// * `password` - Optional `Uint8Array` (a `Buffer` works), as in
-///   `listArchiveBytes`: the password of a password-protected ZIP (`WinZip`
-///   AES) or 7z (AES-256) archive. A string is refused because it cannot be
-///   wiped; an empty or over-long (more than `Password::MAX_LEN` bytes)
-///   password is `InvalidArg`, before the archive is read. exarch wipes its own
-///   copy; wipe yours with `buf.fill(0)`
+/// * `args` - Optional object with the remaining arguments, all optional:
+///   * `format` - The archive format, as in `listArchiveBytes`
+///   * `progress` - Progress callback
+///   * `signal` - `AbortSignal`, as in `listArchiveBytes`
+///   * `password` - `Uint8Array` (a `Buffer` works), as in `listArchiveBytes`:
+///     the password of a password-protected ZIP (`WinZip` AES) or 7z (AES-256)
+///     archive. A string is refused because it cannot be wiped; an empty or
+///     over-long (more than `Password::MAX_LEN` bytes) password is
+///     `InvalidArg`, before the archive is read. exarch wipes its own copy;
+///     wipe yours with `buf.fill(0)`
 ///
 /// # Returns
 ///
@@ -380,23 +400,23 @@ pub fn verify_archive_bytes_sync(
 ///   fs.readFileSync('archive.zip'),
 ///   null,
 ///   null,
-///   null,
-///   (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`),
+///   { progress: (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`) },
 /// );
 /// ```
 #[napi]
-#[allow(clippy::too_many_arguments, reason = "the JS signature is positional")]
 pub fn list_archive_bytes_with_progress<'env>(
     env: &'env Env,
     #[napi(ts_arg_type = "Uint8Array | AsyncIterable<Uint8Array>")] data: ArchiveSource,
     config: Option<&SecurityConfig>,
     options: Option<&ListOptions>,
-    format: Option<ArchiveType>,
-    #[napi(ts_arg_type = "(((err: Error | null, arg: ProgressArgs) => any)) | undefined | null")]
-    progress: Option<ProgressCallback>,
-    #[napi(ts_arg_type = "AbortSignalLike | undefined | null")] signal: Option<AbortBinding>,
-    password: Option<Uint8Array>,
+    args: Option<ProgressCallArgs>,
 ) -> Result<PromiseRaw<'env, ArchiveManifest>> {
+    let ProgressCallArgs {
+        format,
+        progress,
+        signal,
+        password,
+    } = args.unwrap_or_default();
     let config_owned: exarch_core::SecurityConfig = config.map_or_default(|c| c.as_core().clone());
     let options = options.map_or_default(ListOptions::to_core);
     let password = password_of(password)?;
@@ -431,16 +451,18 @@ pub fn list_archive_bytes_with_progress<'env>(
 ///
 /// # Arguments
 ///
-/// The arguments of `verifyArchiveBytes` up to `format`, then:
+/// The arguments of `verifyArchiveBytes` up to `options`, then:
 ///
-/// * `progress` - Optional progress callback
-/// * `signal` - Optional `AbortSignal`, as in `listArchiveBytes`
-/// * `password` - Optional `Uint8Array` (a `Buffer` works), as in
-///   `listArchiveBytes`: the password of a password-protected ZIP (`WinZip`
-///   AES) or 7z (AES-256) archive. A string is refused because it cannot be
-///   wiped; an empty or over-long (more than `Password::MAX_LEN` bytes)
-///   password is `InvalidArg`, before the archive is read. exarch wipes its own
-///   copy; wipe yours with `buf.fill(0)`
+/// * `args` - Optional object with the remaining arguments, all optional:
+///   * `format` - The archive format, as in `verifyArchiveBytes`
+///   * `progress` - Progress callback
+///   * `signal` - `AbortSignal`, as in `verifyArchiveBytes`
+///   * `password` - `Uint8Array` (a `Buffer` works), as in
+///     `verifyArchiveBytes`: the password of a password-protected ZIP (`WinZip`
+///     AES) or 7z (AES-256) archive. A string is refused because it cannot be
+///     wiped; an empty or over-long (more than `Password::MAX_LEN` bytes)
+///     password is `InvalidArg`, before the archive is read. exarch wipes its
+///     own copy; wipe yours with `buf.fill(0)`
 ///
 /// # Returns
 ///
@@ -461,23 +483,23 @@ pub fn list_archive_bytes_with_progress<'env>(
 ///   fs.readFileSync('archive.zip'),
 ///   null,
 ///   null,
-///   null,
-///   (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`),
+///   { progress: (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`) },
 /// );
 /// ```
 #[napi]
-#[allow(clippy::too_many_arguments, reason = "the JS signature is positional")]
 pub fn verify_archive_bytes_with_progress<'env>(
     env: &'env Env,
     #[napi(ts_arg_type = "Uint8Array | AsyncIterable<Uint8Array>")] data: ArchiveSource,
     config: Option<&SecurityConfig>,
     options: Option<&VerificationOptions>,
-    format: Option<ArchiveType>,
-    #[napi(ts_arg_type = "(((err: Error | null, arg: ProgressArgs) => any)) | undefined | null")]
-    progress: Option<ProgressCallback>,
-    #[napi(ts_arg_type = "AbortSignalLike | undefined | null")] signal: Option<AbortBinding>,
-    password: Option<Uint8Array>,
+    args: Option<ProgressCallArgs>,
 ) -> Result<PromiseRaw<'env, VerificationReport>> {
+    let ProgressCallArgs {
+        format,
+        progress,
+        signal,
+        password,
+    } = args.unwrap_or_default();
     let config_owned: exarch_core::SecurityConfig = config.map_or_default(|c| c.as_core().clone());
     let options_owned: exarch_core::VerificationOptions = options.map_or_default(|o| *o.as_core());
     let password = password_of(password)?;

@@ -48,7 +48,7 @@ describe('createArchiveToBytes', () => {
       assert.ok(created.data instanceof Uint8Array);
       assert.strictEqual(created.report.filesAdded, 2);
       assert.strictEqual(created.report.bytesCompressed, created.data.length);
-      const result = await extractArchiveToMemory(created.data, null, null, null, null, format);
+      const result = await extractArchiveToMemory(created.data, null, null, { format });
       assert.deepStrictEqual(fileContents(result), {
         'a.txt': 'alpha',
         'b.txt': 'bravo'.repeat(100),
@@ -97,18 +97,12 @@ describe('extractArchiveToMemoryWithProgress', () => {
   it('reports every entry', async () => {
     const calls = [];
 
-    const result = await extractArchiveToMemoryWithProgress(
-      archive,
-      null,
-      null,
-      null,
-      null,
-      null,
-      (err, [entryPath, total, current]) => {
+    const result = await extractArchiveToMemoryWithProgress(archive, null, null, {
+      progress: (err, [entryPath, total, current]) => {
         assert.strictEqual(err, null);
         calls.push([entryPath, total, current]);
-      }
-    );
+      },
+    });
 
     const plain = await extractArchiveToMemory(archive);
     assert.strictEqual(calls.length, plain.entries.length);
@@ -133,7 +127,7 @@ describe('extractArchiveToMemoryWithProgress', () => {
 
   it('forwards maxBytes', async () => {
     await assert.rejects(
-      extractArchiveToMemoryWithProgress(archive, null, null, 10, null, null, null),
+      extractArchiveToMemoryWithProgress(archive, null, null, { maxBytes: 10 }),
       {
         code: 'QUOTA_EXCEEDED',
       }
@@ -144,8 +138,10 @@ describe('extractArchiveToMemoryWithProgress', () => {
     const boom = new Error('boom from progress callback');
 
     await assert.rejects(
-      extractArchiveToMemoryWithProgress(archive, null, null, null, null, null, () => {
-        throw boom;
+      extractArchiveToMemoryWithProgress(archive, null, null, {
+        progress: () => {
+          throw boom;
+        },
       }),
       (err) => {
         assert.strictEqual(err.code, 'PROGRESS_CALLBACK_ERROR');
@@ -162,8 +158,11 @@ describe('extractArchiveToMemoryWithProgress', () => {
     const boom = new Error('boom from progress callback');
 
     await assert.rejects(
-      extractArchiveToMemoryWithProgress(archive, null, null, 10, null, null, () => {
-        throw boom;
+      extractArchiveToMemoryWithProgress(archive, null, null, {
+        maxBytes: 10,
+        progress: () => {
+          throw boom;
+        },
       }),
       (err) => {
         assert.strictEqual(err.code, 'QUOTA_EXCEEDED');
@@ -176,13 +175,12 @@ describe('extractArchiveToMemoryWithProgress', () => {
   for (const [name, call, errorMessage] of [
     [
       'listArchiveBytesWithProgress',
-      (progress, data = archive) => listArchiveBytesWithProgress(data, null, null, null, progress),
+      (progress, data = archive) => listArchiveBytesWithProgress(data, null, null, { progress }),
       'listing',
     ],
     [
       'verifyArchiveBytesWithProgress',
-      (progress, data = archive) =>
-        verifyArchiveBytesWithProgress(data, null, null, null, progress),
+      (progress, data = archive) => verifyArchiveBytesWithProgress(data, null, null, { progress }),
       'verification',
     ],
   ]) {
@@ -221,7 +219,7 @@ describe('extractArchiveToMemoryWithProgress', () => {
     });
 
     it(`${name} works without a callback`, async () => {
-      assert.ok(await call(null));
+      assert.ok(await call(undefined));
     });
 
     it(`${name} rejects with PROGRESS_CALLBACK_ERROR when the callback throws`, async () => {
@@ -245,8 +243,10 @@ describe('extractArchiveToMemoryWithProgress', () => {
     const boom = new Error('boom from progress callback');
 
     await assert.rejects(
-      listArchiveBytesWithProgress(Buffer.from('not an archive'), null, null, null, () => {
-        throw boom;
+      listArchiveBytesWithProgress(Buffer.from('not an archive'), null, null, {
+        progress: () => {
+          throw boom;
+        },
       }),
       (err) => {
         assert.notStrictEqual(err.code, 'PROGRESS_CALLBACK_ERROR');

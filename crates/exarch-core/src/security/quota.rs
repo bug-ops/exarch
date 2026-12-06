@@ -98,7 +98,7 @@ pub struct EntryCount(PhantomData<()>);
 #[derive(Debug, Default)]
 #[cfg_attr(
     not(feature = "testing"),
-    allow(
+    expect(
         unreachable_pub,
         reason = "reachable outside the crate only with the testing feature"
     )
@@ -123,7 +123,7 @@ fn check_file_size(size: u64, max: Limit<NonZeroU64>) -> Result<()> {
 
 #[cfg_attr(
     not(feature = "testing"),
-    allow(
+    expect(
         unreachable_pub,
         reason = "reachable outside the crate only with the testing feature"
     )
@@ -321,7 +321,7 @@ impl QuotaTracker {
 }
 
 #[cfg(test)]
-#[allow(
+#[expect(
     clippy::field_reassign_with_default,
     reason = "tests adjust a default value field by field"
 )]

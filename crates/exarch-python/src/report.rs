@@ -1226,10 +1226,6 @@ impl From<VerificationReport> for PyVerificationReport {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::uninlined_format_args,
-    reason = "test assertions use positional format arguments"
-)]
 mod tests {
     use super::*;
 
@@ -1787,6 +1783,7 @@ mod tests {
         use exarch_core::SecurityViolationSubCode;
         use exarch_core::SkipKind;
         use exarch_core::SubCode;
+        use exarch_core::TarRefusalKind;
         use exarch_core::TarSparsePolicy;
         use exarch_core::UnverifiedReason;
         use exarch_core::VerificationStatus;
@@ -1837,6 +1834,7 @@ mod tests {
                 InvalidArchiveSubCode::ALL,
                 InvalidArchiveSubCode::as_str,
             ),
+            literal_line("_TarRefusal", TarRefusalKind::ALL, TarRefusalKind::as_str),
             literal_line("_PathModel", PathModel::ALL, PathModel::as_str),
             literal_line(
                 "_CreatableFormat",

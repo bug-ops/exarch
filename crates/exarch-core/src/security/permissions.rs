@@ -167,7 +167,7 @@ impl CreateMode {
 #[must_use]
 #[cfg_attr(
     not(feature = "testing"),
-    allow(
+    expect(
         unreachable_pub,
         reason = "reachable outside the crate only with the testing feature"
     )

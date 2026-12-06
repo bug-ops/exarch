@@ -37,6 +37,7 @@ use exarch_core::QuotaKind;
 use exarch_core::ReplaceFailure;
 use exarch_core::Restore;
 use exarch_core::TarAmbiguity;
+use exarch_core::TarRefusalKind;
 use exarch_core::TarTrailerRefusal;
 use exarch_core::Violation;
 use exarch_core::ZipBombDetails;
@@ -1124,78 +1125,18 @@ fn tar_ambiguity_context(
         .hint(Some(tar_ambiguity_hint(op, ambiguity)))
 }
 
-/// Why a TAR header was refused, which decides whether the archive is
-/// claimed to be intact.
-#[derive(Clone, Copy)]
-enum TarRefusalNature {
-    /// A sparse construct the reader does not extract; other tools may.
-    Unsupported,
-    /// A GNU sparse entry that `--tar-sparse expand` reads.
-    SparseOptIn,
-    /// Structurally valid, but readers disagree on what it means.
-    Ambiguous,
-    /// A global PAX header over the metadata limit, which only the Rust API
-    /// raises.
-    MetadataLimit,
-    /// A header or record that is not valid TAR.
-    Malformed,
-    /// A variant added to core that is not classified here yet.
-    Unclassified,
-}
-
-impl TarRefusalNature {
-    fn of(ambiguity: &TarAmbiguity) -> Self {
-        match ambiguity {
-            TarAmbiguity::SparseEntry => Self::SparseOptIn,
-            TarAmbiguity::UnsupportedRecord { .. } => Self::Unsupported,
-            TarAmbiguity::GlobalTooLarge { .. } => Self::MetadataLimit,
-            TarAmbiguity::OversizedRecord { .. }
-            | TarAmbiguity::DuplicateRecord { .. }
-            | TarAmbiguity::GlobalOverride { .. }
-            | TarAmbiguity::LocalBeforeGlobal
-            | TarAmbiguity::LongRecordBeforeGlobal
-            | TarAmbiguity::StackedLongRecord { .. }
-            | TarAmbiguity::StackedSizeRecord
-            | TarAmbiguity::PrefixWithoutUstar
-            | TarAmbiguity::DuplicateExtensionHeader { .. }
-            | TarAmbiguity::NonZeroPadding
-            | TarAmbiguity::NonRegularPayload { .. }
-            | TarAmbiguity::DirectoryNamedPayload { .. }
-            | TarAmbiguity::ExtensionBeforeLabel { .. }
-            | TarAmbiguity::SparseMap { .. } => Self::Ambiguous,
-            TarAmbiguity::MalformedRecord
-            | TarAmbiguity::EmptyKey
-            | TarAmbiguity::InvalidSize
-            | TarAmbiguity::UnrecognizedHeader { .. }
-            | TarAmbiguity::NonCanonicalNumber { .. }
-            | TarAmbiguity::ChecksumMismatch
-            | TarAmbiguity::MalformedLongRecord { .. }
-            | TarAmbiguity::WindowMismatch => Self::Malformed,
-            // `TarAmbiguity` is `#[non_exhaustive]`: a variant added in core
-            // gets the least committal wording until it is classified above.
-            _ => Self::Unclassified,
-        }
-    }
-}
-
 /// Advice for a refused TAR header. The archive is called well formed only
 /// where it is, and unlike ZIP no switch relaxes the refusal.
 fn tar_ambiguity_hint(op: Operation, ambiguity: &TarAmbiguity) -> String {
-    let (what, advice) = match TarRefusalNature::of(ambiguity) {
-        TarRefusalNature::Malformed | TarRefusalNature::Unclassified => {
-            return "The archive may be corrupted or malformed: a TAR header is not valid. No \
-                    option relaxes this refusal; re-download it or ask the producer to \
-                    re-create it."
-                .to_owned();
-        }
-        TarRefusalNature::MetadataLimit => {
+    let (what, advice) = match ambiguity.refusal_kind() {
+        TarRefusalKind::MetadataLimit => {
             return format!(
                 "A global PAX header is larger than the TAR metadata limit; the archive is not \
                  necessarily damaged. {}",
                 relaxation_hint(op, Some(PolicySetting::MaxTarMetadataBytes))
             );
         }
-        TarRefusalNature::SparseOptIn => {
+        TarRefusalKind::SparseOptIn => {
             let opt_in = op.accepts(Flag::TarSparse).then(|| {
                 format!(
                     " Use {} {} to read it as a regular file of its real size (holes are \
@@ -1212,18 +1153,26 @@ fn tar_ambiguity_hint(op: Operation, ambiguity: &TarAmbiguity) -> String {
                 opt_in.unwrap_or_default()
             );
         }
-        TarRefusalNature::Unsupported => (
+        TarRefusalKind::Unsupported => (
             "The archive is well formed but uses a TAR construct that is not supported \
              (GNU sparse data); other tools may extract it.",
             "extract it with another tool you trust, or ask the producer to re-create it.",
         ),
         // Another reader may be the one that sees a hidden member, so it is not
         // advised.
-        TarRefusalNature::Ambiguous => (
+        TarRefusalKind::Ambiguous => (
             "The archive is well formed but ambiguous: tools disagree about how to read it, \
              so exarch refuses it deliberately.",
             "ask the producer to re-create it.",
         ),
+        // `Malformed`, and any kind added to the `#[non_exhaustive]` core enum
+        // until it is given an arm here (the drift test below catches that).
+        _ => {
+            return "The archive may be corrupted or malformed: a TAR header is not valid. No \
+                    option relaxes this refusal; re-download it or ask the producer to \
+                    re-create it."
+                .to_owned();
+        }
     };
     let relax = if op.accepts(Flag::ZipConsistency) {
         format!(
@@ -1709,6 +1658,38 @@ mod tests {
             let msg = full_text(&converted);
             assert!(msg.contains("no flag relaxes this check"), "{msg}");
             assert!(!msg.contains("--allow-"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn test_every_tar_refusal_kind_has_its_own_hint_arm() {
+        use exarch_core::ClosedEnum;
+
+        let representatives = [
+            (TarRefusalKind::Malformed, TarAmbiguity::ChecksumMismatch),
+            (TarRefusalKind::Ambiguous, TarAmbiguity::NonZeroPadding),
+            (
+                TarRefusalKind::Unsupported,
+                TarAmbiguity::UnsupportedRecord {
+                    key: "k".to_owned(),
+                },
+            ),
+            (
+                TarRefusalKind::MetadataLimit,
+                TarAmbiguity::GlobalTooLarge { size: 2, limit: 1 },
+            ),
+            (TarRefusalKind::SparseOptIn, TarAmbiguity::SparseEntry),
+        ];
+        let corrupted = |ambiguity: &TarAmbiguity| {
+            tar_ambiguity_hint(Operation::List, ambiguity).contains("may be corrupted")
+        };
+        for kind in <TarRefusalKind as ClosedEnum>::ALL {
+            let (_, ambiguity) = representatives
+                .iter()
+                .find(|(k, _)| k == kind)
+                .unwrap_or_else(|| panic!("{kind:?} has no representative"));
+            assert_eq!(ambiguity.refusal_kind(), *kind);
+            assert_eq!(corrupted(ambiguity), *kind == TarRefusalKind::Malformed);
         }
     }
 

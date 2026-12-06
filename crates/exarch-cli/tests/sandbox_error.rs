@@ -1,6 +1,7 @@
 //! The `--sandbox` outcome rides on the `--json` error envelope too, and a
 //! failed `require` has its own error kind.
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod common;
 
 use assert_cmd::cargo::cargo_bin_cmd;

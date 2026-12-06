@@ -6,5 +6,11 @@
 
 #[path = "../../exarch-core/src/testkit/pax.rs"]
 pub mod pax;
+#[expect(
+    clippy::must_use_candidate,
+    clippy::return_self_not_must_use,
+    clippy::missing_panics_doc,
+    reason = "test helpers panic on malformed fixtures"
+)]
 #[path = "../../exarch-core/src/testkit/raw_zip.rs"]
 pub mod raw_zip;

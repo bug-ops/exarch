@@ -1585,9 +1585,7 @@ fn admit_payload<R: Read>(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::items_after_statements,
-    clippy::uninlined_format_args,
+#[expect(
     clippy::field_reassign_with_default,
     reason = "tests adjust a default value field by field, with items next to their use"
 )]

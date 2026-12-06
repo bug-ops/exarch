@@ -9,7 +9,9 @@
 #![cfg(feature = "encryption")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod common;
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sevenz_patch;
 
 use std::assert_matches;
@@ -389,7 +391,8 @@ fn extract_nested_operation_with_another_key_costs_the_outer_one_nothing() -> Te
 
 #[test]
 fn extract_encrypted_header_archive_derives_its_key_once() -> TestResult {
-    let one_derivation = HEADER_RESERVE + (1u64 << POWER);
+    // The header's own pair is paid by the reservation: the blocks that share
+    // it add nothing.
     let bytes = archive(
         BLOCKS,
         &Keying {
@@ -398,8 +401,8 @@ fn extract_encrypted_header_archive_derives_its_key_once() -> TestResult {
         },
         true,
     );
-    assert_eq!(extract(bytes.clone(), one_derivation, b"alpha")?, BLOCKS);
-    let refused = extract(bytes, one_derivation - 1, b"alpha").unwrap_err();
+    assert_eq!(extract(bytes.clone(), HEADER_RESERVE, b"alpha")?, BLOCKS);
+    let refused = extract(bytes, HEADER_RESERVE - 1, b"alpha").unwrap_err();
     assert!(is_kdf_refusal(&refused), "{refused:?}");
     Ok(())
 }
@@ -515,4 +518,51 @@ fn open_encrypted_header_with_a_corrupt_original_checksum_still_fails_as_before(
         assert_eq!(listed, expected, "{name}: list");
         assert_eq!(verified, expected, "{name}: verify");
     }
+}
+
+/// One file per entry of `salts`, each in its own AES block keyed by that salt.
+fn blocks_archive(salts: &[u8], encrypt_header: bool) -> Vec<u8> {
+    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    writer.set_encrypt_header(encrypt_header);
+    for (index, &salt) in salts.iter().enumerate() {
+        writer.set_content_methods(vec![
+            aes(&Keying {
+                password: "alpha",
+                salt,
+            }),
+            EncoderMethod::COPY.into(),
+        ]);
+        let mut entry = ArchiveEntry::new_file(&format!("f{index}.bin"));
+        entry.has_stream = true;
+        entry.size = 64;
+        writer
+            .push_archive_entry(entry, Some(SourceReader::from(Cursor::new(vec![7u8; 64]))))
+            .unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+#[test]
+fn extract_a_b_a_blocks_derives_exactly_twice() -> TestResult {
+    let two_derivations = 2 * (1u64 << POWER);
+    let bytes = blocks_archive(&[1, 2, 1], false);
+    assert_eq!(extract(bytes.clone(), two_derivations, b"alpha")?, 3);
+    let refused = extract(bytes, two_derivations - 1, b"alpha").unwrap_err();
+    assert!(is_kdf_refusal(&refused), "{refused:?}");
+    Ok(())
+}
+
+#[test]
+fn extract_blocks_with_a_pair_other_than_the_headers_pay_for_it() -> TestResult {
+    // Two distinct block pairs. The writer encrypts the header with the last
+    // pair, so the other block's pair is the one paid for beyond the
+    // reservation, by admission and by decoding alike.
+    let bytes = blocks_archive(&[1, 2], true);
+    let paid = HEADER_RESERVE + (1u64 << POWER);
+    assert_eq!(extract(bytes.clone(), paid, b"alpha")?, 2);
+    let refused = extract(bytes.clone(), paid - 1, b"alpha").unwrap_err();
+    assert!(is_kdf_refusal(&refused), "{refused:?}");
+    let refused = extract(bytes, HEADER_RESERVE, b"alpha").unwrap_err();
+    assert!(is_kdf_refusal(&refused), "{refused:?}");
+    Ok(())
 }

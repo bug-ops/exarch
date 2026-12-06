@@ -33,7 +33,7 @@ const TREE: [&str; 4] = ["", "p.txt", "d", "d/q.txt"];
 struct Fixture {
     #[cfg_attr(
         not(target_os = "macos"),
-        allow(
+        expect(
             dead_code,
             reason = "keeps the directory alive; only macOS cleanup reads it"
         )

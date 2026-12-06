@@ -157,6 +157,7 @@ export interface ExarchNativeError extends Error {
   code: string
   relaxableBy?: undefined
   subCode?: undefined
+  tarRefusal?: undefined
   setting?: undefined
   ioKind?: undefined
   nonUtf8EntryPath?: undefined
@@ -185,6 +186,8 @@ export interface ExarchNativeError extends Error {
 export interface ExarchInvalidArchiveDetail {
   code: 'INVALID_ARCHIVE'
   subCode?: InvalidArchiveSubCode
+  /** On `subCode === 'TAR_AMBIGUITY'` only: why the TAR header was refused. */
+  tarRefusal?: TarRefusal
   /**
    * The path of an `'ENTRY_NAME'` refusal for an entry name that is not valid
    * UTF-8, written injectively: a backslash is `\x5C` and each invalid byte
@@ -211,6 +214,7 @@ export interface ExarchInvalidArchiveDetail {
 export interface ExarchSecurityViolationDetail {
   code: 'SECURITY_VIOLATION'
   subCode: SecurityViolationSubCode
+  tarRefusal?: undefined
   /** On `subCode === 'ENCRYPTED'` only: why the encrypted archive or entry was refused (`'password_required'`, `'wrong_password'`, `'authentication_failed'`, `'wrong_password_or_corrupt'`, `'unusable_password'`, `'weak_encryption_refused'`, `'kdf_cost_exceeded'`); a token newer than this binding reads as a plain string. */
   reason?: 'password_required' | 'wrong_password' | 'authentication_failed' | 'wrong_password_or_corrupt' | 'unusable_password' | 'weak_encryption_refused' | 'kdf_cost_exceeded' | (string & {})
   relaxableBy?: PolicySetting
@@ -236,6 +240,7 @@ export interface ExarchInvalidConfigurationDetail {
   code: 'INVALID_CONFIGURATION'
   setting?: ConfigSetting
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   ioKind?: undefined
   nonUtf8EntryPath?: undefined
@@ -260,6 +265,7 @@ export interface ExarchIoDetail {
   code: 'IO_ERROR'
   ioKind: IoKind
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   nonUtf8EntryPath?: undefined
@@ -284,6 +290,7 @@ export interface ExarchIoDetail {
 export interface ExarchQuotaDetail {
   code: 'QUOTA_EXCEEDED'
   subCode: QuotaSubCode
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined
@@ -305,6 +312,7 @@ export interface ExarchQuotaDetail {
 export interface ExarchZipBombDetail {
   code: 'ZIP_BOMB'
   subCode: ZipBombSubCode
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined
@@ -333,6 +341,7 @@ export interface ExarchSourceNotAccessibleDetail {
   strerror: string
   path: string
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined
@@ -356,6 +365,7 @@ export interface ExarchSourceNotAccessibleDetail {
 export interface ExarchOutputExistsDetail {
   code: 'OUTPUT_EXISTS'
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined
@@ -381,6 +391,7 @@ export interface ExarchSourceNotFoundDetail {
   code: 'SOURCE_NOT_FOUND'
   path: string
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined
@@ -402,6 +413,7 @@ export interface ExarchSourceChangedDetail {
   code: 'SOURCE_CHANGED'
   path: string
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined
@@ -434,6 +446,7 @@ export interface ExarchPlainCodeDetail {
     | 'SOURCE_CHANGED'
   >
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined
@@ -596,6 +609,7 @@ export type ArchiveEntry =
 export interface HeuristicIssueDetail {
   code?: undefined
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined
@@ -1505,6 +1519,28 @@ export interface BackupCleanupFailedWarning {
  */
 export type BackupIdentity = 'verified' | 'unverified'
 
+/** The trailing arguments of `extractArchiveToCallback`. */
+export interface CallbackCallArgs {
+  /** `'host'` (default) or `'portable'`. */
+  pathModel?: PathModel
+  /** The archive format; detected from the leading bytes if omitted. */
+  format?: ArchiveType
+  /** An `AbortSignal` that rejects the call with `ABORT_ERR`. */
+  signal?: AbortSignalLike
+  /** The password of an encrypted ZIP or 7z archive, as a `Uint8Array`. */
+  password?: Uint8Array
+}
+
+/** The trailing arguments of `extractArchiveToCallbackSync`. */
+export interface CallbackSyncCallArgs {
+  /** `'host'` (default) or `'portable'`. */
+  pathModel?: PathModel
+  /** The archive format; detected from the leading bytes if omitted. */
+  format?: ArchiveType
+  /** The password of an encrypted ZIP or 7z archive, as a `Uint8Array`. */
+  password?: Uint8Array
+}
+
 /** Status of a single check category. */
 export type CheckStatus = 'OK' | 'FAILED' | 'WARNING' | 'SKIPPED'
 
@@ -2044,20 +2080,22 @@ export declare function extractArchiveSync(archivePath: string, outputDir: strin
  * * `onEntry` - Called with each entry; may return a promise
  * * `config` - Optional `SecurityConfig` (uses secure defaults if omitted)
  * * `options` - Optional `SinkOptions`
- * * `pathModel` - `'host'` (default) or `'portable'`
- * * `format` - The archive format; detected from the leading bytes if omitted
- * * `signal` - Optional `AbortSignal`. Aborting rejects with `ABORT_ERR` (an
- *   `AbortError`, `cause` is `signal.reason`) and frees the worker, even if
- *   `onEntry` returned a promise that never settles or the iterable stalls.
- *   The abort is noticed when the job starts and while it waits for JavaScript
- *   (an `AsyncIterable` chunk or its close, the promise `onEntry` returned)
- *   and at every read of a `Uint8Array` archive. A pending `onEntry` call is
- *   abandoned, not cancelled
- * * `password` - Optional `Uint8Array` (a `Buffer` works) with the password of
- *   an encrypted ZIP (`WinZip` AES) or 7z (AES-256) archive, as in
- *   `extractArchive`: a string is refused, an empty or over-long password is
- *   `InvalidArg`, exarch wipes its own copy and you wipe yours with
- *   `buf.fill(0)`. It is the last parameter, after `signal`
+ * * `args` - Optional object with the remaining arguments, all optional:
+ *   * `pathModel` - `'host'` (default) or `'portable'`
+ *   * `format` - The archive format; detected from the leading bytes if
+ *     omitted
+ *   * `signal` - `AbortSignal`. Aborting rejects with `ABORT_ERR` (an
+ *     `AbortError`, `cause` is `signal.reason`) and frees the worker, even if
+ *     `onEntry` returned a promise that never settles or the iterable stalls.
+ *     The abort is noticed when the job starts and while it waits for
+ *     JavaScript (an `AsyncIterable` chunk or its close, the promise `onEntry`
+ *     returned) and at every read of a `Uint8Array` archive. A pending
+ *     `onEntry` call is abandoned, not cancelled
+ *   * `password` - `Uint8Array` (a `Buffer` works) with the password of an
+ *     encrypted ZIP (`WinZip` AES) or 7z (AES-256) archive, as in
+ *     `extractArchive`: a string is refused, an empty or over-long password is
+ *     `InvalidArg`, exarch wipes its own copy and you wipe yours with
+ *     `buf.fill(0)`
  *
  * # Returns
  *
@@ -2082,7 +2120,7 @@ export declare function extractArchiveSync(archivePath: string, outputDir: strin
  * });
  * ```
  */
-export declare function extractArchiveToCallback(data: Uint8Array | AsyncIterable<Uint8Array>, onEntry: (entry: MemoryEntry) => void | Promise<void>, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, pathModel?: PathModel | undefined | null, format?: ArchiveType | undefined | null, signal?: AbortSignalLike | undefined | null, password?: Uint8Array | undefined | null): Promise<ExtractionReport>
+export declare function extractArchiveToCallback(data: Uint8Array | AsyncIterable<Uint8Array>, onEntry: (entry: MemoryEntry) => void | Promise<void>, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, args?: CallbackCallArgs | undefined | null): Promise<ExtractionReport>
 
 /**
  * Extract an archive held in memory, handing every verified entry to a
@@ -2097,7 +2135,8 @@ export declare function extractArchiveToCallback(data: Uint8Array | AsyncIterabl
  * # Arguments
  *
  * The arguments of `extractArchiveToCallback`, except that `data` must be a
- * `Uint8Array`, which is copied before `onEntry` first runs.
+ * `Uint8Array`, which is copied before `onEntry` first runs, and `args`
+ * has no `signal`.
  *
  * # Returns
  *
@@ -2114,7 +2153,7 @@ export declare function extractArchiveToCallback(data: Uint8Array | AsyncIterabl
  * extractArchiveToCallbackSync(fs.readFileSync('a.zip'), (entry) => names.push(entry.path));
  * ```
  */
-export declare function extractArchiveToCallbackSync(data: Uint8Array, onEntry: (entry: MemoryEntry) => void, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, pathModel?: PathModel | undefined | null, format?: ArchiveType | undefined | null, password?: Uint8Array | undefined | null): ExtractionReport
+export declare function extractArchiveToCallbackSync(data: Uint8Array, onEntry: (entry: MemoryEntry) => void, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, args?: CallbackSyncCallArgs | undefined | null): ExtractionReport
 
 /**
  * Extract an archive held in memory into memory (async).
@@ -2129,21 +2168,23 @@ export declare function extractArchiveToCallbackSync(data: Uint8Array, onEntry: 
  *   and closed (`return()`) however the call ends
  * * `config` - Optional `SecurityConfig` (uses secure defaults if omitted)
  * * `options` - Optional `SinkOptions`
- * * `maxBytes` - The most bytes to keep: payload (file data, hardlink copies
- *   and symlink targets) plus path bytes plus 256 per entry; defaults to the
- *   config's `maxTotalSize`
- * * `pathModel` - `'host'` (default) or `'portable'`
- * * `format` - The archive format; detected from the leading bytes if omitted
- * * `signal` - Optional `AbortSignal`. Aborting rejects with `ABORT_ERR` (an
- *   `AbortError`, `cause` is `signal.reason`) and frees the worker. The abort
- *   is noticed when the job starts, while it waits for JavaScript (an
- *   `AsyncIterable` chunk or its close), at every read of a `Uint8Array`
- *   archive and, for the `WithProgress` variants, at every progress callback
- * * `password` - Optional `Uint8Array` (a `Buffer` works) with the password of
- *   an encrypted ZIP (`WinZip` AES) or 7z (AES-256) archive, as in
- *   `extractArchive`: a string is refused, an empty or over-long password is
- *   `InvalidArg`, exarch wipes its own copy and you wipe yours with
- *   `buf.fill(0)`. It is the last parameter, after `signal`
+ * * `args` - Optional object with the remaining arguments, all optional:
+ *   * `maxBytes` - The most bytes to keep: payload (file data, hardlink copies
+ *     and symlink targets) plus path bytes plus 256 per entry; defaults to the
+ *     config's `maxTotalSize`
+ *   * `pathModel` - `'host'` (default) or `'portable'`
+ *   * `format` - The archive format; detected from the leading bytes if
+ *     omitted
+ *   * `signal` - `AbortSignal`. Aborting rejects with `ABORT_ERR` (an
+ *     `AbortError`, `cause` is `signal.reason`) and frees the worker. The
+ *     abort is noticed when the job starts, while it waits for JavaScript (an
+ *     `AsyncIterable` chunk or its close), at every read of a `Uint8Array`
+ *     archive and, for the `WithProgress` variants, at every progress callback
+ *   * `password` - `Uint8Array` (a `Buffer` works) with the password of an
+ *     encrypted ZIP (`WinZip` AES) or 7z (AES-256) archive, as in
+ *     `extractArchive`: a string is refused, an empty or over-long password is
+ *     `InvalidArg`, exarch wipes its own copy and you wipe yours with
+ *     `buf.fill(0)`
  *
  * # Returns
  *
@@ -2163,7 +2204,7 @@ export declare function extractArchiveToCallbackSync(data: Uint8Array, onEntry: 
  * const { entries } = await extractArchiveToMemory(fs.readFileSync('a.tar.gz'));
  * ```
  */
-export declare function extractArchiveToMemory(data: Uint8Array | AsyncIterable<Uint8Array>, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, maxBytes?: number | undefined | null, pathModel?: PathModel | undefined | null, format?: ArchiveType | undefined | null, signal?: AbortSignalLike | undefined | null, password?: Uint8Array | undefined | null): Promise<MemoryExtraction>
+export declare function extractArchiveToMemory(data: Uint8Array | AsyncIterable<Uint8Array>, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, args?: MemoryCallArgs | undefined | null): Promise<MemoryExtraction>
 
 /**
  * Extract an archive held in memory into memory (sync).
@@ -2173,7 +2214,10 @@ export declare function extractArchiveToMemory(data: Uint8Array | AsyncIterable<
  *
  * # Arguments
  *
- * The arguments of `extractArchiveToMemory`.
+ * The arguments of `extractArchiveToMemory` up to `options`, then:
+ *
+ * * `args` - Optional object with the `args` of `extractArchiveToMemory`
+ *   except `signal`: `maxBytes`, `pathModel`, `format`, `password`
  *
  * # Returns
  *
@@ -2189,7 +2233,7 @@ export declare function extractArchiveToMemory(data: Uint8Array | AsyncIterable<
  * const { entries } = extractArchiveToMemorySync(fs.readFileSync('a.zip'));
  * ```
  */
-export declare function extractArchiveToMemorySync(data: Uint8Array, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, maxBytes?: number | undefined | null, pathModel?: PathModel | undefined | null, format?: ArchiveType | undefined | null, password?: Uint8Array | undefined | null): MemoryExtraction
+export declare function extractArchiveToMemorySync(data: Uint8Array, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, args?: MemorySyncCallArgs | undefined | null): MemoryExtraction
 
 /**
  * Extract an archive held in memory into memory with a progress callback
@@ -2201,11 +2245,11 @@ export declare function extractArchiveToMemorySync(data: Uint8Array, config?: Se
  *
  * # Arguments
  *
- * The arguments of `extractArchiveToMemory` up to `format`, then:
+ * The arguments of `extractArchiveToMemory` up to `options`, then:
  *
- * * `progress` - Optional progress callback
- * * `signal` - Optional `AbortSignal`, as in `extractArchiveToMemory`
- * * `password` - Optional password, as in `extractArchiveToMemory`
+ * * `args` - Optional object with the `args` of `extractArchiveToMemory`
+ *   (`maxBytes`, `pathModel`, `format`, `signal`, `password`) and
+ *   * `progress` - Progress callback
  *
  * # Returns
  *
@@ -2227,12 +2271,13 @@ export declare function extractArchiveToMemorySync(data: Uint8Array, config?: Se
  * ```javascript
  * const { entries } = await extractArchiveToMemoryWithProgress(
  *   fs.readFileSync('a.tar.gz'),
- *   null, null, null, null, null,
- *   (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`),
+ *   null,
+ *   null,
+ *   { progress: (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`) },
  * );
  * ```
  */
-export declare function extractArchiveToMemoryWithProgress(data: Uint8Array | AsyncIterable<Uint8Array>, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, maxBytes?: number | undefined | null, pathModel?: PathModel | undefined | null, format?: ArchiveType | undefined | null, progress?: (((err: Error | null, arg: ProgressArgs) => any)) | undefined | null, signal?: AbortSignalLike | undefined | null, password?: Uint8Array | undefined | null): Promise<MemoryExtraction>
+export declare function extractArchiveToMemoryWithProgress(data: Uint8Array | AsyncIterable<Uint8Array>, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, args?: MemoryProgressCallArgs | undefined | null): Promise<MemoryExtraction>
 
 /**
  * Extract an archive held in memory into memory with a progress callback
@@ -2245,11 +2290,11 @@ export declare function extractArchiveToMemoryWithProgress(data: Uint8Array | As
  *
  * # Arguments
  *
- * The arguments of `extractArchiveToMemorySync`, then:
+ * The arguments of `extractArchiveToMemorySync` up to `options`, then:
  *
- * * `progress` - Optional progress callback
- * * `password` - Optional password, as in `extractArchiveToMemory`; a string
- *   is refused and an empty or over-long one is `InvalidArg`
+ * * `args` - Optional object with the `args` of `extractArchiveToMemorySync`
+ *   (`maxBytes`, `pathModel`, `format`, `password`) and
+ *   * `progress` - Progress callback
  *
  * # Returns
  *
@@ -2264,12 +2309,13 @@ export declare function extractArchiveToMemoryWithProgress(data: Uint8Array | As
  * ```javascript
  * const { entries } = extractArchiveToMemoryWithProgressSync(
  *   fs.readFileSync('a.tar.gz'),
- *   null, null, null, null, null,
- *   (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`),
+ *   null,
+ *   null,
+ *   { progress: (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`) },
  * );
  * ```
  */
-export declare function extractArchiveToMemoryWithProgressSync(data: Uint8Array, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, maxBytes?: number | undefined | null, pathModel?: PathModel | undefined | null, format?: ArchiveType | undefined | null, progress?: (((err: Error | null, arg: ProgressArgs) => any)) | undefined | null, password?: Uint8Array | undefined | null): MemoryExtraction
+export declare function extractArchiveToMemoryWithProgressSync(data: Uint8Array, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, args?: MemoryProgressSyncCallArgs | undefined | null): MemoryExtraction
 
 /**
  * Extract an archive to the specified directory with a progress callback
@@ -2610,16 +2656,18 @@ export declare function listArchiveBytesSync(data: Uint8Array, config?: Security
  *
  * # Arguments
  *
- * The arguments of `listArchiveBytes` up to `format`, then:
+ * The arguments of `listArchiveBytes` up to `options`, then:
  *
- * * `progress` - Optional progress callback
- * * `signal` - Optional `AbortSignal`, as in `listArchiveBytes`
- * * `password` - Optional `Uint8Array` (a `Buffer` works), as in
- *   `listArchiveBytes`: the password of a password-protected ZIP (`WinZip`
- *   AES) or 7z (AES-256) archive. A string is refused because it cannot be
- *   wiped; an empty or over-long (more than `Password::MAX_LEN` bytes)
- *   password is `InvalidArg`, before the archive is read. exarch wipes its own
- *   copy; wipe yours with `buf.fill(0)`
+ * * `args` - Optional object with the remaining arguments, all optional:
+ *   * `format` - The archive format, as in `listArchiveBytes`
+ *   * `progress` - Progress callback
+ *   * `signal` - `AbortSignal`, as in `listArchiveBytes`
+ *   * `password` - `Uint8Array` (a `Buffer` works), as in `listArchiveBytes`:
+ *     the password of a password-protected ZIP (`WinZip` AES) or 7z (AES-256)
+ *     archive. A string is refused because it cannot be wiped; an empty or
+ *     over-long (more than `Password::MAX_LEN` bytes) password is
+ *     `InvalidArg`, before the archive is read. exarch wipes its own copy;
+ *     wipe yours with `buf.fill(0)`
  *
  * # Returns
  *
@@ -2640,12 +2688,11 @@ export declare function listArchiveBytesSync(data: Uint8Array, config?: Security
  *   fs.readFileSync('archive.zip'),
  *   null,
  *   null,
- *   null,
- *   (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`),
+ *   { progress: (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`) },
  * );
  * ```
  */
-export declare function listArchiveBytesWithProgress(data: Uint8Array | AsyncIterable<Uint8Array>, config?: SecurityConfig | undefined | null, options?: ListOptions | undefined | null, format?: ArchiveType | undefined | null, progress?: (((err: Error | null, arg: ProgressArgs) => any)) | undefined | null, signal?: AbortSignalLike | undefined | null, password?: Uint8Array | undefined | null): Promise<ArchiveManifest>
+export declare function listArchiveBytesWithProgress(data: Uint8Array | AsyncIterable<Uint8Array>, config?: SecurityConfig | undefined | null, options?: ListOptions | undefined | null, args?: ProgressCallArgs | undefined | null): Promise<ArchiveManifest>
 
 /**
  * List the contents of an archive held in memory with a progress callback
@@ -2869,6 +2916,20 @@ export interface ManifestSymlinkEntry {
  */
 export type MarkPropagation = 'never' | 'when_marked'
 
+/** The trailing arguments of `extractArchiveToMemory`. */
+export interface MemoryCallArgs {
+  /** The most bytes to keep; defaults to the config's `maxTotalSize`. */
+  maxBytes?: number
+  /** `'host'` (default) or `'portable'`. */
+  pathModel?: PathModel
+  /** The archive format; detected from the leading bytes if omitted. */
+  format?: ArchiveType
+  /** An `AbortSignal` that rejects the call with `ABORT_ERR`. */
+  signal?: AbortSignalLike
+  /** The password of an encrypted ZIP or 7z archive, as a `Uint8Array`. */
+  password?: Uint8Array
+}
+
 /** A directory the archive names explicitly. */
 export interface MemoryDirectoryEntry {
   /** Entry path, relative, as delivered by extraction. */
@@ -2919,6 +2980,42 @@ export interface MemoryHardlinkEntry {
   target: string
 }
 
+/** The trailing arguments of `extractArchiveToMemoryWithProgress`. */
+export interface MemoryProgressCallArgs {
+  /** The most bytes to keep; defaults to the config's `maxTotalSize`. */
+  maxBytes?: number
+  /** `'host'` (default) or `'portable'`. */
+  pathModel?: PathModel
+  /** The archive format; detected from the leading bytes if omitted. */
+  format?: ArchiveType
+  /**
+   * Called once per entry with `(err, [path, total, current,
+   * bytesWritten])`.
+   */
+  progress?: (err: Error | null, arg: ProgressArgs) => any
+  /** An `AbortSignal` that rejects the call with `ABORT_ERR`. */
+  signal?: AbortSignalLike
+  /** The password of an encrypted ZIP or 7z archive, as a `Uint8Array`. */
+  password?: Uint8Array
+}
+
+/** The trailing arguments of `extractArchiveToMemoryWithProgressSync`. */
+export interface MemoryProgressSyncCallArgs {
+  /** The most bytes to keep; defaults to the config's `maxTotalSize`. */
+  maxBytes?: number
+  /** `'host'` (default) or `'portable'`. */
+  pathModel?: PathModel
+  /** The archive format; detected from the leading bytes if omitted. */
+  format?: ArchiveType
+  /**
+   * Called once per entry with `(err, [path, total, current,
+   * bytesWritten])`.
+   */
+  progress?: (err: Error | null, arg: ProgressArgs) => any
+  /** The password of an encrypted ZIP or 7z archive, as a `Uint8Array`. */
+  password?: Uint8Array
+}
+
 /** A symbolic link extracted into memory as data. */
 export interface MemorySymlinkEntry {
   /** Entry path, relative, as delivered by extraction. */
@@ -2927,6 +3024,18 @@ export interface MemorySymlinkEntry {
   kind: SymlinkKind
   /** The target as the archive spells it, relative to the link. */
   target: string
+}
+
+/** The trailing arguments of `extractArchiveToMemorySync`. */
+export interface MemorySyncCallArgs {
+  /** The most bytes to keep; defaults to the config's `maxTotalSize`. */
+  maxBytes?: number
+  /** `'host'` (default) or `'portable'`. */
+  pathModel?: PathModel
+  /** The archive format; detected from the leading bytes if omitted. */
+  format?: ArchiveType
+  /** The password of an encrypted ZIP or 7z archive, as a `Uint8Array`. */
+  password?: Uint8Array
 }
 
 /** A link whose archive stores no target. */
@@ -2994,6 +3103,24 @@ export type PathModel = 'host' | 'portable'
  * current value refused the entry.
  */
 export type PolicySetting = 'symlinks' | 'hardlinks' | 'solid_archives' | 'banned_components' | 'max_path_depth' | 'windows_reserved_names' | 'max_tar_metadata_bytes' | 'repeated_paths'
+
+/**
+ * The trailing arguments of `listArchiveBytesWithProgress` and
+ * `verifyArchiveBytesWithProgress`.
+ */
+export interface ProgressCallArgs {
+  /** The archive format; detected from the leading bytes if omitted. */
+  format?: ArchiveType
+  /**
+   * Called once per entry with `(err, [path, total, current,
+   * bytesWritten])`.
+   */
+  progress?: (err: Error | null, arg: ProgressArgs) => any
+  /** An `AbortSignal` that rejects the call with `ABORT_ERR`. */
+  signal?: AbortSignalLike
+  /** The password of an encrypted ZIP or 7z archive, as a `Uint8Array`. */
+  password?: Uint8Array
+}
 
 /**
  * What makes a destination too important to replace as a whole (the
@@ -3136,6 +3263,12 @@ export type StoredTargets = 'skip' | 'read'
 
 /** The `kind` of a [`MemorySymlinkEntry`]. */
 export type SymlinkKind = 'symlink'
+
+/**
+ * Value of the `tarRefusal` property of an `INVALID_ARCHIVE` error whose
+ * `subCode` is `'TAR_AMBIGUITY'`: why the TAR header was refused.
+ */
+export type TarRefusal = 'MALFORMED' | 'AMBIGUOUS' | 'UNSUPPORTED' | 'METADATA_LIMIT' | 'SPARSE_OPT_IN'
 
 /**
  * How old GNU sparse (`S`) TAR entries are handled.
@@ -3437,16 +3570,18 @@ export declare function verifyArchiveBytesSync(data: Uint8Array, config?: Securi
  *
  * # Arguments
  *
- * The arguments of `verifyArchiveBytes` up to `format`, then:
+ * The arguments of `verifyArchiveBytes` up to `options`, then:
  *
- * * `progress` - Optional progress callback
- * * `signal` - Optional `AbortSignal`, as in `listArchiveBytes`
- * * `password` - Optional `Uint8Array` (a `Buffer` works), as in
- *   `listArchiveBytes`: the password of a password-protected ZIP (`WinZip`
- *   AES) or 7z (AES-256) archive. A string is refused because it cannot be
- *   wiped; an empty or over-long (more than `Password::MAX_LEN` bytes)
- *   password is `InvalidArg`, before the archive is read. exarch wipes its own
- *   copy; wipe yours with `buf.fill(0)`
+ * * `args` - Optional object with the remaining arguments, all optional:
+ *   * `format` - The archive format, as in `verifyArchiveBytes`
+ *   * `progress` - Progress callback
+ *   * `signal` - `AbortSignal`, as in `verifyArchiveBytes`
+ *   * `password` - `Uint8Array` (a `Buffer` works), as in
+ *     `verifyArchiveBytes`: the password of a password-protected ZIP (`WinZip`
+ *     AES) or 7z (AES-256) archive. A string is refused because it cannot be
+ *     wiped; an empty or over-long (more than `Password::MAX_LEN` bytes)
+ *     password is `InvalidArg`, before the archive is read. exarch wipes its
+ *     own copy; wipe yours with `buf.fill(0)`
  *
  * # Returns
  *
@@ -3467,12 +3602,11 @@ export declare function verifyArchiveBytesSync(data: Uint8Array, config?: Securi
  *   fs.readFileSync('archive.zip'),
  *   null,
  *   null,
- *   null,
- *   (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`),
+ *   { progress: (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`) },
  * );
  * ```
  */
-export declare function verifyArchiveBytesWithProgress(data: Uint8Array | AsyncIterable<Uint8Array>, config?: SecurityConfig | undefined | null, options?: VerificationOptions | undefined | null, format?: ArchiveType | undefined | null, progress?: (((err: Error | null, arg: ProgressArgs) => any)) | undefined | null, signal?: AbortSignalLike | undefined | null, password?: Uint8Array | undefined | null): Promise<VerificationReport>
+export declare function verifyArchiveBytesWithProgress(data: Uint8Array | AsyncIterable<Uint8Array>, config?: SecurityConfig | undefined | null, options?: VerificationOptions | undefined | null, args?: ProgressCallArgs | undefined | null): Promise<VerificationReport>
 
 /**
  * Verify the security of an archive held in memory with a progress callback

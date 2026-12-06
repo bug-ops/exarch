@@ -13,6 +13,7 @@ use super::redaction::sanitize_io_error_for_error;
 use super::redaction::sanitize_path_for_error;
 use super::replace::Restore;
 use super::replace::RestoreKind;
+use super::tar_ambiguity::TarRefusalKind;
 use super::types::ArchiveError;
 use super::types::DestinationStep;
 use super::types::OccupancyDetail;
@@ -355,6 +356,14 @@ pub enum FfiKind {
         /// Finer classification, when the failure has one.
         sub_code: Option<InvalidArchiveSubCode>,
     },
+    /// A TAR header that readers resolve differently or that is not valid
+    /// TAR; its [`ErrorCode`] is [`ErrorCode::InvalidArchive`] and its
+    /// sub-code [`InvalidArchiveSubCode::TarAmbiguity`].
+    #[non_exhaustive]
+    TarAmbiguity {
+        /// Why the header was refused.
+        refusal: TarRefusalKind,
+    },
     /// I/O failure of the given kind.
     Io(std::io::ErrorKind),
     /// Invalid permission bits.
@@ -396,6 +405,7 @@ impl FfiKind {
             | Self::ZipInconsistency
             | Self::QuotaExceeded { .. }
             | Self::InvalidArchive { .. }
+            | Self::TarAmbiguity { .. }
             | Self::Io(_)
             | Self::InvalidPermissions
             | Self::Cancelled
@@ -407,6 +417,30 @@ impl FfiKind {
             | Self::UnknownFormat
             | Self::InvalidConfiguration { .. } => None,
         }
+    }
+
+    /// Why a TAR header was refused, when this is a
+    /// [`InvalidArchiveSubCode::TarAmbiguity`] refusal.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use exarch_core::ArchiveError;
+    /// use exarch_core::TarAmbiguity;
+    /// use exarch_core::TarRefusalKind;
+    ///
+    /// let err = ArchiveError::TarAmbiguity(TarAmbiguity::SparseEntry);
+    /// assert_eq!(
+    ///     err.ffi_kind().tar_refusal(),
+    ///     Some(TarRefusalKind::SparseOptIn)
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn tar_refusal(&self) -> Option<TarRefusalKind> {
+        let Self::TarAmbiguity { refusal } = self else {
+            return None;
+        };
+        Some(*refusal)
     }
 
     /// The configuration setting or input that was refused, if this is a
@@ -423,6 +457,7 @@ impl FfiKind {
             | Self::QuotaExceeded { .. }
             | Self::SecurityViolation { .. }
             | Self::InvalidArchive { .. }
+            | Self::TarAmbiguity { .. }
             | Self::Io(_)
             | Self::InvalidPermissions
             | Self::Cancelled
@@ -443,6 +478,9 @@ impl FfiKind {
             Self::InvalidArchive {
                 sub_code: Some(code),
             } => Some(SubCode::InvalidArchive(*code)),
+            Self::TarAmbiguity { .. } => {
+                Some(SubCode::InvalidArchive(InvalidArchiveSubCode::TarAmbiguity))
+            }
             Self::ZipBomb { scope } => Some(SubCode::ZipBomb(*scope)),
             Self::QuotaExceeded { kind } => Some(SubCode::Quota(*kind)),
             Self::InvalidArchive { sub_code: None }
@@ -474,7 +512,7 @@ impl FfiKind {
             Self::ZipInconsistency => ErrorCode::ZipInconsistency,
             Self::QuotaExceeded { .. } => ErrorCode::QuotaExceeded,
             Self::SecurityViolation { .. } => ErrorCode::SecurityViolation,
-            Self::InvalidArchive { .. } => ErrorCode::InvalidArchive,
+            Self::InvalidArchive { .. } | Self::TarAmbiguity { .. } => ErrorCode::InvalidArchive,
             Self::Io(_) => ErrorCode::IoError,
             Self::InvalidPermissions => ErrorCode::InvalidPermissions,
             Self::Cancelled => ErrorCode::Cancelled,
@@ -515,6 +553,7 @@ impl FfiKind {
             | Self::QuotaExceeded { .. }
             | Self::SecurityViolation { .. }
             | Self::InvalidArchive { .. }
+            | Self::TarAmbiguity { .. }
             | Self::InvalidPermissions
             | Self::Cancelled
             | Self::SourceNotFound
@@ -891,8 +930,8 @@ impl ArchiveError {
             Self::InvalidArchive(m) => FfiKind::InvalidArchive {
                 sub_code: m.sub_code(),
             },
-            Self::TarAmbiguity(_) => FfiKind::InvalidArchive {
-                sub_code: Some(InvalidArchiveSubCode::TarAmbiguity),
+            Self::TarAmbiguity(ambiguity) => FfiKind::TarAmbiguity {
+                refusal: ambiguity.refusal_kind(),
             },
             Self::TarTrailer(refusal) => {
                 if refusal.is_policy_refusal() {
@@ -1336,9 +1375,11 @@ mod tests {
                 SecurityViolationSubCode::TarTrailer
             ))
         );
-        let kind = FfiKind::InvalidArchive {
-            sub_code: Some(InvalidArchiveSubCode::TarAmbiguity),
+        let kind = FfiKind::TarAmbiguity {
+            refusal: TarRefusalKind::Ambiguous,
         };
+        assert_eq!(kind.code(), ErrorCode::InvalidArchive);
+        assert_eq!(kind.tar_refusal(), Some(TarRefusalKind::Ambiguous));
         assert_eq!(kind.relaxable_by(), None);
         assert_eq!(kind.sub_code().map(SubCode::as_str), Some("TAR_AMBIGUITY"));
         assert_eq!(
@@ -1680,13 +1721,16 @@ mod tests {
         use super::super::tar_trailer::TarTrailerRefusal as R;
         use super::super::tar_trailer::TrailerCorruption;
 
-        let ambiguity = Some(InvalidArchiveSubCode::TarAmbiguity);
         let trailer = Some(InvalidArchiveSubCode::TarTrailer);
         let invalid = |sub_code| FfiKind::InvalidArchive { sub_code };
 
         for variant in every_tar_ambiguity() {
+            let refusal = variant.refusal_kind();
             let error = ArchiveError::TarAmbiguity(variant);
-            assert_eq!(error.ffi_kind(), invalid(ambiguity), "{error:?}");
+            let kind = error.ffi_kind();
+            assert_eq!(kind, FfiKind::TarAmbiguity { refusal }, "{error:?}");
+            assert_eq!(kind.sub_code().map(SubCode::as_str), Some("TAR_AMBIGUITY"));
+            assert_eq!(kind.code(), ErrorCode::InvalidArchive);
         }
 
         for refusal in [
@@ -1728,7 +1772,23 @@ mod tests {
             ExtractionReport::default(),
             PartialWrites::Kept,
         ));
-        assert_eq!(wrapped.ffi_kind(), invalid(ambiguity));
+        assert_eq!(
+            wrapped.ffi_kind(),
+            FfiKind::TarAmbiguity {
+                refusal: TarRefusalKind::SparseOptIn
+            }
+        );
+    }
+
+    #[test]
+    fn test_every_tar_refusal_kind_is_produced_by_some_ambiguity() {
+        let produced: Vec<_> = every_tar_ambiguity()
+            .iter()
+            .map(super::super::tar_ambiguity::TarAmbiguity::refusal_kind)
+            .collect();
+        for kind in TarRefusalKind::ALL {
+            assert!(produced.contains(kind), "{kind:?} has no TarAmbiguity");
+        }
     }
 
     #[test]

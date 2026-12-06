@@ -46,20 +46,16 @@ describe('list functions take config, options, format', () => {
 
   it('listArchiveBytesWithProgress', async () => {
     let calls = 0;
-    const manifest = await listArchiveBytesWithProgress(
-      SYMLINK_7Z,
-      config(),
-      read(),
-      'SevenZ',
-      () => {
+    const manifest = await listArchiveBytesWithProgress(SYMLINK_7Z, config(), read(), {
+      format: 'SevenZ',
+      progress: () => {
         calls += 1;
       },
-      null
-    );
+    });
     assert.strictEqual(symlinkState(manifest), 'recorded');
     assert.ok(calls > 0);
     assert.throws(() =>
-      listArchiveBytesWithProgress(SYMLINK_7Z, read(), config(), 'SevenZ', null, null)
+      listArchiveBytesWithProgress(SYMLINK_7Z, read(), config(), { format: 'SevenZ' })
     );
   });
 

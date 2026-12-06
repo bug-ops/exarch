@@ -3,10 +3,6 @@
 //! These tests use proptest to generate arbitrary inputs and verify
 //! security properties hold across a wide range of cases.
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
-#![allow(
-    clippy::field_reassign_with_default,
-    reason = "tests adjust a default value field by field"
-)]
 #![expect(clippy::expect_used, reason = "integration test helpers")]
 
 use std::ffi::OsStr;
@@ -458,7 +454,7 @@ proptest! {
         use exarch_core::validate_compression_ratio;
 
         let config = SecurityConfig::default(); // max_compression_ratio = 1000.0
-        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation, reason = "test sizes are small and non-negative")]
+        #[expect(clippy::cast_sign_loss, clippy::cast_possible_truncation, reason = "test sizes are small and non-negative")]
         let uncompressed = (compressed as f64 * ratio) as u64;
 
         let result = validate_compression_ratio(Compressed(compressed), Uncompressed(uncompressed), &config);

@@ -27,6 +27,7 @@ use exarch_core::list_archive;
 use exarch_core::non_zero;
 use tempfile::TempDir;
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod common;
 
 const KIB: u64 = 1024;

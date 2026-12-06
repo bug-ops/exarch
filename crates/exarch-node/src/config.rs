@@ -1994,8 +1994,7 @@ impl VerificationOptions {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::float_cmp,
+#[expect(
     clippy::unreadable_literal,
     clippy::manual_string_new,
     clippy::uninlined_format_args,

@@ -339,3 +339,22 @@ fn a_sparse_entry_is_refused_under_the_refuse_policy() {
         ArchiveError::TarAmbiguity(TarAmbiguity::SparseEntry)
     );
 }
+
+#[test]
+fn the_exemption_keeps_its_path_and_meter_once_it_is_used_up() {
+    let (mut reader, handle) = budgeted_reader(Cursor::new(vec![1u8; 8]), 4096);
+    handle.set_exemption(Exemption {
+        left: 5,
+        meter: SkipMeter::Metered,
+        path: "hole.bin".into(),
+    });
+
+    let mut buf = [0u8; 8];
+    assert_eq!(reader.read(&mut buf).unwrap(), 5);
+
+    assert_eq!(handle.exempt(), 0);
+    assert_eq!(handle.peek_exemption(), Some((0, SkipMeter::Metered)));
+    let taken = handle.take_exemption().unwrap();
+    assert_eq!(&*taken.path, "hole.bin");
+    assert_eq!(handle.peek_exemption(), None);
+}

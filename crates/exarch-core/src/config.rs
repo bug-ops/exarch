@@ -2529,7 +2529,7 @@ impl ListOptions {
 }
 
 #[cfg(test)]
-#[allow(
+#[expect(
     clippy::field_reassign_with_default,
     reason = "tests adjust a default value field by field"
 )]
@@ -2784,7 +2784,6 @@ mod tests {
             "10k file count limit"
         );
         assert_eq!(config.max_path_depth.get(), 32, "32 level depth limit");
-        #[allow(clippy::float_cmp, reason = "tests assert exact float values")]
         {
             assert_eq!(
                 config.max_compression_ratio.get(),

@@ -65,7 +65,7 @@ enum CreatedOwnerBits {
 /// made under it could inherit a deny entry and become impossible to remove.
 #[cfg_attr(
     not(unix),
-    allow(
+    expect(
         dead_code,
         reason = "only Unix hosts seed a staging directory with the destination's inheritance"
     )
@@ -638,7 +638,7 @@ impl StagingDir {
     ///
     /// Never fails: there is no descriptor to duplicate.
     #[cfg(not(unix))]
-    #[allow(
+    #[expect(
         clippy::unnecessary_wraps,
         reason = "keeps the call site platform-neutral"
     )]
@@ -729,7 +729,7 @@ impl StagingDir {
     }
 
     #[cfg(not(unix))]
-    #[allow(
+    #[expect(
         clippy::unnecessary_wraps,
         clippy::needless_pass_by_value,
         reason = "keeps the call site platform-neutral"
@@ -787,7 +787,7 @@ impl StagingDir {
     #[cfg(unix)]
     #[cfg_attr(
         not(target_os = "macos"),
-        allow(
+        expect(
             unused_mut,
             reason = "only macOS records that the stage holds the run's own entries"
         )
@@ -962,7 +962,7 @@ impl StagingDir {
         // The survival check in `discard` reports a removal that failed.
         #[cfg_attr(
             not(target_os = "macos"),
-            allow(unused_variables, reason = "only macOS sweeps what is left")
+            expect(unused_variables, reason = "only macOS sweeps what is left")
         )]
         let emptied = super::remove::remove_children(self.pin.as_file());
         #[cfg(target_os = "macos")]

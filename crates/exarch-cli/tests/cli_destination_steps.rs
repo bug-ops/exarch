@@ -6,6 +6,10 @@
 #![expect(clippy::expect_used, reason = "integration test helpers")]
 #![expect(clippy::disallowed_methods, reason = "integration test fixture setup")]
 
+#[cfg_attr(
+    unix,
+    expect(dead_code, reason = "helpers are used by only some test binaries")
+)]
 mod common;
 
 use common::Member;

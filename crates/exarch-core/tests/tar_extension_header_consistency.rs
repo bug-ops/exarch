@@ -10,6 +10,7 @@
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
 #[path = "../src/testkit/mod.rs"]
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod testkit;
 
 use std::assert_matches;

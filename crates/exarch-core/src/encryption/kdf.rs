@@ -8,13 +8,14 @@
 //! `formats::sevenz::raw_key`), so the library's slot is never used.
 //!
 //! [`KdfRuns`] charges against `max_kdf_work` at admission, before any block
-//! is decoded: it walks the AES blocks in archive order and charges `2^power`
-//! for each change of pair (power, salt). An operation derives each distinct
-//! pair at most once, so what it derives never exceeds that charge.
+//! is decoded: it charges `2^power` once per distinct pair (power, salt), the
+//! same rule decoding follows, so what an operation derives never exceeds what
+//! admission charged. Both take their limit from one [`KdfBudget`].
 //!
 //! Not covered: other users of sevenz-rust2 in the same process, and the
 //! `Read`/`Seek` calls of the archive source.
 
+use std::collections::HashSet;
 use std::io;
 use std::num::NonZeroU64;
 
@@ -32,7 +33,7 @@ use crate::formats::io_marker::IoMarker;
 pub(crate) const MAX_POWER: u8 = 24;
 
 /// The `NumCyclesPower` that selects raw-key mode: no derivation at all.
-const RAW_KEY_POWER: u8 = 0x3F;
+pub(crate) const RAW_KEY_POWER: u8 = 0x3F;
 
 /// Work reserved for the key of an encrypted header, which is derived inside
 /// `Archive::read` before any coder is visible.
@@ -261,9 +262,51 @@ pub(crate) enum KeySource<'a> {
     Header(KeyMode),
     /// A block's AES coder, with its properties.
     Block(&'a [u8]),
-    /// An AES coder of a block whose build order is not known, charged at its
-    /// full cost whatever the slot held.
-    Uncached(&'a [u8]),
+}
+
+/// The `max_kdf_work` limit of one operation, with what is already paid for.
+///
+/// The one statement of the rule both admission ([`KdfRuns`]) and decoding
+/// follow: the header reservation (when the header is encrypted) plus the
+/// distinct pairs derived must stay within the limit, and the header's own pair
+/// is not charged again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KdfBudget {
+    limit: NonZeroU64,
+    reserve: u64,
+    prepaid: Option<AesParams>,
+}
+
+impl KdfBudget {
+    /// A budget of `limit` rounds for an archive with a plain header.
+    pub(crate) const fn plain(limit: NonZeroU64) -> Self {
+        Self {
+            limit,
+            reserve: 0,
+            prepaid: None,
+        }
+    }
+
+    /// A budget of `limit` rounds for an archive with an encrypted header,
+    /// reserving [`HEADER_RESERVE`]; `prepaid` is the header's key pair once
+    /// it is known, which data blocks reuse without a second derivation.
+    pub(crate) const fn encrypted_header(limit: NonZeroU64, prepaid: Option<AesParams>) -> Self {
+        Self {
+            limit,
+            reserve: HEADER_RESERVE,
+            prepaid,
+        }
+    }
+
+    /// Whether `derived` rounds on top of the reservation fit the limit.
+    pub(crate) const fn admits(&self, derived: u64) -> bool {
+        self.reserve.saturating_add(derived) <= self.limit.get()
+    }
+
+    /// Whether `params` is the header's pair, whose derivation is already paid.
+    fn is_prepaid(&self, params: &AesParams) -> bool {
+        self.prepaid.as_ref() == Some(params)
+    }
 }
 
 /// Why a 7z AES key cannot be admitted, in the order it is checked.
@@ -313,22 +356,21 @@ impl From<KdfRepeatExceeded> for ArchiveError {
     }
 }
 
-/// The derivation runs of one operation against its `max_kdf_work` budget.
+/// The derivation runs of one operation against its [`KdfBudget`].
 #[derive(Debug)]
 pub(crate) struct KdfRuns {
-    budget: u64,
+    budget: KdfBudget,
     spent: u64,
-    last: Option<AesParams>,
+    charged: HashSet<AesParams>,
 }
 
 impl KdfRuns {
-    /// A fresh account under `budget`, with the header's reservation charged
-    /// when the header is encrypted.
-    pub(crate) const fn new(budget: NonZeroU64, header_encrypted: bool) -> Self {
+    /// A fresh account under `budget`.
+    pub(crate) fn new(budget: KdfBudget) -> Self {
         Self {
-            budget: budget.get(),
-            spent: if header_encrypted { HEADER_RESERVE } else { 0 },
-            last: None,
+            budget,
+            spent: 0,
+            charged: HashSet::new(),
         }
     }
 
@@ -362,7 +404,6 @@ impl KdfRuns {
     pub(crate) fn admit_source(&mut self, source: KeySource<'_>) -> Result<(), KeyRefusal> {
         match source {
             KeySource::Block(properties) => self.admit(properties),
-            KeySource::Uncached(properties) => self.admit_uncached(properties),
             KeySource::Header(KeyMode::RawKey) => Err(KeyRefusal::Refused(
                 EncryptionRefusal::WeakEncryptionRefused,
             )),
@@ -370,20 +411,22 @@ impl KdfRuns {
         }
     }
 
-    /// Rounds charged so far.
+    /// Rounds charged so far, without the header reservation.
     #[cfg(test)]
     pub(crate) const fn spent(&self) -> u64 {
         self.spent
     }
 
     fn within_budget(&self) -> Result<(), KeyRefusal> {
-        if self.spent > self.budget {
-            return Err(KeyRefusal::Refused(EncryptionRefusal::KdfCostExceeded));
-        }
-        Ok(())
+        self.budget
+            .admits(self.spent)
+            .ok_or(KeyRefusal::Refused(EncryptionRefusal::KdfCostExceeded))
     }
 
-    /// Charges the block whose AES coder has `properties`.
+    /// Charges the block whose AES coder has `properties`: `2^power` the first
+    /// time its pair is seen, nothing for a pair already charged or prepaid by
+    /// the header. The budget is checked on every call, so a refusal stays
+    /// refused for every later key.
     ///
     /// A power above [`MAX_POWER`] is refused before `2^power` is computed, and
     /// the sum saturates.
@@ -394,30 +437,11 @@ impl KdfRuns {
     /// `WeakEncryptionRefused` for raw-key mode and `KdfCostExceeded` for a
     /// power above the cap or a total above the budget.
     pub(crate) fn admit(&mut self, properties: &[u8]) -> Result<(), KeyRefusal> {
-        self.admit_coder(properties, true)
-    }
-
-    /// Like [`admit`](Self::admit), but charges the coder in full and forgets
-    /// what the previous block left cached.
-    ///
-    /// For a block whose coders are built in an order exarch cannot see (a
-    /// multi-input coder): each coder derives at most once, so the sum over
-    /// its AES coders bounds the derivations whatever the order.
-    ///
-    /// # Errors
-    ///
-    /// The refusals of [`admit`](Self::admit).
-    pub(crate) fn admit_uncached(&mut self, properties: &[u8]) -> Result<(), KeyRefusal> {
-        self.admit_coder(properties, false)
-    }
-
-    fn admit_coder(&mut self, properties: &[u8], reuse_cached: bool) -> Result<(), KeyRefusal> {
         let params = AesParams::parse(properties).ok_or(KeyRefusal::Malformed)?;
         let derivable = params.derivable()?;
-        if !reuse_cached || self.last.as_ref() != Some(&params) {
+        if !self.budget.is_prepaid(&params) && self.charged.insert(params) {
             self.spent = self.spent.saturating_add(derivable.rounds());
         }
-        self.last = reuse_cached.then_some(params);
         self.within_budget()
     }
 }
@@ -438,8 +462,12 @@ mod tests {
         last.checked_add(1).unwrap()
     }
 
-    fn budget(rounds: u64) -> NonZeroU64 {
+    fn limit(rounds: u64) -> NonZeroU64 {
         NonZeroU64::new(rounds).unwrap()
+    }
+
+    fn plain(rounds: u64) -> KdfRuns {
+        KdfRuns::new(KdfBudget::plain(limit(rounds)))
     }
 
     #[test]
@@ -516,47 +544,30 @@ mod tests {
     }
 
     #[test]
-    fn an_uncached_admission_charges_every_coder_and_forgets_the_pair() {
-        let mut runs = KdfRuns::new(budget(3 << 19), false);
-        let block = [19, 0];
-        for _ in 0..3 {
-            assert_eq!(runs.admit_uncached(&block), Ok(()));
+    fn a_distinct_pair_is_charged_once_however_the_blocks_alternate() {
+        let (a, b) = (props(19, &[1]), props(19, &[2]));
+        let mut runs = plain(1 << 20);
+        for block in [&a, &b, &a, &b, &a] {
+            assert_eq!(runs.admit(block), Ok(()));
         }
-        assert_eq!(runs.spent(), 3 << 19);
-        assert_eq!(
-            runs.admit_uncached(&block),
-            Err(KeyRefusal::Refused(EncryptionRefusal::KdfCostExceeded))
-        );
-        let mut runs = KdfRuns::new(budget(u64::MAX), false);
-        assert_eq!(runs.admit_uncached(&block), Ok(()));
-        assert_eq!(runs.admit(&block), Ok(()));
-        assert_eq!(runs.spent(), 2 << 19);
+        assert_eq!(runs.spent(), 1 << 20);
     }
 
     #[test]
-    fn a_repeated_pair_is_charged_once() {
-        let mut runs = KdfRuns::new(budget(1 << 19), false);
-        let block = [19, 0];
-        for _ in 0..1000 {
-            assert_eq!(runs.admit(&block), Ok(()));
-        }
-    }
-
-    #[test]
-    fn a_changing_tail_is_charged_per_change() {
-        let mut runs = KdfRuns::new(budget(3 << 19), false);
+    fn a_new_pair_over_the_budget_is_refused_and_the_refusal_is_sticky() {
+        let mut runs = plain(3 << 19);
         for round in 1u8..=3 {
             assert_eq!(runs.admit(&props(19, &[round])), Ok(()));
         }
-        assert_eq!(
-            runs.admit(&props(19, &[round_after(3)])),
-            Err(KeyRefusal::Refused(EncryptionRefusal::KdfCostExceeded))
-        );
+        let over = Err(KeyRefusal::Refused(EncryptionRefusal::KdfCostExceeded));
+        assert_eq!(runs.admit(&props(19, &[round_after(3)])), over);
+        assert_eq!(runs.admit(&props(19, &[round_after(3)])), over);
+        assert_eq!(runs.admit(&props(19, &[1])), over);
     }
 
     #[test]
     fn the_header_reservation_counts_against_the_budget() {
-        let mut runs = KdfRuns::new(budget(HEADER_RESERVE), true);
+        let mut runs = KdfRuns::new(KdfBudget::encrypted_header(limit(HEADER_RESERVE), None));
         assert_eq!(
             runs.admit(&[19, 0]),
             Err(KeyRefusal::Refused(EncryptionRefusal::KdfCostExceeded))
@@ -564,8 +575,21 @@ mod tests {
     }
 
     #[test]
+    fn the_headers_own_pair_is_not_charged_again() {
+        let header_pair = AesParams::parse(&[19, 0]).unwrap();
+        let budget = KdfBudget::encrypted_header(limit(HEADER_RESERVE), Some(header_pair));
+        let mut runs = KdfRuns::new(budget);
+        assert_eq!(runs.admit(&[19, 0]), Ok(()));
+        assert_eq!(runs.spent(), 0);
+        assert_eq!(
+            runs.admit(&props(19, &[1])),
+            Err(KeyRefusal::Refused(EncryptionRefusal::KdfCostExceeded))
+        );
+    }
+
+    #[test]
     fn raw_key_mode_is_weak_and_high_powers_exceed_the_cost() {
-        let mut runs = KdfRuns::new(budget(u64::MAX), false);
+        let mut runs = plain(u64::MAX);
         assert_eq!(
             runs.admit(&[0x3F, 0]),
             Err(KeyRefusal::Refused(
@@ -589,7 +613,7 @@ mod tests {
 
     #[test]
     fn unparseable_properties_are_malformed() {
-        let mut runs = KdfRuns::new(budget(u64::MAX), false);
+        let mut runs = plain(u64::MAX);
         assert_eq!(runs.admit(&[]), Err(KeyRefusal::Malformed));
         assert_eq!(runs.admit(&[0x80, 0x30]), Err(KeyRefusal::Malformed));
     }

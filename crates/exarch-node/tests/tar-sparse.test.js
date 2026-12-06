@@ -106,6 +106,7 @@ describe('old GNU sparse TAR entries', () => {
     await assert.rejects(extractArchive(archive, out), {
       code: 'INVALID_ARCHIVE',
       subCode: 'TAR_AMBIGUITY',
+      tarRefusal: 'SPARSE_OPT_IN',
     });
     assert.strictEqual(fs.existsSync(path.join(out, 'hole.bin')), false);
     assert.throws(() => listArchiveSync(archive), { code: 'INVALID_ARCHIVE' });
@@ -140,6 +141,7 @@ describe('old GNU sparse TAR entries', () => {
     assert.throws(() => listArchiveSync(archive, expanding()), {
       code: 'INVALID_ARCHIVE',
       subCode: 'TAR_AMBIGUITY',
+      tarRefusal: 'AMBIGUOUS',
     });
   });
 });

@@ -359,6 +359,94 @@ pub enum TarAmbiguity {
     },
 }
 
+closed_enum! {
+    /// Why a TAR header was refused, which decides whether the archive is
+    /// claimed to be intact and which setting, if any, would accept it.
+    ///
+    /// Every [`TarAmbiguity`] has exactly one kind, given by
+    /// [`TarAmbiguity::refusal_kind`]; front ends read it instead of
+    /// classifying variants themselves.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use exarch_core::TarAmbiguity;
+    /// use exarch_core::TarRefusalKind;
+    ///
+    /// assert_eq!(
+    ///     TarAmbiguity::SparseEntry.refusal_kind(),
+    ///     TarRefusalKind::SparseOptIn
+    /// );
+    /// assert_eq!(TarRefusalKind::SparseOptIn.as_str(), "SPARSE_OPT_IN");
+    /// ```
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum TarRefusalKind {
+        /// A header or record that is not valid TAR; no option relaxes it.
+        Malformed => "MALFORMED",
+        /// Structurally valid, but readers disagree on what it means, so it
+        /// is refused deliberately; no option relaxes it.
+        Ambiguous => "AMBIGUOUS",
+        /// A construct that exarch does not read; other tools may.
+        Unsupported => "UNSUPPORTED",
+        /// A global PAX header over the metadata limit, which
+        /// `max_tar_metadata_bytes` raises (the Rust API only).
+        MetadataLimit => "METADATA_LIMIT",
+        /// A GNU sparse entry, refused by default; `tar_sparse = expand`
+        /// reads it when its map is unambiguous.
+        SparseOptIn => "SPARSE_OPT_IN",
+    }
+}
+
+impl TarAmbiguity {
+    /// Why this header was refused.
+    ///
+    /// The match has no wildcard, so a variant added to [`TarAmbiguity`] does
+    /// not compile until it is classified here.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use exarch_core::TarAmbiguity;
+    /// use exarch_core::TarRefusalKind;
+    ///
+    /// assert_eq!(
+    ///     TarAmbiguity::ChecksumMismatch.refusal_kind(),
+    ///     TarRefusalKind::Malformed
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn refusal_kind(&self) -> TarRefusalKind {
+        match self {
+            Self::SparseEntry => TarRefusalKind::SparseOptIn,
+            Self::UnsupportedRecord { .. } => TarRefusalKind::Unsupported,
+            Self::GlobalTooLarge { .. } => TarRefusalKind::MetadataLimit,
+            Self::OversizedRecord { .. }
+            | Self::DuplicateRecord { .. }
+            | Self::GlobalOverride { .. }
+            | Self::LocalBeforeGlobal
+            | Self::LongRecordBeforeGlobal
+            | Self::StackedLongRecord { .. }
+            | Self::StackedSizeRecord
+            | Self::PrefixWithoutUstar
+            | Self::DuplicateExtensionHeader { .. }
+            | Self::NonZeroPadding
+            | Self::NonRegularPayload { .. }
+            | Self::DirectoryNamedPayload { .. }
+            | Self::ExtensionBeforeLabel { .. }
+            | Self::SparseMap { .. } => TarRefusalKind::Ambiguous,
+            Self::MalformedRecord
+            | Self::EmptyKey
+            | Self::InvalidSize
+            | Self::UnrecognizedHeader { .. }
+            | Self::NonCanonicalNumber { .. }
+            | Self::ChecksumMismatch
+            | Self::MalformedLongRecord { .. }
+            | Self::WindowMismatch => TarRefusalKind::Malformed,
+        }
+    }
+}
+
 impl std::fmt::Display for TarAmbiguity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

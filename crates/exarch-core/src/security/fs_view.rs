@@ -58,6 +58,7 @@ use crate::SecurityConfig;
 use crate::Violation;
 use crate::closed_enum::closed_enum;
 use crate::formats::handle_resolution::LinkCursor;
+use crate::formats::handle_resolution::Refusal;
 use crate::formats::occupant::OccupiedSite;
 use crate::formats::pinned_dir::PinnedRoot;
 use crate::formats::short_name::AliasedName;
@@ -470,16 +471,18 @@ pub(crate) trait FsView {
     ///
     /// # Errors
     ///
-    /// Returns `SymlinkEscape` when the target leaves `root`, runs through a
-    /// link that dangles or loops, or cannot be inspected, and an I/O error for
-    /// a name past the host's limits.
+    /// Returns a verdict [`Refusal`] when the target leaves `root`, runs
+    /// through a link that dangles or loops, or cannot be inspected, and a
+    /// failure [`Refusal`] (see [`Refusal::into_failure`]) for a name past the
+    /// host's limits, exhausted resources or an unopenable destination. The
+    /// caller maps it with [`Refusal::into_link_error`].
     fn resolve_link_target(
         &self,
         link: &Path,
         target: &Path,
         base: LinkBase,
         root: &Self::Root,
-    ) -> crate::Result<PathBuf>
+    ) -> Result<PathBuf, Refusal>
     where
         Self: Sized,
     {
@@ -568,8 +571,9 @@ impl FsView for HostFs {
         target: &Path,
         base: LinkBase,
         root: &DestDir,
-    ) -> crate::Result<PathBuf> {
-        resolve_pinned(&PinnedRoot::open(root.clone())?, link, target, base)
+    ) -> Result<PathBuf, Refusal> {
+        let pinned = PinnedRoot::open_io(root.clone()).map_err(Refusal::Unopenable)?;
+        resolve_pinned(&pinned, link, target, base)
     }
 }
 
@@ -578,10 +582,9 @@ fn resolve_pinned(
     link: &Path,
     target: &Path,
     base: LinkBase,
-) -> crate::Result<PathBuf> {
+) -> Result<PathBuf, Refusal> {
     LinkCursor::for_target(root, link, base, target)
         .map(|resolved| root.dest().as_path().join(resolved))
-        .map_err(|refusal| refusal.into_error(link))
 }
 
 /// The real filesystem, resolving link targets through the extraction's
@@ -633,7 +636,7 @@ impl FsView for PinnedHostFs<'_> {
         target: &Path,
         base: LinkBase,
         _root: &DestDir,
-    ) -> crate::Result<PathBuf> {
+    ) -> Result<PathBuf, Refusal> {
         resolve_pinned(self.root, link, target, base)
     }
 }

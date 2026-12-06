@@ -327,9 +327,12 @@ mod imp {
         /// [`NarrowingReason::AclCopyFailed`] is recorded and the root is made
         /// private where the OS lets it.
         pub(in crate::staging) fn finish(self, _published: Published) -> Narrowed {
-            #[allow(
-                unused_mut,
-                reason = "only platforms that copy an ACL have anything to record"
+            #[cfg_attr(
+                not(acl_copy),
+                expect(
+                    unused_mut,
+                    reason = "only platforms that copy an ACL have anything to record"
+                )
             )]
             let mut narrowed = self.narrowed;
             #[cfg(acl_copy)]
@@ -909,7 +912,7 @@ mod imp {
         }
     }
 
-    #[allow(
+    #[expect(
         clippy::unused_self,
         clippy::unnecessary_wraps,
         clippy::needless_pass_by_ref_mut,
@@ -975,7 +978,7 @@ mod imp {
     pub(in crate::staging) struct AdoptedRoot;
 
     impl AdoptedRoot {
-        #[allow(
+        #[expect(
             clippy::unused_self,
             clippy::missing_const_for_fn,
             reason = "keeps the call sites platform-neutral"
@@ -1000,7 +1003,7 @@ mod imp {
 
     // No permission model to adopt here, so these only keep the call sites
     // platform-neutral.
-    #[allow(
+    #[expect(
         clippy::unused_self,
         clippy::unnecessary_wraps,
         clippy::needless_pass_by_ref_mut,

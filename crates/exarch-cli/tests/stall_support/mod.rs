@@ -2,7 +2,6 @@
 //! (`EXARCH_TEST_STALL_AT_ENTRY`) and synchronizes on the ready line the hook
 //! writes to stderr, never on a sleep.
 
-#![allow(dead_code, reason = "helpers are used by only some test binaries")]
 #![expect(
     clippy::expect_used,
     clippy::unwrap_used,

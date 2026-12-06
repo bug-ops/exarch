@@ -91,20 +91,20 @@ describe('extractArchiveToMemory', () => {
   it('caps the payload with maxBytes', async () => {
     const config = new SecurityConfig();
     assert.strictEqual(
-      (await extractArchiveToMemory(tarGz, config, null, 1000)).entries.length > 0,
+      (await extractArchiveToMemory(tarGz, config, null, { maxBytes: 1000 })).entries.length > 0,
       true
     );
-    await assert.rejects(extractArchiveToMemory(tarGz, config, null, 6), {
+    await assert.rejects(extractArchiveToMemory(tarGz, config, null, { maxBytes: 6 }), {
       code: 'QUOTA_EXCEEDED',
     });
   });
 
   it('reports the sink capacity when maxBytes is exceeded', async () => {
-    await assert.rejects(extractArchiveToMemory(tarGz, null, null, 6), {
+    await assert.rejects(extractArchiveToMemory(tarGz, null, null, { maxBytes: 6 }), {
       code: 'QUOTA_EXCEEDED',
       message: /sink capacity/,
     });
-    assert.throws(() => extractArchiveToMemorySync(tarGz, null, null, 6), {
+    assert.throws(() => extractArchiveToMemorySync(tarGz, null, null, { maxBytes: 6 }), {
       code: 'QUOTA_EXCEEDED',
       message: /sink capacity/,
     });
@@ -130,21 +130,39 @@ describe('extractArchiveToMemory', () => {
 
   it('rejects a maxBytes that is not a positive whole number', async () => {
     for (const bad of [0, -1, 1.5, Number.NaN]) {
-      await assert.rejects(extractArchiveToMemory(tarGz, null, null, bad), {
+      await assert.rejects(extractArchiveToMemory(tarGz, null, null, { maxBytes: bad }), {
         code: 'INVALID_CONFIGURATION',
       });
     }
   });
 
   it('rejects an unknown pathModel at the argument boundary', () => {
-    assert.throws(() => extractArchiveToMemory(tarGz, null, null, null, 'windows'), {
+    assert.throws(() => extractArchiveToMemory(tarGz, null, null, { pathModel: 'windows' }), {
       code: 'InvalidArg',
     });
   });
 
+  it('takes null for the args object but not for its fields', async () => {
+    assert.strictEqual(
+      (await extractArchiveToMemory(tarGz, null, null, null)).report.filesExtracted,
+      2
+    );
+    assert.strictEqual(
+      (await extractArchiveToMemory(tarGz, null, null, {})).report.filesExtracted,
+      2
+    );
+    assert.strictEqual(
+      (await extractArchiveToMemory(tarGz, null, null, { format: undefined })).report
+        .filesExtracted,
+      2
+    );
+    assert.throws(() => extractArchiveToMemory(tarGz, null, null, { format: null }));
+    assert.throws(() => extractArchiveToMemory(tarGz, null, null, { maxBytes: null }));
+  });
+
   it('accepts both path models', async () => {
     for (const model of ['host', 'portable']) {
-      const result = await extractArchiveToMemory(tarGz, null, null, null, model);
+      const result = await extractArchiveToMemory(tarGz, null, null, { pathModel: model });
       assert.strictEqual(result.report.filesExtracted, 2);
     }
   });

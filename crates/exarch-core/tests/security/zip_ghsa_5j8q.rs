@@ -11,7 +11,7 @@
 //! to lie), so the forged header is read by the same DEFLATE decompression
 //! path production traffic uses, not a mock.
 
-#![allow(
+#![expect(
     clippy::cast_possible_truncation,
     reason = "test sizes are far below the target type's limit"
 )]
@@ -102,7 +102,7 @@ fn ghsa_5j8q_forged_oversized_declared_size_rejected_after_eof() {
     let dest = TempDir::new().unwrap();
     let config = SecurityConfig::default();
 
-    let real_payload: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+    let real_payload: Vec<u8> = Vec::from_fn(10_000, |i| u8::try_from(i % 251).unwrap());
     let declared = real_payload.len() as u32 * 2;
     let data = build_forged_size_zip("liar.txt", &real_payload, declared);
 
@@ -142,7 +142,7 @@ fn forged_size_zip_builder_round_trips_when_size_is_accurate() {
     // Low-repetition bytes so DEFLATE cannot compress this below the
     // default max_compression_ratio (100:1) and trigger an unrelated
     // ZipBomb rejection.
-    let real_payload: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+    let real_payload: Vec<u8> = Vec::from_fn(10_000, |i| u8::try_from(i % 251).unwrap());
     let declared = real_payload.len() as u32;
     let data = build_forged_size_zip("honest.txt", &real_payload, declared);
 

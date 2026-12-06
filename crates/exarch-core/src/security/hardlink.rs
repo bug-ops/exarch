@@ -178,7 +178,7 @@ impl HardlinkTarget {
 #[derive(Debug, Default)]
 #[cfg_attr(
     not(feature = "testing"),
-    allow(
+    expect(
         unreachable_pub,
         reason = "reachable outside the crate only with the testing feature"
     )
@@ -190,7 +190,7 @@ pub struct HardlinkTracker {
 
 #[cfg_attr(
     not(feature = "testing"),
-    allow(
+    expect(
         unreachable_pub,
         reason = "reachable outside the crate only with the testing feature"
     )
@@ -311,7 +311,7 @@ impl HardlinkTracker {
         // GHSA-83g3-92jg-28cx variant — #116).
         let resolved = view
             .resolve_link_target(link_path.as_path(), target, LinkBase::Destination, root)
-            .map_err(|error| hardlink_resolution_error(error, link_path.as_path()))?;
+            .map_err(|refusal| refusal.into_link_error(link_path.as_path(), LinkKind::Hardlink))?;
 
         // The literal target passed above; the location it resolves to may run
         // through a symlink already on disk, so it is checked too.
@@ -359,20 +359,6 @@ impl HardlinkTracker {
     }
 }
 
-/// The error for a hardlink target that `link` could not be resolved through:
-/// an alternate 8.3 spelling keeps its own refusal, every other failure is an
-/// escape of the destination.
-pub(crate) fn hardlink_resolution_error(error: ArchiveError, link: &Path) -> ArchiveError {
-    match error {
-        alias @ ArchiveError::SecurityViolation {
-            kind: Violation::ShortNameAlias { .. },
-        } => alias,
-        _ => ArchiveError::HardlinkEscape {
-            path: link.to_path_buf(),
-        },
-    }
-}
-
 #[cfg(test)]
 impl HardlinkTracker {
     pub(crate) fn has_target(&self, target: &Path) -> bool {
@@ -381,12 +367,9 @@ impl HardlinkTracker {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::field_reassign_with_default,
-    reason = "tests adjust a default value field by field"
-)]
 mod tests {
     use super::*;
+    use crate::formats::handle_resolution::Refusal;
     use std::assert_matches;
     use tempfile::TempDir;
 
@@ -786,6 +769,77 @@ mod tests {
         );
     }
 
+    /// Host view whose link resolution always ends in the given refusal.
+    struct Refusing(fn() -> Refusal);
+
+    impl FsView for Refusing {
+        type Root = DestDir;
+
+        fn path_model(&self) -> crate::security::fs_view::PathModel {
+            HostFs.path_model()
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            HostFs.exists(path)
+        }
+
+        fn is_dir(&self, path: &Path) -> bool {
+            HostFs.is_dir(path)
+        }
+
+        fn is_symlink(&self, path: &Path) -> std::io::Result<bool> {
+            HostFs.is_symlink(path)
+        }
+
+        fn canonicalize(
+            &self,
+            path: &Path,
+            root: &DestDir,
+        ) -> std::io::Result<crate::security::fs_view::Containment> {
+            HostFs.canonicalize(path, root)
+        }
+
+        fn resolve_link_target(
+            &self,
+            _link: &Path,
+            _target: &Path,
+            _base: LinkBase,
+            _root: &DestDir,
+        ) -> std::result::Result<PathBuf, Refusal> {
+            Err((self.0)())
+        }
+    }
+
+    fn validate_refused(refusal: fn() -> Refusal) -> Result<HardlinkTarget> {
+        let (_temp, dest) = create_test_dest();
+        let mut config = SecurityConfig::default();
+        config.allowed.hardlinks = crate::Admit::Allow;
+        let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
+        HardlinkTracker::new().validate_hardlink_in(
+            &link,
+            Path::new("target"),
+            &dest,
+            &config,
+            &Refusing(refusal),
+        )
+    }
+
+    #[test]
+    fn a_hardlink_resolution_failure_is_io_and_a_verdict_is_an_escape() {
+        assert_matches!(
+            validate_refused(|| Refusal::Resource(std::io::Error::other("no descriptors"))),
+            Err(ArchiveError::Io(_))
+        );
+        assert_matches!(
+            validate_refused(|| Refusal::Unopenable(std::io::Error::other("cannot open"))),
+            Err(ArchiveError::Io(_))
+        );
+        assert_matches!(
+            validate_refused(|| Refusal::Escape),
+            Err(ArchiveError::HardlinkEscape { .. })
+        );
+    }
+
     /// Regression for GHSA-5qh5-c9fp-66jm: UNC and device-namespace targets
     /// must be rejected as escapes before any filesystem probe. Unverified
     /// locally; runs only in the Windows CI job.
@@ -813,32 +867,6 @@ mod tests {
                 ),
                 Err(ArchiveError::HardlinkEscape { .. }),
                 "{target}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_short_name_alias_survives_hardlink_resolution_and_other_errors_escape() {
-        let link = Path::new("l");
-        let alias = ArchiveError::from(Violation::ShortNameAlias {
-            component: "LONGNA~1".into(),
-        });
-
-        assert_matches!(
-            hardlink_resolution_error(alias, link),
-            ArchiveError::SecurityViolation {
-                kind: Violation::ShortNameAlias { .. }
-            }
-        );
-        for other in [
-            ArchiveError::SymlinkEscape {
-                path: PathBuf::from("x"),
-            },
-            ArchiveError::Io(std::io::Error::other("no descriptors")),
-        ] {
-            assert_matches!(
-                hardlink_resolution_error(other, link),
-                ArchiveError::HardlinkEscape { path } if path == link
             );
         }
     }

@@ -694,15 +694,14 @@ impl<R: Read + Seek> ZipArchive<R> {
     /// Re-binds the opened archive to `config` for the extraction that follows
     /// a list pass run under a narrowed policy.
     ///
-    /// The two policies differ only in flags that are not inputs of the census
-    /// (see [`serves`](Self::serves)); debug builds assert it.
-    pub(crate) fn rebind(mut self, config: &SecurityConfig) -> Self {
-        debug_assert!(
-            self.serves(config),
-            "what the census kept must serve the config it is rebound to"
-        );
-        self.config = Arc::new(config.clone());
-        self
+    /// `None` when what the census kept does not [`serve`](Self::serves)
+    /// `config`, in every build profile: the handle is dropped and the caller
+    /// has to open the archive again.
+    pub(crate) fn rebind(mut self, config: &SecurityConfig) -> Option<Self> {
+        self.serves(config).then(|| {
+            self.config = Arc::new(config.clone());
+            self
+        })
     }
 
     /// Whether an extraction under `config` may use this archive as opened,

@@ -238,15 +238,15 @@ macro_rules! call_args_fields {
 }
 
 call_args_fields! {
-    crate::callback::CallbackCallArgs => ["pathModel", "format", "signal", "password"],
+    crate::callback::CallbackCallArgs => ["pathModel", "format", "password", "signal"],
     crate::callback::CallbackSyncCallArgs => ["pathModel", "format", "password"],
-    crate::memory::MemoryCallArgs => ["maxBytes", "pathModel", "format", "signal", "password"],
+    crate::memory::MemoryCallArgs => ["maxBytes", "pathModel", "format", "password", "signal"],
     crate::memory::MemorySyncCallArgs => ["maxBytes", "pathModel", "format", "password"],
     crate::memory::MemoryProgressCallArgs =>
-        ["maxBytes", "pathModel", "format", "progress", "signal", "password"],
+        ["maxBytes", "pathModel", "format", "progress", "password", "signal"],
     crate::memory::MemoryProgressSyncCallArgs =>
         ["maxBytes", "pathModel", "format", "progress", "password"],
-    crate::buffer::ProgressCallArgs => ["format", "progress", "signal", "password"],
+    crate::buffer::ProgressCallArgs => ["format", "progress", "password", "signal"],
 }
 
 #[cfg(test)]

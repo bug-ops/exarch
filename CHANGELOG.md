@@ -31,9 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tests: a BCJ2 + AES 7z block fixture covers the per-pair key derivation bound (#1403).
 - CI: a lint step rejects any `allow` attribute under `crates/` and `fuzz/` (#1403).
 - Dependencies: `pin-project-lite` 0.2.19 in both lockfiles, replacing the yanked 0.2.17 (#1403).
+- Dependencies: the fuzz lockfile drops the yanked `sha2` 0.11.2 and `cargo deny` now denies yanked crates (#1406).
+- Core: a listed ZIP handle or TAR spool that does not serve the extraction config is dropped and the archive decoded again, in every build profile (#1406).
 
 ### Fixed
 
+- Node: a refused call no longer leaves an `abort` listener on the `AbortSignal`; in an `args` object a bad `password` is reported before a bad `signal` (#1406).
 - Windows: the run record keys remembered 8.3 spellings by parent identity and name, so long paths no longer exhaust its budget (#1380).
 - Windows: the 7z pre-pass and the directory walker's symlink hop vet alternate 8.3 spellings before any write (#1380).
 - Core: creation on Windows reads a directory's current modification time instead of the possibly stale one from the directory listing (#1378).

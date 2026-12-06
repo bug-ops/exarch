@@ -10,6 +10,9 @@
 //! the archive (an in-memory `Uint8Array` is read through [`AbortingRead`]) and
 //! at every progress callback. A step that touches no archive byte, such as
 //! the work on an already-buffered block, is not interrupted.
+//!
+//! The listener is owned by [`Detach`], which removes it when dropped, so a
+//! call refused after the signal was bound leaves none behind (#1400).
 
 use std::future::Future;
 use std::io;
@@ -22,6 +25,8 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
+use std::thread;
+use std::thread::ThreadId;
 
 use napi::Env;
 use napi::Error;
@@ -230,11 +235,25 @@ type BindFn<'env> =
 /// The `signal` argument: an `AbortSignal` the worker is subscribed to.
 pub struct AbortBinding {
     handle: AbortHandle,
-    unsubscribe: Unsubscribe,
+    detach: Detach,
 }
 
-/// Unsubscribes from the signal on the JS thread once the operation settled.
-pub struct Detach(Option<Unsubscribe>);
+/// Owns the abort listener and removes it once: through [`Detach::run`] when
+/// the operation settled, otherwise on drop, which covers every early return.
+pub struct Detach(Option<Subscription>);
+
+struct Subscription {
+    unsubscribe: Unsubscribe,
+    env: Env,
+    js_thread: ThreadId,
+}
+
+impl Subscription {
+    fn remove(self, env: Env) -> Result<()> {
+        self.unsubscribe.borrow_back(&env)?.call(())?;
+        Ok(())
+    }
+}
 
 impl Detach {
     /// Removes the abort listener. Must run on the JS thread.
@@ -242,11 +261,24 @@ impl Detach {
     /// # Errors
     ///
     /// Returns the error of calling into JavaScript.
-    pub fn run(self, env: Env) -> Result<()> {
-        if let Some(unsubscribe) = self.0 {
-            unsubscribe.borrow_back(&env)?.call(())?;
+    pub fn run(mut self, env: Env) -> Result<()> {
+        self.0
+            .take()
+            .map_or(Ok(()), |subscription| subscription.remove(env))
+    }
+}
+
+impl Drop for Detach {
+    fn drop(&mut self) {
+        let Some(subscription) = self.0.take() else {
+            return;
+        };
+        // napi may drop an unrun settle callback off the JS thread.
+        if thread::current().id() == subscription.js_thread {
+            let env = subscription.env;
+            // A JS call clears a pending exception: `signal` converts last.
+            let _unreportable = subscription.remove(env);
         }
-        Ok(())
     }
 }
 
@@ -256,10 +288,7 @@ impl AbortBinding {
     #[must_use]
     pub fn split(binding: Option<Self>) -> (AbortHandle, Detach) {
         match binding {
-            Some(Self {
-                handle,
-                unsubscribe,
-            }) => (handle, Detach(Some(unsubscribe))),
+            Some(Self { handle, detach }) => (handle, detach),
             None => (AbortHandle::NONE, Detach(None)),
         }
     }
@@ -296,7 +325,11 @@ impl FromNapiValue for AbortBinding {
         let unsubscribe = bind.call(FnArgs::from((signal, on_abort)))?.create_ref()?;
         Ok(Self {
             handle: AbortHandle(Some(watch)),
-            unsubscribe,
+            detach: Detach(Some(Subscription {
+                unsubscribe,
+                env,
+                js_thread: thread::current().id(),
+            })),
         })
     }
 }

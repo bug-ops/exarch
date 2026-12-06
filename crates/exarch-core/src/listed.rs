@@ -146,31 +146,22 @@ impl Seek for SourceFile {
     }
 }
 
-impl Kept {
-    /// Whether an extraction under `config` can use what was kept as it is.
-    ///
-    /// Always true for the config the archive was listed for: the list pass
-    /// runs under the same decoder limits, ZIP consistency policy and
-    /// allowances, and the four flags it resets (symlinks, hardlinks,
-    /// world-writable, preserved permissions) are not inputs of the kept state
-    /// (`tests/listed_differential.rs`). [`ListedArchive::extract`] asserts it
-    /// in debug builds.
-    fn serves(&self, config: &SecurityConfig) -> bool {
-        match self {
-            Self::Nothing => true,
-            Self::TarSpool(spool, _) => DecoderLimits::of(config).covers(spool.decoded_with),
-            Self::Zip(zip, _) => zip.serves(config),
-            Self::SevenZ(sevenz, _) => sevenz.serves(config),
-        }
-    }
-}
-
 /// The decoder output of a list pass and the decoder memory it was produced
 /// under.
 #[derive(Debug)]
 struct Spool {
     file: File,
     decoded_with: DecoderLimits,
+}
+
+impl Spool {
+    /// The spooled stream, if the decoder limits of `config` cover those it was
+    /// decoded under.
+    fn into_replay(self, config: &SecurityConfig) -> Option<File> {
+        DecoderLimits::of(config)
+            .covers(self.decoded_with)
+            .then_some(self.file)
+    }
 }
 
 /// The options of [`ListedArchive::extract`]: the knobs that may still vary
@@ -415,10 +406,6 @@ impl ListedArchive {
             .with_existing_files(options.existing_files)
             .with_mark_propagation(options.mark_propagation)
             .with_decode_reuse(reuse);
-        debug_assert!(
-            kept.serves(&config),
-            "a listed archive's kept state must serve the config it was listed for"
-        );
         extract_kept(
             &archive,
             kept,
@@ -432,7 +419,13 @@ impl ListedArchive {
 }
 
 /// Extracts a listed archive from what the list pass kept, or decodes it
-/// again when it kept nothing.
+/// again when it kept nothing that serves `config`.
+///
+/// The config the archive was listed for is always served: the list pass runs
+/// under the same decoder limits, ZIP consistency policy and allowances, and
+/// the four flags it resets (symlinks, hardlinks, world-writable, preserved
+/// permissions) are not inputs of the kept state
+/// (`tests/listed_differential.rs`).
 fn extract_kept(
     archive: &Path,
     kept: Kept,
@@ -444,8 +437,12 @@ fn extract_kept(
 ) -> Result<ExtractionReport> {
     let spool = match kept {
         Kept::Zip(zip, source) => {
-            let zip = (*zip).rebind(config);
-            return extract_reopened(zip, &source, archive, output_dir, config, options, progress);
+            if let Some(zip) = (*zip).rebind(config) {
+                return extract_reopened(
+                    zip, &source, archive, output_dir, config, options, progress,
+                );
+            }
+            None
         }
         Kept::SevenZ(sevenz, source) => {
             let sevenz = (*sevenz).rebind(config, credentials)?;
@@ -453,7 +450,7 @@ fn extract_kept(
                 sevenz, &source, archive, output_dir, config, options, progress,
             );
         }
-        Kept::TarSpool(spool, source) => Some((spool, source)),
+        Kept::TarSpool(spool, source) => spool.into_replay(config).map(|file| (file, source)),
         Kept::Nothing => None,
     };
     extract_staged(
@@ -464,9 +461,7 @@ fn extract_kept(
         progress,
         |dir, options, progress| match spool {
             Some((spool, source)) => MarkScope::open(options.mark_propagation, source.file())
-                .around(|mark| {
-                    replay_spool(spool.file, dir.with_mark(mark), config, options, progress)
-                }),
+                .around(|mark| replay_spool(spool, dir.with_mark(mark), config, options, progress)),
             None => extract_validated(archive, dir, config, options, progress, credentials.clone()),
         },
     )
@@ -836,6 +831,56 @@ mod tests {
             let extracted = std::fs::read(dir.path().join("out/a.txt")).unwrap();
             assert_eq!(extracted, CONTENT, "{codec:?}");
         }
+    }
+
+    /// A listed archive moved to a config its kept state does not serve must
+    /// decode the archive again, in every build profile. Removing the file
+    /// shows which of the two happened.
+    fn assert_decodes_again(archive: &Path, listed_for: &SecurityConfig, then: SecurityConfig) {
+        let dir = TempDir::new().unwrap();
+        let mut listed = list_under(archive, listed_for, REPLAY_LIMIT).unwrap();
+        listed.config = Box::new(then.clone());
+        extract_into(listed, &dir).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("out/a.txt")).unwrap(),
+            CONTENT
+        );
+
+        let mut listed = list_under(archive, listed_for, REPLAY_LIMIT).unwrap();
+        listed.config = Box::new(then);
+        std::fs::remove_file(archive).unwrap();
+        assert_matches!(
+            extract_into(listed, &TempDir::new().unwrap()),
+            Err(crate::ArchiveError::SourceNotFound { .. })
+        );
+    }
+
+    #[test]
+    fn an_unserved_tar_spool_is_not_replayed() {
+        let dir = TempDir::new().unwrap();
+        let codec = CompressionCodec::Xz;
+        let archive = write_archive(&dir, codec, &encoded(codec, &small_tar()));
+        let listed_for = SecurityConfig::default();
+        let then = listed_for.clone().with_max_decoder_memory(
+            std::num::NonZeroU64::new(listed_for.max_decoder_memory.get() / 2).unwrap(),
+        );
+
+        assert_decodes_again(&archive, &listed_for, then);
+    }
+
+    #[test]
+    fn an_unserved_zip_handle_is_not_reused() {
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("a.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file("a.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(CONTENT).unwrap();
+        zip.finish().unwrap();
+        let listed_for =
+            SecurityConfig::default().with_zip_consistency(crate::ZipConsistencyPolicy::Ignore);
+
+        assert_decodes_again(&archive, &listed_for, SecurityConfig::default());
     }
 
     #[test]

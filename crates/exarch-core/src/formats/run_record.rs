@@ -76,17 +76,77 @@ const DIAGNOSTIC_RECORD_CAP: usize = 16 * 1024;
 /// past it nothing is added and the parent is listed again, which stays
 /// correct.
 #[cfg(any(windows, test))]
-const SPELLING_BYTES: usize = 4 * 1024 * 1024;
+const SPELLING_BYTES: usize = 16 * 1024 * 1024;
 
-/// What one remembered spelling costs besides its path bytes.
+/// What one remembered spelling costs besides its name and, for a parent kept
+/// by path, the parent's path bytes: the key and its slot in the set.
 #[cfg(any(windows, test))]
-const SPELLING_OVERHEAD: usize = 64;
+const SPELLING_OVERHEAD: usize = 2 * size_of::<SpellingKey>();
+
+/// A name stored as spelled in one directory: the exact name, under the key of
+/// the directory that holds it.
+///
+/// The parent is its file identity, so the cost of a key does not grow with the
+/// depth of the path; on a volume that gives no identity it is the parent's
+/// spelled path.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SpellingKey {
+    parent: LandingKey,
+    name: Box<str>,
+}
+
+#[cfg(any(windows, test))]
+impl SpellingKey {
+    /// The key of the 8.3-shaped `shape` in the directory whose identity is
+    /// `parent`, at `parent_rel` below the root.
+    pub(crate) fn new(
+        parent: FileIdentity,
+        parent_rel: &Path,
+        shape: super::short_name::ShortNameShape<'_>,
+    ) -> Self {
+        Self::under(key_for(parent, parent_rel), shape)
+    }
+
+    /// The key of the 8.3-shaped `shape` in `dir`, where `rel`, below the
+    /// root, ends in that name.
+    #[cfg(windows)]
+    pub(crate) fn in_dir(
+        dir: &VettedDir,
+        rel: &Path,
+        shape: super::short_name::ShortNameShape<'_>,
+    ) -> Self {
+        Self::new(
+            dir.own_identity(),
+            rel.parent().unwrap_or_else(|| Path::new("")),
+            shape,
+        )
+    }
+
+    fn under(parent: LandingKey, shape: super::short_name::ShortNameShape<'_>) -> Self {
+        Self {
+            parent,
+            name: shape.as_str().into(),
+        }
+    }
+
+    fn cost(&self) -> usize {
+        let parent_bytes = match &self.parent {
+            LandingKey::Identity(_) => 0,
+            LandingKey::Path(path) => path.as_os_str().len(),
+        };
+        self.name
+            .len()
+            .saturating_add(parent_bytes)
+            .saturating_add(SPELLING_OVERHEAD)
+    }
+}
 
 /// The spellings a run remembers, under a byte budget.
 #[cfg(any(windows, test))]
 #[derive(Debug, Default)]
 struct Spellings {
-    paths: HashSet<PathBuf>,
+    keys: HashSet<SpellingKey>,
     bytes: usize,
 }
 
@@ -222,8 +282,8 @@ pub(crate) enum Maker {
 pub(crate) struct RunRecord {
     budget: RecordBudget,
     created: RefCell<Created>,
-    /// Paths, exactly as spelled, whose last name is known to be stored as
-    /// spelled.
+    /// Names, exactly as spelled, known to be stored as spelled in their
+    /// directory.
     #[cfg(any(windows, test))]
     spellings: RefCell<Spellings>,
 }
@@ -239,28 +299,27 @@ impl RunRecord {
         }
     }
 
-    /// Remembers that the last name of `rel` is stored exactly as spelled: the
-    /// run created it under that spelling, or the parent listed it. The match
-    /// is on the spelling, not on the entry, so another spelling of the same
-    /// entry is never a hit.
+    /// Remembers that `key` is stored exactly as spelled: the run created it
+    /// under that spelling, or its parent listed it. The match is on the
+    /// spelling, not on the entry, so another spelling of the same entry is
+    /// never a hit.
     #[cfg(any(windows, test))]
-    pub(crate) fn note_spelling(&self, rel: &Path) {
+    pub(crate) fn note_spelling(&self, key: SpellingKey) {
         let mut spellings = self.spellings.borrow_mut();
-        let cost = rel.as_os_str().len().saturating_add(SPELLING_OVERHEAD);
-        if spellings.bytes.saturating_add(cost) <= SPELLING_BYTES
-            && spellings.paths.insert(rel.to_path_buf())
-        {
+        let cost = key.cost();
+        if spellings.bytes.saturating_add(cost) <= SPELLING_BYTES && spellings.keys.insert(key) {
             spellings.bytes = spellings.bytes.saturating_add(cost);
         }
     }
 
-    /// Whether [`note_spelling`](Self::note_spelling) holds exactly `rel`.
+    /// Whether [`note_spelling`](Self::note_spelling) holds exactly `key`.
     #[cfg(any(windows, test))]
-    pub(crate) fn knows_spelling(&self, rel: &Path) -> bool {
-        self.spellings.borrow().paths.contains(rel)
+    pub(crate) fn knows_spelling(&self, key: &SpellingKey) -> bool {
+        self.spellings.borrow().keys.contains(key)
     }
 
-    /// Remembers the 8.3-shaped name the run just created as `leaf` at `rel`.
+    /// Remembers the 8.3-shaped name the run just created as `leaf` in `dir`,
+    /// at `rel`.
     #[cfg_attr(
         not(windows),
         expect(
@@ -269,10 +328,10 @@ impl RunRecord {
             reason = "only Windows judges short-name spellings"
         )
     )]
-    fn note_created_spelling(&self, leaf: Leaf<'_>, rel: &Path) {
+    fn note_created_spelling(&self, dir: &VettedDir, leaf: Leaf<'_>, rel: &Path) {
         #[cfg(windows)]
-        if super::short_name::ShortNameShape::of(leaf.as_os_str()).is_some() {
-            self.note_spelling(rel);
+        if let Some(shape) = super::short_name::ShortNameShape::of(leaf.as_os_str()) {
+            self.note_spelling(SpellingKey::in_dir(dir, rel, shape));
         }
     }
 
@@ -284,7 +343,7 @@ impl RunRecord {
     /// A directory is recorded the same way: a duplicate check never skips
     /// one, but a refusal asks whether the run made the occupant.
     pub(crate) fn note(&self, dir: &VettedDir, leaf: Leaf<'_>, rel: &Path) {
-        self.note_created_spelling(leaf, rel);
+        self.note_created_spelling(dir, leaf, rel);
         if !self.is_saturated() {
             self.insert(key_of(dir, leaf, rel));
         }
@@ -294,7 +353,7 @@ impl RunRecord {
     /// still holds open: keyed by its handle, so no lookup by name unless the
     /// handle gives no identity, which the lookup by name then classifies.
     pub(crate) fn note_file(&self, file: &File, dir: &VettedDir, leaf: Leaf<'_>, rel: &Path) {
-        self.note_created_spelling(leaf, rel);
+        self.note_created_spelling(dir, leaf, rel);
         if self.is_saturated() {
             return;
         }
@@ -455,7 +514,6 @@ mod tests {
     use super::key_basis;
     use crate::formats::pinned_dir::support::leaf;
     use crate::formats::pinned_dir::support::pinned_at;
-    use std::path::Path;
 
     fn made_and_foreign() -> (tempfile::TempDir, crate::formats::pinned_dir::VettedDir) {
         let temp = tempfile::tempdir().unwrap();
@@ -719,56 +777,124 @@ mod tests {
         assert_eq!(ExistingFiles::Refuse.record_budget(), RecordBudget::Full);
         assert_eq!(ExistingFiles::Overwrite.record_budget(), RecordBudget::Full);
     }
+}
+
+#[cfg(test)]
+mod spelling_tests {
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    use super::LandingKey;
+    use super::RecordBudget;
+    use super::RunRecord;
+    use super::SPELLING_BYTES;
+    use super::SpellingKey;
+    use crate::formats::file_identity::FileIdentity;
+    use crate::formats::file_identity::FileIndex;
+    use crate::formats::file_identity::IdentityKey;
+    use crate::formats::short_name::ShortNameShape;
+
+    fn shape(name: &str) -> ShortNameShape<'_> {
+        ShortNameShape::of(OsStr::new(name)).unwrap_or_else(|| unreachable!("{name} is shaped"))
+    }
+
+    fn by_path(parent: &str, name: &str) -> SpellingKey {
+        SpellingKey::new(FileIdentity::Unknown, Path::new(parent), shape(name))
+    }
+
+    fn identity(parent: FileIndex) -> FileIdentity {
+        FileIdentity::Known(IdentityKey {
+            dev: 1,
+            ino: parent,
+        })
+    }
+
+    fn by_identity(parent: FileIndex, name: &str) -> SpellingKey {
+        SpellingKey::under(
+            LandingKey::Identity(IdentityKey {
+                dev: 1,
+                ino: parent,
+            }),
+            shape(name),
+        )
+    }
 
     #[test]
-    fn a_remembered_spelling_matches_only_that_exact_spelling() {
+    fn a_remembered_spelling_matches_only_that_exact_name_in_that_parent() {
         let record = RunRecord::new(RecordBudget::Full);
-        record.note_spelling(Path::new("d/ABCDEF~1"));
+        record.note_spelling(by_path("d", "ABCDEF~1"));
 
-        assert!(record.knows_spelling(Path::new("d/ABCDEF~1")));
-        assert!(!record.knows_spelling(Path::new("d/abcdef~1")));
-        assert!(!record.knows_spelling(Path::new("d/LONGNA~1")));
-        assert!(!record.knows_spelling(Path::new("ABCDEF~1")));
+        assert!(record.knows_spelling(&by_path("d", "ABCDEF~1")));
+        assert!(!record.knows_spelling(&by_path("d", "abcdef~1")));
+        assert!(!record.knows_spelling(&by_path("d", "LONGNA~1")));
+        assert!(!record.knows_spelling(&by_path("", "ABCDEF~1")));
+        assert!(!record.knows_spelling(&by_path("e", "ABCDEF~1")));
+    }
+
+    #[test]
+    fn the_parent_is_keyed_by_identity_not_by_the_path_it_was_reached_by() {
+        let record = RunRecord::new(RecordBudget::Full);
+        let reached = |path: &str| SpellingKey::new(identity(7), Path::new(path), shape("X~1"));
+        record.note_spelling(reached("a/b"));
+
+        assert!(record.knows_spelling(&reached("c")));
+        assert!(!record.knows_spelling(&by_identity(8, "X~1")));
     }
 
     #[test]
     fn remembered_spellings_do_not_depend_on_the_record_budget() {
         let record = RunRecord::new(RecordBudget::Diagnostic);
-        let path = |index: usize| std::path::PathBuf::from(format!("d/X~{index}"));
+        let name = |index: usize| format!("X~{index}");
         let count = super::DIAGNOSTIC_RECORD_CAP + 10;
         for index in 0..count {
-            record.note_spelling(&path(index));
+            record.note_spelling(by_path("d", &name(index)));
         }
 
-        assert!(record.knows_spelling(&path(0)));
-        assert!(record.knows_spelling(&path(count - 1)));
+        assert!(record.knows_spelling(&by_path("d", &name(0))));
+        assert!(record.knows_spelling(&by_path("d", &name(count - 1))));
     }
 
     #[test]
-    fn remembered_spellings_stay_within_the_byte_budget_whatever_the_key_length() {
+    fn the_cost_of_an_identity_keyed_spelling_does_not_depend_on_path_depth() {
         let record = RunRecord::new(RecordBudget::Full);
-        let long = "c".repeat(200);
-        let path = |index: usize| std::path::PathBuf::from(format!("{long}/{long}/X~{index}"));
-        for index in 0..100_000 {
-            record.note_spelling(&path(index));
+        let name = |index: usize| format!("X~{index}");
+        let deep = "c/".repeat(100_000);
+        let count = 100_000;
+        for index in 0..count {
+            let key = SpellingKey::new(identity(7), Path::new(&deep), shape(&name(index)));
+            record.note_spelling(key);
         }
 
         let spellings = record.spellings.borrow();
-        assert!(spellings.bytes <= super::SPELLING_BYTES);
-        let stored: usize = spellings
-            .paths
-            .iter()
-            .map(|p| p.as_os_str().len() + super::SPELLING_OVERHEAD)
-            .sum();
+        assert_eq!(spellings.keys.len(), count, "no entry was dropped");
+        assert!(spellings.bytes <= SPELLING_BYTES);
+        drop(spellings);
+        assert!(record.knows_spelling(&by_identity(7, &name(0))));
+        assert!(record.knows_spelling(&by_identity(7, &name(count - 1))));
+    }
+
+    #[test]
+    fn a_path_keyed_parent_pays_for_its_path_and_the_budget_stops_it() {
+        let record = RunRecord::new(RecordBudget::Full);
+        let long = "c".repeat(200);
+        let parent = format!("{long}/{long}");
+        let name = |index: usize| format!("X~{index}");
+        for index in 0..100_000 {
+            record.note_spelling(by_path(&parent, &name(index)));
+        }
+
+        let spellings = record.spellings.borrow();
+        assert!(spellings.bytes <= SPELLING_BYTES);
+        let stored: usize = spellings.keys.iter().map(SpellingKey::cost).sum();
         assert_eq!(stored, spellings.bytes);
         assert!(
-            spellings.paths.len() < 100_000,
+            spellings.keys.len() < 100_000,
             "the budget, not the count, stopped it"
         );
         drop(spellings);
-        assert!(record.knows_spelling(&path(0)));
+        assert!(record.knows_spelling(&by_path(&parent, &name(0))));
         assert!(
-            !record.knows_spelling(&path(99_999)),
+            !record.knows_spelling(&by_path(&parent, &name(99_999))),
             "past the budget the parent is listed again"
         );
     }

@@ -10,7 +10,8 @@
 //! A ZIP archive is kept open instead: the list pass runs the structural check
 //! that decodes the deflate entries, and extraction reuses its output and the
 //! parsed archive (see [`DecodeReuse`]) rather than opening
-//! and checking the file a second time.
+//! and checking the file a second time. A 7z archive is kept open too, with
+//! its parsed header and the key of an encrypted header.
 //!
 //! The spool is an optimisation only. Whenever it cannot be trusted to equal
 //! what a fresh decode yields, extraction decodes the archive again, exactly as
@@ -56,6 +57,7 @@ use crate::api::extract_validated;
 use crate::closed_enum::closed_enum;
 use crate::config::ExtractionOptions;
 use crate::encryption::Credentials;
+use crate::formats::SevenZArchive;
 use crate::formats::common::open_archive;
 use crate::formats::compression::CompressionCodec;
 use crate::formats::compression::DecoderLimits;
@@ -111,6 +113,7 @@ enum Kept {
     Nothing,
     TarSpool(Spool, SourceFile),
     Zip(Box<ZipArchive<SourceFile>>, SourceFile),
+    SevenZ(Box<SevenZArchive<SourceFile>>, SourceFile),
 }
 
 /// The archive file the list pass opened, kept so the download mark is read
@@ -157,6 +160,7 @@ impl Kept {
             Self::Nothing => true,
             Self::TarSpool(spool, _) => DecoderLimits::of(config).covers(spool.decoded_with),
             Self::Zip(zip, _) => zip.serves(config),
+            Self::SevenZ(sevenz, _) => sevenz.serves(config),
         }
     }
 }
@@ -324,6 +328,7 @@ impl std::fmt::Debug for ListedArchive {
             Kept::Nothing => "nothing",
             Kept::TarSpool(..) => "tar spool",
             Kept::Zip(..) => "zip archive",
+            Kept::SevenZ(..) => "7z archive",
         };
         f.debug_struct("ListedArchive")
             .field("archive", &self.archive)
@@ -383,8 +388,10 @@ impl ListedArchive {
     ///
     /// Behaves as [`ExtractRequest`](crate::ExtractRequest) does for the listed
     /// archive, reading the decoded stream kept by the list pass when it is
-    /// available. A ZIP archive is extracted from the archive the list pass
-    /// opened, with the decoded output it kept.
+    /// available. A ZIP or 7z archive is extracted from the archive the list
+    /// pass opened: a ZIP with the decoded output it kept, a 7z with its parsed
+    /// header and the key of an encrypted header, so that key is derived once
+    /// for the listing and the extraction together.
     ///
     /// # Errors
     ///
@@ -438,16 +445,12 @@ fn extract_kept(
     let spool = match kept {
         Kept::Zip(zip, source) => {
             let zip = (*zip).rebind(config);
-            return extract_staged(
-                output_dir,
-                options,
-                &config.selection,
-                Some(archive),
-                progress,
-                |dir, options, progress| {
-                    MarkScope::open(options.mark_propagation, source.file())
-                        .around(|mark| zip.extract(dir.with_mark(mark), options, progress))
-                },
+            return extract_reopened(zip, &source, archive, output_dir, config, options, progress);
+        }
+        Kept::SevenZ(sevenz, source) => {
+            let sevenz = (*sevenz).rebind(config);
+            return extract_reopened(
+                sevenz, &source, archive, output_dir, config, options, progress,
             );
         }
         Kept::TarSpool(spool, source) => Some((spool, source)),
@@ -465,6 +468,30 @@ fn extract_kept(
                     replay_spool(spool.file, dir.with_mark(mark), config, options, progress)
                 }),
             None => extract_validated(archive, dir, config, options, progress, credentials.clone()),
+        },
+    )
+}
+
+/// Extracts `format`, the archive the list pass kept open, reading the
+/// download mark from the handle `source` it was opened on.
+fn extract_reopened(
+    format: impl ArchiveFormat,
+    source: &SourceFile,
+    archive: &Path,
+    output_dir: &Path,
+    config: &SecurityConfig,
+    options: &ExtractionOptions,
+    progress: &mut dyn ProgressCallback,
+) -> Result<ExtractionReport> {
+    extract_staged(
+        output_dir,
+        options,
+        &config.selection,
+        Some(archive),
+        progress,
+        |dir, options, progress| {
+            MarkScope::open(options.mark_propagation, source.file())
+                .around(|mark| format.extract(dir.with_mark(mark), options, progress))
         },
     )
 }
@@ -575,6 +602,12 @@ fn list_with_limit(
                 ZipArchive::for_extraction(file.clone(), config, reuse, credentials.clone())?;
             let manifest = zip.list_with(config, &mut pass)?;
             (manifest, Kept::Zip(Box::new(zip), file))
+        }
+        FormatFamily::Seekable(SeekableFormat::SevenZ) => {
+            let file = SourceFile::open(archive)?;
+            let mut sevenz = SevenZArchive::open(file.clone(), config, &credentials)?;
+            let manifest = sevenz.list_with(config, &mut pass)?;
+            (manifest, Kept::SevenZ(Box::new(sevenz), file))
         }
         _ => (
             list_detected(archive, format, config, &mut pass)?,
@@ -1159,5 +1192,38 @@ mod tests {
     #[test]
     fn tee_drops_the_spool_at_the_limit() {
         assert!(finish_scripted(vec![Ok(b"abcd"), Ok(b"efgh")], 7).is_none());
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn listing_then_extracting_an_encrypted_header_7z_derives_its_key_once() {
+        const HEADER_7ZZ: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/encryption/header-7zz.7z"
+        ));
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("header-7zz.7z");
+        std::fs::write(&archive, HEADER_7ZZ).unwrap();
+        let config = SecurityConfig::default();
+        let password = Some(Arc::new(
+            crate::Password::new(b"correct-horse".to_vec()).unwrap(),
+        ));
+        let derived = || crate::encryption::kdf::DERIVATIONS.with(std::cell::Cell::get);
+        let before = derived();
+
+        let listed = crate::ListRequest::new(&config)
+            .with_password(password)
+            .for_extraction(&archive, DecodeReuse::default())
+            .unwrap();
+        let Kept::SevenZ(..) = &listed.kept else {
+            panic!("listing an encrypted-header 7z must keep the opened archive");
+        };
+        extract_into(listed, &dir).unwrap();
+
+        assert_eq!(derived() - before, 1);
+        assert_eq!(
+            std::fs::read(dir.path().join("out/hello.txt")).unwrap(),
+            b"hello encrypted\n"
+        );
     }
 }

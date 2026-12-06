@@ -60,6 +60,7 @@ use crate::closed_enum::closed_enum;
 use crate::formats::handle_resolution::LinkCursor;
 use crate::formats::occupant::OccupiedSite;
 use crate::formats::pinned_dir::PinnedRoot;
+use crate::formats::short_name::AliasedName;
 use crate::types::DestDir;
 use crate::types::SafePath;
 use crate::types::safe_path::ParentCheck;
@@ -742,7 +743,7 @@ pub(crate) fn normalized_display(path: &Path) -> String {
 }
 
 /// What stops an entry's parent chain from being a directory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParentBlocker {
     /// A parent component is a file.
     File,
@@ -751,6 +752,8 @@ pub(crate) enum ParentBlocker {
     Symlink,
     /// A parent component is a symlink that resolves outside the root.
     Escape,
+    /// A parent component is an alternate 8.3 spelling of another entry.
+    ShortNameAlias(AliasedName),
 }
 
 impl ParentBlocker {
@@ -785,6 +788,7 @@ impl ParentBlocker {
                 by,
             }),
             Self::Escape => ArchiveError::SymlinkEscape { path: parent },
+            Self::ShortNameAlias(alias) => alias.into_violation().into(),
         }
     }
 }
@@ -802,6 +806,7 @@ impl BlockedParent {
     /// archive made any file occupant.
     pub(crate) fn error(&self) -> ArchiveError {
         self.blocker
+            .clone()
             .error(&self.entry, &self.parent, OccupiedBy::Archive)
     }
 }
@@ -2145,6 +2150,7 @@ mod tests {
             let message = |entry: &[u8]| {
                 let parent = name(entry);
                 blocker
+                    .clone()
                     .error(&parent.join("f"), &parent, OccupiedBy::Existing)
                     .to_string()
             };
@@ -3100,6 +3106,16 @@ mod tests {
         assert_eq!(
             classified(ParentBlocker::Escape.error(entry, parent, OccupiedBy::Existing)),
             ("escape", "x".to_owned())
+        );
+        assert_matches!(
+            ParentBlocker::ShortNameAlias(AliasedName::of(OsStr::new("LONGNA~1"))).error(
+                entry,
+                parent,
+                OccupiedBy::Existing
+            ),
+            ArchiveError::SecurityViolation {
+                kind: Violation::ShortNameAlias { component }
+            } if &*component == "LONGNA~1"
         );
     }
 

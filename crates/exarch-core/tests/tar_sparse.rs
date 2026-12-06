@@ -534,3 +534,54 @@ fn extract_with_expand_refuses_a_sparse_entry_named_like_a_directory() {
         )
     });
 }
+
+fn assert_pax_sparse_refused_with_nothing_written(
+    label: &str,
+    bytes: &[u8],
+    config: &SecurityConfig,
+) {
+    let (archive_dir, dest) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let archive = write_archive(&archive_dir, bytes);
+    let out = dest.path().join("out");
+
+    let error = extract_archive(&archive, &out, config).unwrap_err();
+
+    assert_matches!(
+        root(&error),
+        ArchiveError::TarAmbiguity(TarAmbiguity::UnsupportedRecord { key })
+            if key.starts_with("GNU.sparse."),
+        "{label}: {error:?}"
+    );
+    let written = std::fs::read_dir(&out).map_or(0, Iterator::count);
+    assert_eq!(written, 0, "{label}: nothing may be written");
+}
+
+#[test]
+fn extract_refuses_realistic_pax_sparse_0_1_and_1_0_record_sets() {
+    let v0_1 = tar_of(&[
+        pax_header(&[
+            ("GNU.sparse.size", "1000"),
+            ("GNU.sparse.numblocks", "2"),
+            ("GNU.sparse.name", "sparse.bin"),
+            ("GNU.sparse.map", "0,5,500,5"),
+        ]),
+        regular("GNUSparseFile.0/sparse.bin", b"helloworld"),
+    ]);
+    let map = b"2\n0\n5\n500\n5\n";
+    let payload = [map.as_slice(), &[0; 499], b"helloworld"].concat();
+    let v1_0 = tar_of(&[
+        pax_header(&[
+            ("GNU.sparse.major", "1"),
+            ("GNU.sparse.minor", "0"),
+            ("GNU.sparse.name", "sparse.bin"),
+            ("GNU.sparse.realsize", "1000"),
+        ]),
+        regular("GNUSparseFile.0/sparse.bin", &payload),
+    ]);
+
+    for (label, bytes) in [("0.1", v0_1), ("1.0", v1_0)] {
+        for config in [SecurityConfig::default(), expand()] {
+            assert_pax_sparse_refused_with_nothing_written(label, &bytes, &config);
+        }
+    }
+}

@@ -26,7 +26,7 @@ A TAR holding constructs that readers (`bsdtar`, Python `tarfile`) parse differe
 The `TAR_AMBIGUITY` hint depends on the variant and says that no option relaxes the refusal (it names `--zip-consistency ignore` as the ZIP-only switch on commands that accept it):
 
 - a GNU sparse (`S`) entry under the default `--tar-sparse refuse`: well formed but refused by default; the hint names `--tar-sparse expand` and, otherwise, another trusted tool;
-- a sparse PAX record (`GNU.sparse.*`, `SCHILY.realsize`, `SUN.holesdata`): well formed but unsupported under both policies; other tools may extract it;
+- a sparse PAX record (`GNU.sparse.*` in every version, `SCHILY.realsize`, `SUN.holesdata`): well formed but unsupported under both policies (`PAX record "<key>" is not supported`); no flag changes that, so do not retry with another option; other tools may extract it;
 - a sparse map that readers read differently (see "GNU sparse entries"): ambiguous, no option relaxes it;
 - ambiguous constructs (duplicate PAX records, global (`g`) overrides, stacked PAX or GNU long records, payload on a directory or link, non-zero padding, prefix without ustar, oversized or duplicate extension headers): well formed but tools disagree about it; the hint says to ask the producer to re-create it and never suggests another tool (a different reader may be the one that sees a hidden member);
 - a global PAX header over `max_tar_metadata_bytes` (default 4 MiB): not necessarily damaged; the hint says `No CLI flag relaxes this. Rust API only: SecurityConfig::with_max_tar_metadata_bytes.`;

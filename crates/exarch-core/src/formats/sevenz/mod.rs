@@ -274,6 +274,40 @@ impl<R: Read + Seek> SevenZArchive<R> {
 }
 
 impl<R: Read + Seek> SevenZArchive<R> {
+    /// Lists the entries from the header parsed when the archive was opened,
+    /// decoding blocks when `listing` carries an integrity pass.
+    ///
+    /// The header, and the key of an encrypted header, stay on the handle, so
+    /// an extraction that follows does not open or derive them again.
+    pub(crate) fn list_with(
+        &mut self,
+        config: &SecurityConfig,
+        listing: &mut crate::inspection::list::ListPass<'_, '_>,
+    ) -> Result<crate::inspection::ArchiveManifest> {
+        crate::inspection::list::list_sevenz_parsed(&self.header, &mut self.source, config, listing)
+    }
+
+    /// Makes the handle enforce `config` from now on.
+    ///
+    /// Only for a handle that [`serves`](Self::serves) `config`: the header was
+    /// parsed under the limits `config` sets, so the parse is the one a fresh
+    /// open would give. Debug builds assert it.
+    pub(crate) fn rebind(mut self, config: &SecurityConfig) -> Self {
+        debug_assert!(
+            self.serves(config),
+            "the parsed header must serve the config it is rebound to"
+        );
+        self.config = Arc::new(config.clone());
+        self
+    }
+
+    /// Whether opening the archive again under `config` would parse the same
+    /// header: the header size, entry count, decoder memory and key
+    /// derivation limits it was opened under are those of `config`.
+    pub(crate) fn serves(&self, config: &SecurityConfig) -> bool {
+        HeaderLimit::from_config(&self.config) == HeaderLimit::from_config(config)
+    }
+
     fn anti_item_count(&self) -> u64 {
         let count = self
             .entries
@@ -327,14 +361,8 @@ impl<R: Read + Seek> ArchiveFormat for SevenZArchive<R> {
     #[cfg(test)]
     fn list(mut self) -> Result<crate::inspection::ArchiveManifest> {
         use crate::inspection::list::ListPass;
-        use crate::inspection::list::list_sevenz_parsed;
         let config = Arc::clone(&self.config);
-        list_sevenz_parsed(
-            &self.header,
-            &mut self.source,
-            &config,
-            &mut ListPass::strict(),
-        )
+        self.list_with(&config, &mut ListPass::strict())
     }
 
     #[cfg(test)]

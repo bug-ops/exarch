@@ -311,9 +311,7 @@ impl HardlinkTracker {
         // GHSA-83g3-92jg-28cx variant — #116).
         let resolved = view
             .resolve_link_target(link_path.as_path(), target, LinkBase::Destination, root)
-            .map_err(|_| ArchiveError::HardlinkEscape {
-                path: link_path.as_path().to_path_buf(),
-            })?;
+            .map_err(|error| hardlink_resolution_error(error, link_path.as_path()))?;
 
         // The literal target passed above; the location it resolves to may run
         // through a symlink already on disk, so it is checked too.
@@ -358,6 +356,20 @@ impl HardlinkTracker {
     #[must_use]
     pub fn count(&self) -> usize {
         self.seen_targets.len()
+    }
+}
+
+/// The error for a hardlink target that `link` could not be resolved through:
+/// an alternate 8.3 spelling keeps its own refusal, every other failure is an
+/// escape of the destination.
+pub(crate) fn hardlink_resolution_error(error: ArchiveError, link: &Path) -> ArchiveError {
+    match error {
+        alias @ ArchiveError::SecurityViolation {
+            kind: Violation::ShortNameAlias { .. },
+        } => alias,
+        _ => ArchiveError::HardlinkEscape {
+            path: link.to_path_buf(),
+        },
     }
 }
 
@@ -711,6 +723,35 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn a_hardlink_target_through_an_alternate_8_3_spelling_is_refused_as_an_alias() {
+        let (temp, dest) = create_test_dest();
+        let long = temp.path().join("exarchlongfilename.txt");
+        std::fs::write(&long, b"x").unwrap();
+        let Some(short) = crate::test_utils::short_spelling(&long) else {
+            eprintln!("skipping: the volume has no 8.3 names");
+            return;
+        };
+        let mut config = SecurityConfig::default();
+        config.allowed.hardlinks = crate::Admit::Allow;
+        let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
+
+        let result = HardlinkTracker::new().validate_hardlink(
+            &link,
+            Path::new(short.file_name().unwrap()),
+            &dest,
+            &config,
+        );
+
+        assert_matches!(
+            result,
+            Err(ArchiveError::SecurityViolation {
+                kind: Violation::ShortNameAlias { .. }
+            })
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn test_hardlink_rejects_windows_hazards_in_target() {
         let (_temp, dest) = create_test_dest();
         let mut config = SecurityConfig::default();
@@ -772,6 +813,32 @@ mod tests {
                 ),
                 Err(ArchiveError::HardlinkEscape { .. }),
                 "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_name_alias_survives_hardlink_resolution_and_other_errors_escape() {
+        let link = Path::new("l");
+        let alias = ArchiveError::from(Violation::ShortNameAlias {
+            component: "LONGNA~1".into(),
+        });
+
+        assert_matches!(
+            hardlink_resolution_error(alias, link),
+            ArchiveError::SecurityViolation {
+                kind: Violation::ShortNameAlias { .. }
+            }
+        );
+        for other in [
+            ArchiveError::SymlinkEscape {
+                path: PathBuf::from("x"),
+            },
+            ArchiveError::Io(std::io::Error::other("no descriptors")),
+        ] {
+            assert_matches!(
+                hardlink_resolution_error(other, link),
+                ArchiveError::HardlinkEscape { path } if path == link
             );
         }
     }

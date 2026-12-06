@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Core: a link target spelled through an alternate 8.3 name is refused as `ShortNameAlias` instead of a destination escape (#1380).
+- CLI: `extract` of an encrypted-header 7z derives the header key once, reusing the archive opened for the pre-listing (#1380).
+- Dependencies: the `zstd` manifest floor is 0.14.5, so a downstream build cannot resolve the vulnerable 0.14.4 (#1380).
+- TAR: PAX sparse records stay refused under `tar_sparse`; the decision is documented and covered by a regression test (#1380).
+
 ### Fixed
 
+- Windows: the run record keys remembered 8.3 spellings by parent identity and name, so long paths no longer exhaust its budget (#1380).
+- Windows: the 7z pre-pass and the directory walker's symlink hop vet alternate 8.3 spellings before any write (#1380).
 - Core: creation on Windows reads a directory's current modification time instead of the possibly stale one from the directory listing (#1378).
 
 ## [0.12.0] - 2026-11-25

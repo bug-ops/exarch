@@ -329,6 +329,26 @@ struct HostPrePass<'a> {
     options: SinkOptions,
 }
 
+#[cfg(windows)]
+impl HostPrePass<'_> {
+    /// Refuses, before anything is written, a path that names an existing
+    /// directory or file by an alternate 8.3 spelling. Any other failure of the
+    /// walk is left to the write phase, which reports it.
+    fn refuse_alternate_spellings(&self, rel: &Path) -> Result<()> {
+        if !short_name::has_shaped_component(rel) {
+            return Ok(());
+        }
+        let walked = DirWalker::new(self.config).open_parent(self.root, rel);
+        let Some((parent, leaf)) = short_name::only_alias(walked)? else {
+            return Ok(());
+        };
+        if matches!(parent.probe(leaf), Ok(Some(_))) {
+            short_name::only_alias(short_name::vet(self.root, &parent, rel, leaf))?;
+        }
+        Ok(())
+    }
+}
+
 impl PrePass for HostPrePass<'_> {
     fn validate_path(
         &mut self,
@@ -342,6 +362,8 @@ impl PrePass for HostPrePass<'_> {
 
     fn directory(&mut self, landing: &SafePath) -> Result<()> {
         let rel = landing.as_path();
+        #[cfg(windows)]
+        self.refuse_alternate_spellings(rel)?;
         if common::landing_is_free_or_directory(self.root, rel) {
             return Ok(());
         }
@@ -363,6 +385,8 @@ impl PrePass for HostPrePass<'_> {
     }
 
     fn file(&mut self, safe_path: &SafePath) -> Result<FilePlan> {
+        #[cfg(windows)]
+        self.refuse_alternate_spellings(safe_path.as_path())?;
         let dest_path = self.root.dest().join(safe_path);
         let occupancy = DestOccupancy::probe_path(&dest_path)?;
         if occupancy.is_occupied() {

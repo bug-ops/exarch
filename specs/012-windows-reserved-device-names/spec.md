@@ -166,7 +166,7 @@ Use EARS notation. Prefix with FR-NNN.
 | FR-004 | WHEN validating a path component against the reserved-name set THE SYSTEM SHALL strip only a single trailing extension (text after the last `.`) before comparison, so that `CON.txt` and `CON` both match but `CONTACT.txt` (a superstring, not an exact reserved base name) does not falsely match | must |
 | FR-005 | WHEN a reserved-name violation occurs during `list_archive` or `verify_archive` preflight in the verify pre-flight (`ListPass::VerifyPreflight`, `inspection/list.rs`) THE SYSTEM SHALL surface it as a graceful `VerificationIssue`, matching how other list-level security violations already degrade in that mode, rather than hard-aborting | should |
 | FR-006 | THE SYSTEM SHALL update `test_safe_path_windows_reserved_names` (`safe_path.rs` lines 723-736) to assert the defined reject/allow outcome for each case (bare name, name with extension, lowercase variant, intermediate path component, opt-out config) instead of only asserting the call does not panic | must |
-| FR-007 | WHEN, on Windows, an existing directory component, an existing file leaf (including a file a 7z extraction overwrites) or an existing link-target component is named by an alternate 8.3 short-name spelling of another entry, THE SYSTEM SHALL refuse it with `Violation::ShortNameAlias` (text `path component is an alternate 8.3 spelling: {component}`); the violation is a `SecurityViolation` with sub-code `PATH_NAME`, classed `PathName` like its siblings, config-independent and not relaxable (no `relaxable_by` setting, no opt-out, unlike FR-003); a name is suspect only when it has the 8.3 shape (a stem of 1 to 6 characters, `~`, digits, and an optional extension of at most 3 characters), and the decision compares the spelling with the names its parent directory lists: a suspect name that the parent does not list under that spelling is refused, a listed spelling is accepted; the check is listing-based and uses no `unsafe` code, and off Windows a name is its own stored name, so nothing is refused; names the extraction run itself created are remembered by exact spelling so the parent is not listed again for them, and the remembered set is bounded by total bytes (each name is charged its length plus a fixed per-entry overhead), past which nothing more is remembered and the parent is listed again, which is slower but equally strict; no check runs after a fresh file create, because the name of a file the run has just created is the spelling the run used | must |
+| FR-007 | WHEN, on Windows, an existing directory component, an existing file leaf (including a file a 7z extraction overwrites) or an existing link-target component is named by an alternate 8.3 short-name spelling of another entry, THE SYSTEM SHALL refuse it with `Violation::ShortNameAlias` (text `path component is an alternate 8.3 spelling: {component}`); the violation is a `SecurityViolation` with sub-code `PATH_NAME`, classed `PathName` like its siblings, config-independent and not relaxable (no `relaxable_by` setting, no opt-out, unlike FR-003); a name is suspect only when it has the 8.3 shape (a stem of 1 to 6 characters, `~`, digits, and an optional extension of at most 3 characters), and the decision compares the spelling with the names its parent directory lists: a suspect name that the parent does not list under that spelling is refused, a listed spelling is accepted; the check is listing-based and uses no `unsafe` code, and off Windows a name is its own stored name, so nothing is refused; names the extraction run itself created are remembered as a spelling set keyed by (parent identity, exact name) so the parent is not listed again for them, and the set is bounded by a 16 MiB budget (each name is charged its length plus twice the key size, plus the parent path bytes when the parent is keyed by path), past which nothing more is remembered and the parent is listed again, which is slower but equally strict; on a volume without file ids (FAT32) the parent is keyed by its spelled path, so the cost of a name grows with its depth (a recorded limit, memory stays bounded by the budget); a violation reached while resolving a link target (symlink or hardlink, at validation or at write time) reaches the caller as `ShortNameAlias` (`SecurityViolation`, sub-code `PATH_NAME`), not as a link escape or an unresolvable link; the symlink-following directory walker and the 7z pre-pass (file entries, their parents and directory entries) vet alternate spellings too, on Windows only, so an entry whose parent or leaf already existed before extraction is refused before any write, while a name created by an earlier entry of the same archive is caught at write time; no check runs after a fresh file create, because the name of a file the run has just created is the spelling the run used | must |
 
 ## 4. Non-Functional Requirements
 
@@ -198,7 +198,7 @@ new persisted or transmitted entity is introduced.
 | Same archive extracted on a non-Windows target | No reserved-name rejection occurs (FR-002); behavior is unchanged from today |
 | Reserved-name violation encountered during `list_archive`/`verify_archive` in the verify pre-flight (`ListPass::VerifyPreflight`) | Surfaced as a `VerificationIssue` in the report rather than a hard abort (FR-005), matching the pre-flight behavior for other violations |
 | Reserved name combined with a path-traversal or null-byte violation in the same entry | Existing validation order in `validate_with_context` (null bytes → absolute path → per-component loop) already runs earlier checks first; the reserved-name check is folded into the same per-component loop as `banned_path_components` and does not need new ordering rules |
-| An existing entry named by an alternate 8.3 spelling, as a directory component, file leaf (including a 7z overwrite) or link-target component, on Windows | Refused with `Violation::ShortNameAlias`; the same name is accepted when the parent lists it as spelled; no effect off Windows (FR-007) |
+| An existing entry named by an alternate 8.3 spelling, as a directory component, file leaf (including a 7z overwrite) or link-target component, on Windows | Refused with `Violation::ShortNameAlias` (for a link target too: `PATH_NAME`, not an escape); the same name is accepted when the parent lists it as spelled; no effect off Windows (FR-007) |
 
 ## 7. Success Criteria
 
@@ -283,10 +283,11 @@ new persisted or transmitted entity is introduced.
   list errs on the side of refusal).
   Link targets of symlinks and hardlinks get the same component check
   (`safe_symlink.rs`, `security/hardlink.rs`).
-- Deviations from FR-007 as shipped (#1364): a refusal raised while resolving a link
-  target through the link cursor surfaces as an unresolvable-link refusal, not as
-  `ShortNameAlias`; the 7z pre-pass does not vet alias spellings, the check runs at
-  extraction time. A follow-up is planned for each.
+- Deviations from FR-007 as shipped (#1364, closed by #1365 to #1367): the three gaps listed
+  at #1364 (a link-target refusal surfacing as an unresolvable link, a 7z pre-pass that did
+  not vet spellings, an unbounded path-keyed spelling set) are closed; "refused before any
+  write" covers only entries that existed before extraction, and on a volume without file
+  ids the spelling key is the parent path, so its cost grows with depth.
 
 ## 10. See Also
 
@@ -296,6 +297,7 @@ new persisted or transmitted entity is introduced.
   changes)
 - [[MOC-specs]] — all specifications
 - [[changes/archive/2026-11-25-short-name-alias]] — merged delta: alternate 8.3 spellings of existing entries (FR-007)
+- [[changes/archive/2026-12-06-short-name-alias-hardening]] — merged delta: spelling-set key and budget, link targets, walker and 7z pre-pass (FR-007; #1365 to #1367)
 - [[001-security-pipeline/spec]] — parent security pipeline spec covering
   `SafePath`, `validate_path`, symlink/hardlink validation, and quota
   tracking that this finding extends

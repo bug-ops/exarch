@@ -110,13 +110,13 @@ describe('encrypted archives', () => {
         listArchiveBytesSync(data, null, null, null, password()),
         listArchiveBytesWithProgressSync(data, null, null, null, null, password()),
         await listArchiveBytes(data, null, null, null, null, password()),
-        await listArchiveBytesWithProgress(data, null, null, null, null, null, password()),
+        await listArchiveBytesWithProgress(data, null, null, { password: password() }),
       ];
       const reports = [
         verifyArchiveBytesSync(data, null, null, null, password()),
         verifyArchiveBytesWithProgressSync(data, null, null, null, null, password()),
         await verifyArchiveBytes(data, null, null, null, null, password()),
-        await verifyArchiveBytesWithProgress(data, null, null, null, null, null, password()),
+        await verifyArchiveBytesWithProgress(data, null, null, { password: password() }),
       ];
 
       for (const manifest of manifests) {

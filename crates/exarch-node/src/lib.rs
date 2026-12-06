@@ -40,7 +40,7 @@
 //!
 //! MIT OR Apache-2.0
 
-#![allow(
+#![expect(
     clippy::needless_pass_by_value,
     reason = "napi passes JavaScript arguments by value and cannot take them by reference"
 )]
@@ -83,19 +83,19 @@ macro_rules! js_with_normalizer {
 mod abort;
 #[cfg_attr(
     test,
-    allow(dead_code, reason = "napi registers its functions outside test builds")
+    expect(dead_code, reason = "napi registers its functions outside test builds")
 )]
 mod buffer;
 #[cfg_attr(
     test,
-    allow(dead_code, reason = "napi registers its functions outside test builds")
+    expect(dead_code, reason = "napi registers its functions outside test builds")
 )]
 mod callback;
 mod config;
 mod error;
 #[cfg_attr(
     test,
-    allow(dead_code, reason = "napi registers its functions outside test builds")
+    expect(dead_code, reason = "napi registers its functions outside test builds")
 )]
 mod memory;
 mod mirror;

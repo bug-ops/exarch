@@ -14,10 +14,6 @@
 //! pipeline produces exactly the same files and content a plain, unwrapped
 //! `tar::Archive` read would.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "test sizes are far below the target type's limit"
-)]
 #![expect(
     clippy::expect_used,
     clippy::unwrap_used,

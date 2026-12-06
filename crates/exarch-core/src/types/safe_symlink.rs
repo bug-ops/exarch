@@ -6,6 +6,7 @@ use crate::SecurityConfig;
 use crate::Violation;
 use crate::config::Landing;
 use crate::config::LinkSite;
+use crate::formats::handle_resolution::Refusal;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::PathModel;
 use std::path::Path;
@@ -214,8 +215,9 @@ impl<P: ParentCheck> SafeSymlink<P> {
         // is already a symlink written to disk by a previous entry can redirect
         // subsequent `..` traversal outside the extraction root (two-hop chain,
         // GHSA-83g3-92jg-28cx variant — issue #116).
-        let resolved =
-            view.resolve_link_target(link.as_path(), target, LinkBase::LinkDirectory, root)?;
+        let resolved = view
+            .resolve_link_target(link.as_path(), target, LinkBase::LinkDirectory, root)
+            .map_err(|refusal| refusal.into_link_error(link.as_path(), LinkKind::Symlink))?;
         config.check_landing(&resolved, root.as_path(), Landing::Link(site))?;
 
         Ok(Self {
@@ -343,19 +345,19 @@ pub(crate) fn has_root_or_prefix(target: &Path) -> bool {
 ///
 /// # Errors
 ///
-/// Returns `SymlinkEscape` if any parent component is a symlink.
-fn verify_parent_not_symlink<V: FsView>(path: &Path, dest: &Path, view: &V) -> Result<()> {
+/// Returns [`Refusal::Unresolvable`] if any parent component is a symlink.
+fn verify_parent_not_symlink<V: FsView>(
+    path: &Path,
+    dest: &Path,
+    view: &V,
+) -> std::result::Result<(), Refusal> {
     let mut current = dest.to_path_buf();
 
     for component in path.parent().unwrap_or_else(|| Path::new("")).components() {
         current.push(component);
 
-        match probe_is_symlink(view, &current, path)? {
-            Some(true) => {
-                return Err(ArchiveError::SymlinkEscape {
-                    path: path.to_path_buf(),
-                });
-            }
+        match probe_is_symlink(view, &current)? {
+            Some(true) => return Err(Refusal::Unresolvable),
             Some(false) => {}
             None => break,
         }
@@ -377,7 +379,7 @@ pub(crate) fn resolve_link_target_by_path<V: FsView>(
     target: &Path,
     base: LinkBase,
     root: &V::Root,
-) -> Result<PathBuf> {
+) -> std::result::Result<PathBuf, Refusal> {
     let dest = root.as_path();
     let start = match base {
         LinkBase::LinkDirectory => {
@@ -386,15 +388,19 @@ pub(crate) fn resolve_link_target_by_path<V: FsView>(
         }
         LinkBase::Destination => dest.to_path_buf(),
     };
-    resolve_through_symlinks_in(&start, target, root, link, view)
+    resolve_through_symlinks_in(&start, target, root, view)
 }
 
 /// Asks `view` whether `path` is a symlink, failing closed.
 ///
 /// `None` means nothing exists at `path` (missing, or below a file), so
-/// nothing can lie below it either. A name past the host limit is the usual
-/// name-too-long refusal; any other failure to inspect `path` refuses the link.
-fn probe_is_symlink<V: FsView>(view: &V, path: &Path, link_path: &Path) -> Result<Option<bool>> {
+/// nothing can lie below it either. Any other failure to inspect `path` is
+/// classified by [`Refusal::of_probe`]: a name past the host limit or an
+/// exhausted resource is a failure, the rest refuses the link.
+fn probe_is_symlink<V: FsView>(
+    view: &V,
+    path: &Path,
+) -> std::result::Result<Option<bool>, Refusal> {
     match view.is_symlink(path) {
         Ok(is_symlink) => Ok(Some(is_symlink)),
         Err(error)
@@ -405,12 +411,7 @@ fn probe_is_symlink<V: FsView>(view: &V, path: &Path, link_path: &Path) -> Resul
         {
             Ok(None)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidFilename => {
-            Err(ArchiveError::Io(error))
-        }
-        Err(_) => Err(ArchiveError::SymlinkEscape {
-            path: link_path.to_path_buf(),
-        }),
+        Err(error) => Err(Refusal::of_probe(&error)),
     }
 }
 
@@ -430,7 +431,7 @@ fn probe_is_symlink<V: FsView>(view: &V, path: &Path, link_path: &Path) -> Resul
 ///
 /// # Errors
 ///
-/// Returns `SymlinkEscape` if:
+/// Returns a [`Refusal`] if:
 /// - The resolved path escapes `dest` at any step.
 /// - A `..` leaves a component that is neither an existing directory nor part
 ///   of `start`.
@@ -440,9 +441,8 @@ fn resolve_through_symlinks_in<V: FsView>(
     start: &Path,
     target: &Path,
     root: &V::Root,
-    link_path: &Path,
     view: &V,
-) -> Result<PathBuf> {
+) -> std::result::Result<PathBuf, Refusal> {
     let dest = root.as_path();
     let mut current = start.to_path_buf();
 
@@ -453,13 +453,11 @@ fn resolve_through_symlinks_in<V: FsView>(
                 // resolve it before applying `..` so the pop
                 // operates on the real filesystem topology
                 // rather than the string representation.
-                if probe_is_symlink(view, &current, link_path)? == Some(true) {
-                    current = canonical_within(view, &current, root, link_path)?;
+                if probe_is_symlink(view, &current)? == Some(true) {
+                    current = canonical_within(view, &current, root)?;
                 }
                 if !(start.starts_with(&current) || view.is_dir(&current)) || !current.pop() {
-                    return Err(ArchiveError::SymlinkEscape {
-                        path: link_path.to_path_buf(),
-                    });
+                    return Err(Refusal::Unresolvable);
                 }
             }
             std::path::Component::CurDir => {}
@@ -467,8 +465,8 @@ fn resolve_through_symlinks_in<V: FsView>(
                 current.push(name);
                 // Resolve the component immediately if it is a symlink so that
                 // any subsequent `..` steps use the real resolved path.
-                if probe_is_symlink(view, &current, link_path)? == Some(true) {
-                    current = canonical_within(view, &current, root, link_path)?;
+                if probe_is_symlink(view, &current)? == Some(true) {
+                    current = canonical_within(view, &current, root)?;
                 }
             }
             _ => {
@@ -477,42 +475,28 @@ fn resolve_through_symlinks_in<V: FsView>(
         }
 
         if !current.starts_with(dest) {
-            return Err(ArchiveError::SymlinkEscape {
-                path: link_path.to_path_buf(),
-            });
+            return Err(Refusal::Escape);
         }
     }
 
     Ok(current)
 }
 
-/// Canonicalizes `current` in `view`; a result outside `root`, or a failure to
-/// resolve it, is a symlink escape.
-///
-/// A path the host cannot name at all (past its length limit) is not an escape:
-/// it is the same name-too-long refusal every other length check reports.
+/// Canonicalizes `current` in `view`; a result outside `root` is an escape and
+/// a failure to resolve it is classified by [`Refusal::of_probe`].
 fn canonical_within<V: FsView>(
     view: &V,
     current: &Path,
     root: &V::Root,
-    link_path: &Path,
-) -> Result<PathBuf> {
+) -> std::result::Result<PathBuf, Refusal> {
     match view.canonicalize(current, root) {
         Ok(Containment::Within(canonical)) => Ok(canonical),
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidFilename => {
-            Err(ArchiveError::Io(error))
-        }
-        Ok(Containment::Escapes) | Err(_) => Err(ArchiveError::SymlinkEscape {
-            path: link_path.to_path_buf(),
-        }),
+        Ok(Containment::Escapes) => Err(Refusal::Escape),
+        Err(error) => Err(Refusal::of_probe(&error)),
     }
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::field_reassign_with_default,
-    reason = "tests adjust a default value field by field"
-)]
 mod tests {
     use super::*;
     use std::assert_matches;
@@ -1183,9 +1167,11 @@ mod tests {
         use crate::security::fs_view::VirtualRoot;
         use crate::security::fs_view::VirtualTree;
 
-        const LINK: &str = "link";
-
-        fn host_resolve(setup: impl FnOnce(&Path), start: &str, target: &str) -> Result<PathBuf> {
+        fn host_resolve(
+            setup: impl FnOnce(&Path),
+            start: &str,
+            target: &str,
+        ) -> std::result::Result<PathBuf, Refusal> {
             let temp = TempDir::new().expect("tempdir");
             let root = temp.path().canonicalize().expect("canonical root");
             setup(&root);
@@ -1193,7 +1179,6 @@ mod tests {
                 &root.join(start),
                 Path::new(target),
                 &DestDir::new(root.clone()).expect("dest"),
-                Path::new(LINK),
                 &HostFs,
             )
         }
@@ -1202,7 +1187,7 @@ mod tests {
             setup: impl FnOnce(&mut VirtualTree),
             start: &str,
             target: &str,
-        ) -> Result<PathBuf> {
+        ) -> std::result::Result<PathBuf, Refusal> {
             let root = Path::new("/dest");
             let mut tree = VirtualTree::for_test(&VirtualRoot::at("/dest"));
             setup(&mut tree);
@@ -1210,7 +1195,6 @@ mod tests {
                 &root.join(start),
                 Path::new(target),
                 &VirtualRoot::at("/dest"),
-                Path::new(LINK),
                 &tree,
             )
         }
@@ -1236,10 +1220,9 @@ mod tests {
                         &root,
                         Path::new(&target),
                         &DestDir::new(root.clone()).expect("dest"),
-                        Path::new(LINK),
                         &HostFs,
                     ),
-                    Err(ArchiveError::SymlinkEscape { .. }),
+                    Err(Refusal::Escape),
                     "{target}"
                 );
             }
@@ -1247,14 +1230,8 @@ mod tests {
 
         #[test]
         fn parent_dir_after_missing_component_is_rejected() {
-            assert_matches!(
-                host_resolve(|_| {}, "", "d/.."),
-                Err(ArchiveError::SymlinkEscape { .. })
-            );
-            assert_matches!(
-                tree_resolve(|_| {}, "", "d/.."),
-                Err(ArchiveError::SymlinkEscape { .. })
-            );
+            assert_matches!(host_resolve(|_| {}, "", "d/.."), Err(Refusal::Unresolvable));
+            assert_matches!(tree_resolve(|_| {}, "", "d/.."), Err(Refusal::Unresolvable));
         }
 
         #[test]
@@ -1265,11 +1242,11 @@ mod tests {
                     "",
                     "f/.."
                 ),
-                Err(ArchiveError::SymlinkEscape { .. })
+                Err(Refusal::Unresolvable)
             );
             assert_matches!(
                 tree_resolve(|t| put(t, "f", Node::File), "", "f/.."),
-                Err(ArchiveError::SymlinkEscape { .. })
+                Err(Refusal::Unresolvable)
             );
         }
 
@@ -1294,10 +1271,7 @@ mod tests {
             assert_matches!(host_resolve(|_| {}, "sub", "../x"), Ok(_));
             assert_matches!(host_resolve(|_| {}, "a/b", "../../x"), Ok(_));
             assert_matches!(tree_resolve(|_| {}, "sub", "../x"), Ok(_));
-            assert_matches!(
-                tree_resolve(|_| {}, "sub", "../../x"),
-                Err(ArchiveError::SymlinkEscape { .. })
-            );
+            assert_matches!(tree_resolve(|_| {}, "sub", "../../x"), Err(Refusal::Escape));
         }
 
         #[test]
@@ -1477,7 +1451,7 @@ mod tests {
             tree
         }
 
-        fn verdict(result: &Result<PathBuf>, case: &Case, view: &str) {
+        fn verdict(result: &std::result::Result<PathBuf, Refusal>, case: &Case, view: &str) {
             let accepted = result.is_ok();
             assert_eq!(
                 accepted, case.accepted,
@@ -1485,7 +1459,12 @@ mod tests {
                 case.name
             );
             if let Err(error) = result {
-                assert_matches!(error, ArchiveError::SymlinkEscape { .. }, "{}", case.name);
+                assert_matches!(
+                    error,
+                    Refusal::Escape | Refusal::Unresolvable,
+                    "{}",
+                    case.name
+                );
             }
         }
 
@@ -1589,8 +1568,6 @@ mod tests {
             }
         }
 
-        const LINK: &str = "link";
-
         fn fixture() -> (TempDir, PathBuf, DestDir) {
             let temp = TempDir::new().expect("tempdir");
             let root = temp.path().canonicalize().expect("canonical root");
@@ -1599,16 +1576,16 @@ mod tests {
             (temp, root, dest)
         }
 
-        fn resolve_with(kind: ErrorKind) -> Result<PathBuf> {
+        fn resolve_with(kind: ErrorKind) -> std::result::Result<PathBuf, Refusal> {
             let (_temp, root, dest) = fixture();
             let view = FailingProbe {
                 at: root.join("a/b"),
                 kind,
             };
-            resolve_through_symlinks_in(&root, Path::new("a/b/c/x"), &dest, Path::new(LINK), &view)
+            resolve_through_symlinks_in(&root, Path::new("a/b/c/x"), &dest, &view)
         }
 
-        fn verify_with(kind: ErrorKind) -> Result<()> {
+        fn verify_with(kind: ErrorKind) -> std::result::Result<(), Refusal> {
             let (_temp, root, _dest) = fixture();
             let view = FailingProbe {
                 at: root.join("a/b"),
@@ -1624,11 +1601,11 @@ mod tests {
             TooLong,
         }
 
-        fn verdict_of<T: std::fmt::Debug>(result: &Result<T>) -> Verdict {
+        fn verdict_of<T: std::fmt::Debug>(result: &std::result::Result<T, Refusal>) -> Verdict {
             match result {
                 Ok(_) => Verdict::Absent,
-                Err(ArchiveError::SymlinkEscape { .. }) => Verdict::Refused,
-                Err(ArchiveError::Io(e)) if e.kind() == ErrorKind::InvalidFilename => {
+                Err(Refusal::Unresolvable | Refusal::Escape) => Verdict::Refused,
+                Err(Refusal::NameTooLong(e)) if e.kind() == ErrorKind::InvalidFilename => {
                     Verdict::TooLong
                 }
                 Err(other) => panic!("unexpected refusal: {other:?}"),
@@ -1671,7 +1648,6 @@ mod tests {
                     &root,
                     Path::new(&format!("{long}/x")),
                     &dest,
-                    Path::new(LINK),
                     &HostFs
                 )),
                 Verdict::TooLong
@@ -1694,14 +1670,8 @@ mod tests {
             for (link, target) in [("f/l", "x"), ("f/g/l", "x"), ("l", "f/x"), ("l", "f/g/x")] {
                 let host =
                     verify_parent_not_symlink(Path::new(link), &root, &HostFs).and_then(|()| {
-                        resolve_through_symlinks_in(
-                            &root,
-                            Path::new(target),
-                            &dest,
-                            Path::new(link),
-                            &HostFs,
-                        )
-                        .map(drop)
+                        resolve_through_symlinks_in(&root, Path::new(target), &dest, &HostFs)
+                            .map(drop)
                     });
                 let model = verify_parent_not_symlink(Path::new(link), Path::new("/dest"), &tree)
                     .and_then(|()| {
@@ -1709,7 +1679,6 @@ mod tests {
                             Path::new("/dest"),
                             Path::new(target),
                             &virtual_root,
-                            Path::new(link),
                             &tree,
                         )
                         .map(drop)
@@ -1726,7 +1695,7 @@ mod tests {
             std::os::unix::fs::symlink("missing", root.join("d")).expect("dangling link");
             assert_matches!(
                 verify_parent_not_symlink(Path::new("d/l"), &root, &HostFs),
-                Err(ArchiveError::SymlinkEscape { .. })
+                Err(Refusal::Unresolvable)
             );
         }
     }

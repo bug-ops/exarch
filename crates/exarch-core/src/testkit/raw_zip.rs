@@ -4,12 +4,9 @@
 //! under the caller's control, so tests can build archives whose copies of the
 //! same metadata disagree, hide records, or leave gaps between entries.
 
-#![allow(
+#![expect(
     clippy::cast_possible_truncation,
-    clippy::must_use_candidate,
-    clippy::return_self_not_must_use,
-    clippy::missing_panics_doc,
-    reason = "test helpers panic on malformed fixtures and truncate small sizes"
+    reason = "test helpers truncate small sizes"
 )]
 
 /// DOS date of a new entry: 1980-01-01.

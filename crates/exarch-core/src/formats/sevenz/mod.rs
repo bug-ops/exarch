@@ -176,10 +176,6 @@ struct CachedEntry {
     compression: EntryCompression,
 }
 
-/// Size of the fixed 7z signature header that precedes the packed streams.
-const SIGNATURE_HEADER_LEN: usize = 32;
-const SIGNATURE_HEADER_SIZE: u64 = SIGNATURE_HEADER_LEN as u64;
-
 /// 7z archive handler with security validation.
 ///
 /// Supports:
@@ -462,7 +458,6 @@ pub(crate) use classify::SevenZKind;
 pub(crate) use classify::file_permissions;
 pub(crate) use header::FileIndex;
 pub(crate) use header::HeaderLimit;
-pub(crate) use header::SEVENZ_MAGIC;
 pub(crate) use header::SevenZHeader;
 pub(crate) use header::open_sevenz_header;
 #[cfg(test)]
@@ -490,6 +485,7 @@ mod prefetched;
 mod raw_key;
 mod sink;
 mod verify;
+pub(crate) mod wire;
 mod write;
 
 #[cfg(test)]

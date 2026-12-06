@@ -667,7 +667,7 @@ pub(crate) fn stream_separator_error(comp: &str) -> ArchiveError {
 #[must_use]
 #[cfg_attr(
     not(feature = "testing"),
-    allow(
+    expect(
         unreachable_pub,
         reason = "reachable outside the crate only with the testing feature"
     )
@@ -736,9 +736,8 @@ pub(crate) fn has_null_bytes(path: &Path) -> bool {
 }
 
 #[cfg(test)]
-#[allow(
+#[expect(
     clippy::field_reassign_with_default,
-    clippy::items_after_statements,
     reason = "tests adjust a default value field by field; items sit next to their only use"
 )]
 mod tests {

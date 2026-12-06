@@ -1,7 +1,6 @@
 //! Helpers shared by the integration tests.
 
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
-#![allow(dead_code, reason = "helpers are used by only some test binaries")]
 #![expect(
     clippy::expect_used,
     clippy::unwrap_used,

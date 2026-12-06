@@ -52,7 +52,7 @@ use crate::types::SafeSymlink;
 /// ```
 #[cfg_attr(
     not(feature = "testing"),
-    allow(
+    expect(
         unreachable_pub,
         reason = "reachable outside the crate only with the testing feature"
     )
@@ -67,10 +67,6 @@ pub fn validate_symlink(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::field_reassign_with_default,
-    reason = "tests adjust a default value field by field"
-)]
 mod tests {
     use super::*;
     use std::path::PathBuf;

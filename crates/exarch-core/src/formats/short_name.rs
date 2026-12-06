@@ -457,6 +457,7 @@ mod windows_tests {
     use crate::ArchiveError;
     use crate::SecurityConfig;
     use crate::formats::dir_walker::DirWalker;
+    use crate::formats::file_identity::FileIdentity;
     use crate::formats::handle_resolution::LinkCursor;
     use crate::formats::handle_resolution::Refusal;
     use crate::formats::pinned_dir::PinnedRoot;
@@ -466,6 +467,7 @@ mod windows_tests {
     use crate::types::safe_path::Resolved;
     use std::ffi::OsString;
     use std::path::Path;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     const DIRECTORY: &str = "exarchlongdirectoryname";
@@ -543,6 +545,75 @@ mod windows_tests {
             .unwrap(),
             Spelling::AsListed
         );
+    }
+
+    const SHAPED: &str = "ABCDEF~1";
+
+    /// A root with `a/b/c/ABCDEF~1`, the directory `c` opened below it, and the
+    /// path of the shaped file below the root.
+    fn deep_shaped() -> (TempDir, PinnedRoot, VettedDir, PathBuf) {
+        let temp = TempDir::new().unwrap();
+        let deep = temp.path().join("a").join("b").join("c");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join(SHAPED), b"x").unwrap();
+        let root = PinnedRoot::open_for_test(temp.path()).unwrap();
+        let mut parent = root.dir().reopen().unwrap();
+        for name in ["a", "b", "c"] {
+            parent = parent.open_dir(leaf_of(OsStr::new(name))).unwrap();
+        }
+        let rel = Path::new("a").join("b").join("c").join(SHAPED);
+        (temp, root, parent, rel)
+    }
+
+    #[test]
+    fn a_directory_on_the_temp_volume_has_a_known_identity() {
+        let (_temp, root, parent, _) = deep_shaped();
+
+        std::assert_matches!(root.dir().own_identity(), FileIdentity::Known(_));
+        std::assert_matches!(parent.own_identity(), FileIdentity::Known(_));
+    }
+
+    #[test]
+    fn a_revisited_shaped_name_under_a_deep_parent_lists_the_parent_once() {
+        let (_temp, root, parent, rel) = deep_shaped();
+        let shaped = OsStr::new(SHAPED);
+        let lists = std::cell::Cell::new(0_u32);
+
+        for _ in 0..3 {
+            let spelling = judge_lazily(
+                shaped,
+                |shape| SpellingKey::in_dir(&parent, &rel, shape),
+                root.created(),
+                || {
+                    lists.set(lists.get() + 1);
+                    parent.names()
+                },
+            )
+            .unwrap();
+            assert_eq!(spelling, Spelling::AsListed);
+        }
+
+        assert_eq!(lists.get(), 1);
+    }
+
+    #[test]
+    fn the_spelling_set_keys_a_parent_by_its_identity_and_not_its_path() {
+        let (_temp, root, parent, rel) = deep_shaped();
+        let shape = ShortNameShape::of(OsStr::new(SHAPED)).unwrap();
+
+        assert_eq!(
+            spelling(&root, &parent, &rel, leaf_of(shaped_name())).unwrap(),
+            Spelling::AsListed
+        );
+
+        let by_identity = SpellingKey::new(parent.own_identity(), Path::new("elsewhere"), shape);
+        assert!(root.created().knows_spelling(&by_identity));
+        let by_path = SpellingKey::new(FileIdentity::Unknown, rel.parent().unwrap(), shape);
+        assert!(!root.created().knows_spelling(&by_path));
+    }
+
+    fn shaped_name() -> &'static OsStr {
+        OsStr::new(SHAPED)
     }
 
     #[test]

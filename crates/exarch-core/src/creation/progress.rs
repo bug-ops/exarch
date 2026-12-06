@@ -242,7 +242,7 @@ pub(crate) fn check_cancelled(progress: &mut dyn ProgressCallback) -> crate::Res
 }
 
 #[cfg(test)]
-#[allow(
+#[expect(
     clippy::unused_io_amount,
     reason = "tests assert on the data, not on the amount"
 )]

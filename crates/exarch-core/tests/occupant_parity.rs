@@ -4,13 +4,10 @@
 //! in-memory sink, the list model and the destination pre-check (#1181,
 //! #1183, #1184).
 
-#![allow(
-    clippy::needless_pass_by_value,
-    reason = "test helpers take their arguments by value for brevity"
-)]
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
 use std::io::Cursor;

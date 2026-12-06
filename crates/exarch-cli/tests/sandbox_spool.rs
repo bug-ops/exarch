@@ -7,6 +7,7 @@
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 #![expect(clippy::disallowed_methods, reason = "integration test fixture setup")]
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod common;
 
 use std::io::Write as _;

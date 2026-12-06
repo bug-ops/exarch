@@ -369,15 +369,9 @@ describe('AsyncIterable input', () => {
     assert.strictEqual(seen.length, 3);
 
     const events = [];
-    await extractArchiveToMemoryWithProgress(
-      chunked(archive),
-      null,
-      null,
-      null,
-      null,
-      null,
-      (_err, [name]) => events.push(name)
-    );
+    await extractArchiveToMemoryWithProgress(chunked(archive), null, null, {
+      progress: (_err, [name]) => events.push(name),
+    });
     assert.ok(events.length >= 3);
   });
 
@@ -508,7 +502,7 @@ describe('AsyncIterable input', () => {
         },
       }),
     };
-    await assert.rejects(extractArchiveToMemory(source, null, null, 0), {
+    await assert.rejects(extractArchiveToMemory(source, null, null, { maxBytes: 0 }), {
       code: 'INVALID_CONFIGURATION',
     });
     assert.strictEqual(closed, true);
@@ -564,8 +558,7 @@ describe('sync WithProgress variants', () => {
 
   it('deliver the progress events after the call returns', async () => {
     for (const run of [
-      (progress) =>
-        extractArchiveToMemoryWithProgressSync(archive, null, null, null, null, null, progress),
+      (progress) => extractArchiveToMemoryWithProgressSync(archive, null, null, { progress }),
       (progress) => listArchiveBytesWithProgressSync(archive, null, null, null, progress),
       (progress) => verifyArchiveBytesWithProgressSync(archive, null, null, null, progress),
     ]) {

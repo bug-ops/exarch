@@ -11,6 +11,7 @@
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod common;
 
 use std::num::NonZeroU64;

@@ -32,56 +32,28 @@ const fileText = (entries, wanted) => {
 describe('passwords for in-memory extraction', () => {
   for (const name of NAMES) {
     it(`${name}: extractArchiveToMemory decrypts with the password`, async () => {
-      const { entries } = await extractArchiveToMemory(
-        data(name),
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        password()
-      );
+      const { entries } = await extractArchiveToMemory(data(name), null, null, {
+        password: password(),
+      });
 
       assert.strictEqual(fileText(entries, 'hello.txt'), HELLO);
     });
 
     it(`${name}: extractArchiveToMemorySync decrypts with the password`, () => {
-      const { entries } = extractArchiveToMemorySync(
-        data(name),
-        null,
-        null,
-        null,
-        null,
-        null,
-        password()
-      );
+      const { entries } = extractArchiveToMemorySync(data(name), null, null, {
+        password: password(),
+      });
 
       assert.strictEqual(fileText(entries, 'hello.txt'), HELLO);
     });
 
     it(`${name}: the progress variants take the password`, async () => {
-      const asyncResult = await extractArchiveToMemoryWithProgress(
-        data(name),
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        password()
-      );
-      const syncResult = extractArchiveToMemoryWithProgressSync(
-        data(name),
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        password()
-      );
+      const asyncResult = await extractArchiveToMemoryWithProgress(data(name), null, null, {
+        password: password(),
+      });
+      const syncResult = extractArchiveToMemoryWithProgressSync(data(name), null, null, {
+        password: password(),
+      });
 
       assert.strictEqual(fileText(asyncResult.entries, 'hello.txt'), HELLO);
       assert.strictEqual(fileText(syncResult.entries, 'hello.txt'), HELLO);
@@ -97,11 +69,10 @@ describe('passwords for in-memory extraction', () => {
 
   it('refuses a string and an empty password', () => {
     assert.throws(() =>
-      extractArchiveToMemorySync(data(NAMES[0]), null, null, null, null, null, 'correct-horse')
+      extractArchiveToMemorySync(data(NAMES[0]), null, null, { password: 'correct-horse' })
     );
     assert.throws(
-      () =>
-        extractArchiveToMemorySync(data(NAMES[0]), null, null, null, null, null, Buffer.alloc(0)),
+      () => extractArchiveToMemorySync(data(NAMES[0]), null, null, { password: Buffer.alloc(0) }),
       (error) => error.code === 'InvalidArg'
     );
   });
@@ -119,10 +90,7 @@ describe('passwords for callback extraction', () => {
         },
         null,
         null,
-        null,
-        null,
-        null,
-        password()
+        { password: password() }
       );
 
       assert.strictEqual(fileText(delivered, 'hello.txt'), HELLO);
@@ -138,9 +106,7 @@ describe('passwords for callback extraction', () => {
         },
         null,
         null,
-        null,
-        null,
-        password()
+        { password: password() }
       );
 
       assert.strictEqual(fileText(delivered, 'hello.txt'), HELLO);
@@ -149,15 +115,9 @@ describe('passwords for callback extraction', () => {
 
   it('refuses a string password', () => {
     assert.throws(() =>
-      extractArchiveToCallbackSync(
-        data(NAMES[0]),
-        () => {},
-        null,
-        null,
-        null,
-        null,
-        'correct-horse'
-      )
+      extractArchiveToCallbackSync(data(NAMES[0]), () => {}, null, null, {
+        password: 'correct-horse',
+      })
     );
   });
 });
@@ -166,15 +126,9 @@ describe('unusable_password', () => {
   it('a non-UTF-8 password for a 7z is refused with that reason', () => {
     assert.throws(
       () =>
-        extractArchiveToMemorySync(
-          data('encrypted-header.7z'),
-          null,
-          null,
-          null,
-          null,
-          null,
-          Buffer.from([0xff, 0xfe, 0x2d, 0x78])
-        ),
+        extractArchiveToMemorySync(data('encrypted-header.7z'), null, null, {
+          password: Buffer.from([0xff, 0xfe, 0x2d, 0x78]),
+        }),
       (error) => error.subCode === 'ENCRYPTED' && error.reason === 'unusable_password'
     );
   });

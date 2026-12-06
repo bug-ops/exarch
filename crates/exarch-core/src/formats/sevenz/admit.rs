@@ -1,12 +1,12 @@
 //! Admission of 7z blocks: coder memory, block layout, solid policy and the
 //! compression ratio each entry gets, decided before any byte is decoded.
 
-use super::SIGNATURE_HEADER_SIZE;
 use super::header::BlockIndex;
 use super::header::PerBlock;
 use super::header::SevenZHeader;
-use super::header::charge_block_keys;
+use super::header::is_aes_coder;
 use super::raw_key::block_pair;
+use super::wire::SIGNATURE_HEADER_SIZE;
 use crate::ArchiveError;
 use crate::EntryCompression;
 use crate::Limit;
@@ -405,26 +405,21 @@ pub(super) fn block_charge(block: &sevenz_rust2::Block) -> u64 {
 /// ([`ArchiveError::SecurityViolation`]) and for an unknown method,
 /// unparseable coder properties, or a block whose files do not add up to its
 /// decoded size ([`ArchiveError::InvalidArchive`]).
-///
-/// `graph` tells that sevenz-rust2 may build the block's coders as a graph
-/// (see `walks_coder_graph`), which makes every AES coder cost its full
-/// derivation.
 pub(super) fn admit_sevenz_block(
     block: &sevenz_rust2::Block,
     declared_size: Option<u64>,
     config: &SecurityConfig,
     credentials: &Credentials,
     kdf: &mut KdfRuns,
-    graph: bool,
 ) -> std::result::Result<(), Refused> {
     let not_decodable = |error| Refused::new(UnverifiedReason::NotDecodable, error);
     let output = block_charge(block).max(declared_size.unwrap_or_default());
     let mut memory: u64 = 0;
     let mut aes_admitted = false;
     for coder in &block.coders {
-        if coder.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256 {
+        if is_aes_coder(coder) {
             if !std::mem::replace(&mut aes_admitted, true) {
-                admit_aes_coders(block, credentials, kdf, graph)?;
+                admit_aes_coders(block, credentials, kdf)?;
             }
             continue;
         }
@@ -451,19 +446,18 @@ pub(super) fn admit_sevenz_block(
     Ok(())
 }
 
-/// Admits every AES coder of `block`, in decode order (all of them in listed
-/// order, each in full, when `graph` says the block may be built as a coder
-/// graph), and refuses a block whose AES coders declare different keys: one
-/// raw password per block cannot serve two.
+/// Admits every AES coder of `block` in listed order, then refuses a block
+/// whose AES coders declare different keys: one raw password per block cannot
+/// serve two. A pair is charged once per operation, however many coders and
+/// blocks share it.
 pub(super) fn admit_aes_coders(
     block: &sevenz_rust2::Block,
     credentials: &Credentials,
     kdf: &mut KdfRuns,
-    graph: bool,
 ) -> std::result::Result<(), Refused> {
-    charge_block_keys(block, graph, |source| {
-        admit_aes_key(source, credentials, kdf)
-    })?;
+    for coder in block.coders.iter().filter(|coder| is_aes_coder(coder)) {
+        admit_aes_key(KeySource::Block(coder.properties()), credentials, kdf)?;
+    }
     block_pair(block)
         .map(drop)
         .map_err(|error| Refused::new(UnverifiedReason::NotDecodable, error))
@@ -547,7 +541,7 @@ pub(crate) fn iter_sevenz_refusals<'a>(
     .err()
     .map(|refused| SevenZRefusal::new(RefusalScope::Archive, refused));
     let sizes = declared_sizes(header);
-    let mut kdf = KdfRuns::new(config.max_kdf_work, header.header_encrypted());
+    let mut kdf = KdfRuns::new(header.kdf_budget());
     let blocks = header.block_indices().filter_map(move |index| {
         admit_sevenz_block(
             header.block(index),
@@ -555,7 +549,6 @@ pub(crate) fn iter_sevenz_refusals<'a>(
             config,
             header.credentials(),
             &mut kdf,
-            header.block_walks_graph(index),
         )
         .err()
         .map(|refused| SevenZRefusal::new(RefusalScope::Block(index), refused))

@@ -22,6 +22,7 @@ use exarch_core::MarkPropagation;
 use exarch_core::SecurityConfig;
 use tempfile::TempDir;
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod common;
 
 use common::zip_fixture;

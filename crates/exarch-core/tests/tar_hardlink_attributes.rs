@@ -13,6 +13,7 @@
 )]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
 use std::io::Cursor;

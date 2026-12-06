@@ -301,9 +301,12 @@ impl EntryMode {
         Self { bits, uid, gid }
     }
 
-    #[allow(
-        clippy::useless_conversion,
-        reason = "`st_mode` is `u16` on macOS and `u32` on Linux"
+    #[cfg_attr(
+        any(target_os = "linux", target_os = "android"),
+        expect(
+            clippy::useless_conversion,
+            reason = "`st_mode` is `u16` on macOS and `u32` on Linux"
+        )
     )]
     pub(crate) fn of_stat(stat: &rustix::fs::Stat) -> Self {
         Self {
@@ -416,11 +419,20 @@ impl PinnedRoot {
     ///
     /// Returns an I/O error if the directory cannot be opened.
     pub(crate) fn open(dest: DestDir) -> Result<Self> {
+        Self::open_io(dest).map_err(ArchiveError::Io)
+    }
+
+    /// [`open`](Self::open) with the I/O error left unwrapped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error if the directory cannot be opened.
+    pub(crate) fn open_io(dest: DestDir) -> std::io::Result<Self> {
         Self::open_with(dest, RecordBudget::Full)
     }
 
     /// [`open`](Self::open) with a run record that saturates at `budget`.
-    fn open_with(dest: DestDir, budget: RecordBudget) -> Result<Self> {
+    fn open_with(dest: DestDir, budget: RecordBudget) -> std::io::Result<Self> {
         let dir = VettedDir::open_path(dest.as_path())?;
         Ok(Self {
             destination: dest.as_path().to_path_buf(),
@@ -445,7 +457,8 @@ impl PinnedRoot {
             Place::Path(path) => Self::open_with(
                 DestDir::new_or_create(path.to_path_buf())?,
                 output.record_budget(),
-            )?,
+            )
+            .map_err(ArchiveError::Io)?,
             Place::Staged(staged) => {
                 // The stage path is internal; the user's destination is named
                 // instead.
@@ -534,7 +547,7 @@ impl PinnedRoot {
 #[derive(Debug)]
 #[cfg_attr(
     not(feature = "testing"),
-    allow(
+    expect(
         unreachable_pub,
         reason = "reachable outside the crate only with the testing feature"
     )
@@ -555,7 +568,7 @@ impl PinnedRoot {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(
+#[expect(
     unsafe_code,
     reason = "scoped unsafe: the ACL attribute of an open file"
 )]
@@ -679,33 +692,33 @@ mod imp {
     impl VettedDir {
         /// Opens `path`, which the caller has canonicalized.
         #[cfg(unix)]
-        pub(crate) fn open_path(path: &Path) -> io::Result<Self> {
+        pub(crate) fn open_path(path: &Path) -> std::io::Result<Self> {
             open_directory(|flags| rustix::fs::open(path, flags, Mode::empty())).map(Self)
         }
 
         /// Opens `path` through std, so nothing relies on `AT_FDCWD`, which
         /// WASI has no equivalent of.
         #[cfg(target_os = "wasi")]
-        pub(crate) fn open_path(path: &Path) -> io::Result<Self> {
+        pub(crate) fn open_path(path: &Path) -> std::io::Result<Self> {
             File::open(path).map(|dir| Self(OwnedFd::from(dir)))
         }
 
         /// Another handle to the same directory, opened through `.` because
         /// `dup` is unsupported on WASI.
-        pub(crate) fn reopen(&self) -> io::Result<Self> {
+        pub(crate) fn reopen(&self) -> std::io::Result<Self> {
             open_directory(|flags| rustix::fs::openat(&self.0, ".", flags, Mode::empty())).map(Self)
         }
 
         /// Another handle to the directory `dir` is open on, opened through
         /// `.` so the name it was reached by is never resolved again.
         #[cfg(unix)]
-        pub(crate) fn reopen_at(dir: &impl AsFd) -> io::Result<Self> {
+        pub(crate) fn reopen_at(dir: &impl AsFd) -> std::io::Result<Self> {
             open_directory(|flags| rustix::fs::openat(dir, ".", flags, Mode::empty())).map(Self)
         }
 
         /// Opens the subdirectory `name`; a symlink or a file there is an
         /// error.
-        pub(crate) fn open_dir(&self, name: Leaf<'_>) -> io::Result<Self> {
+        pub(crate) fn open_dir(&self, name: Leaf<'_>) -> std::io::Result<Self> {
             open_directory(|flags| {
                 rustix::fs::openat(&self.0, name.as_os_str(), flags, Mode::empty())
             })
@@ -1150,7 +1163,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-#[allow(
+#[expect(
     unsafe_code,
     reason = "the only unsafe code on Windows: NT directory-relative calls"
 )]
@@ -1163,7 +1176,7 @@ mod dacl_walk;
 mod dir_info;
 
 #[cfg(all(test, windows))]
-#[allow(unsafe_code, reason = "test-only DACL reader")]
+#[expect(unsafe_code, reason = "test-only DACL reader")]
 #[expect(clippy::unwrap_used, reason = "tests assert by panicking")]
 pub(crate) mod dacl_probe;
 
@@ -1297,7 +1310,7 @@ mod imp {
     pub(crate) struct VettedDir(File);
 
     impl VettedDir {
-        fn into_dir(file: File) -> io::Result<Self> {
+        fn into_dir(file: File) -> std::io::Result<Self> {
             if file.metadata()?.is_dir() {
                 Ok(Self(file))
             } else {
@@ -1311,7 +1324,7 @@ mod imp {
             clippy::disallowed_methods,
             reason = "opens the destination root itself; no directory handle exists yet"
         )]
-        pub(crate) fn open_path(path: &Path) -> io::Result<Self> {
+        pub(crate) fn open_path(path: &Path) -> std::io::Result<Self> {
             let file = std::fs::OpenOptions::new()
                 .access_mode(DIR_ACCESS)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -1321,12 +1334,12 @@ mod imp {
         }
 
         /// Another handle to the same directory.
-        pub(crate) fn reopen(&self) -> io::Result<Self> {
+        pub(crate) fn reopen(&self) -> std::io::Result<Self> {
             self.0.try_clone().map(Self)
         }
 
         /// Opens the subdirectory `name`; a link or a file there is an error.
-        pub(crate) fn open_dir(&self, name: Leaf<'_>) -> io::Result<Self> {
+        pub(crate) fn open_dir(&self, name: Leaf<'_>) -> std::io::Result<Self> {
             let request = Request {
                 kind: Kind::Directory,
                 ..Request::open(DIR_ACCESS)
@@ -1424,7 +1437,7 @@ mod imp {
 
         /// There is no handle-to-path resolution here, so a surviving entry is
         /// named logically by the caller.
-        #[allow(
+        #[expect(
             clippy::unused_self,
             reason = "keeps the signature of the platforms that name the entry by path"
         )]

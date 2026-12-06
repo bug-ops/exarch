@@ -1505,7 +1505,7 @@ fn ordinary_descriptor_entries_have_no_tail_finding() {
 
 #[test]
 fn window_reads_match_the_underlying_reader() {
-    let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let data: Vec<u8> = Vec::from_fn(200_000, |i| u8::try_from(i % 251).unwrap());
     let mut windowed = Windowed::new(Cursor::new(data.clone()));
     let mut plain = Cursor::new(data);
     let mut state = 0x2545_f491_4f6c_dd1du64;
@@ -1669,7 +1669,7 @@ impl Seek for InterruptedOnce {
 
 #[test]
 fn failed_refill_leaves_no_stale_window() {
-    let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    let data: Vec<u8> = Vec::from_fn(100_000, |i| u8::try_from(i % 251).unwrap());
     let mut windowed = Windowed::new(InterruptedOnce {
         inner: Cursor::new(data.clone()),
         reads: 0,

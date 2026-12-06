@@ -14,6 +14,7 @@ use tempfile::NamedTempFile;
 use tempfile::TempDir;
 
 #[path = "common.rs"]
+#[expect(dead_code, reason = "helpers are used by only some fuzz targets")]
 mod common;
 
 /// A selection derived from the first input byte, so the stripped, flattened

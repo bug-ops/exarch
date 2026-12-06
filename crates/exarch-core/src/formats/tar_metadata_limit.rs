@@ -296,19 +296,49 @@ struct BudgetState {
     /// Whether the last checked entry was a global PAX header; accessed only
     /// through [`TarReadBudget::preceding`].
     after_global: AtomicBool,
-    /// Bytes of an unread sparse entry the `tar` crate is about to skip by
-    /// reading them. Set by [`TarEntryGuard`]'s drop, used up by
-    /// [`BudgetedReader`] while armed (see [`SkipPlan::TarSkip`]), and checked
-    /// to be zero by [`BudgetedEntries::next_entry`].
-    exempt: AtomicU64,
-    /// Whether the exempt bytes are charged to the skipped-entry meter.
-    exempt_metered: AtomicBool,
-    /// Lossy path of the sparse entry whose exempt bytes `tar` is skipping,
-    /// named in the error a failed skip raises.
-    exempt_path: Mutex<Option<String>>,
+    /// The unread sparse entry the `tar` crate is about to skip by reading
+    /// it. Set by [`TarEntryGuard`]'s drop, used up by [`BudgetedReader`]
+    /// while armed (see [`SkipPlan::TarSkip`]), and taken whole by
+    /// [`BudgetedEntries::next_entry`], which checks that nothing is left.
+    exemption: Mutex<Option<Exemption>>,
+}
+
+/// Whether the bytes of an [`Exemption`] are charged to the skipped-entry
+/// meter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkipMeter {
+    Metered,
+    Free,
+}
+
+/// The bytes of an unread sparse entry that `tar` skips by reading them,
+/// together with what the skip needs to know about them.
+///
+/// `left` may reach zero while the value stays stored: the path must outlive
+/// the countdown so an error raised by the skip can still name the entry.
+#[derive(Debug)]
+struct Exemption {
+    /// Bytes `tar` is still to skip without a window or budget charge.
+    left: u64,
+    meter: SkipMeter,
+    /// Lossy path of the sparse entry, named in the error a failed skip
+    /// raises.
+    path: Box<str>,
 }
 
 impl BudgetState {
+    fn exempt_left(&self) -> u64 {
+        lock_unpoisoned(&self.exemption)
+            .as_ref()
+            .map_or(0, |e| e.left)
+    }
+
+    fn set_exempt_left(&self, left: u64) {
+        if let Some(e) = lock_unpoisoned(&self.exemption).as_mut() {
+            e.left = left;
+        }
+    }
+
     fn record(&self, bytes: &[u8]) {
         lock_unpoisoned(&self.window).extend_from_slice(bytes);
     }
@@ -414,26 +444,26 @@ impl TarReadBudget {
     }
 
     /// Bytes `tar` is still to skip without a window or budget charge.
+    #[cfg(test)]
     fn exempt(&self) -> u64 {
-        self.0.exempt.load(Ordering::Relaxed)
+        self.0.exempt_left()
     }
 
-    /// Exempts the next `bytes` read, charging them to the skipped-entry meter
-    /// when `metered`.
-    fn set_exempt(&self, bytes: u64, metered: bool) {
-        self.0.exempt_metered.store(metered, Ordering::Relaxed);
-        self.0.exempt.store(bytes, Ordering::Relaxed);
+    /// What is left of the exemption and how it is metered, if one is stored.
+    fn peek_exemption(&self) -> Option<(u64, SkipMeter)> {
+        lock_unpoisoned(&self.0.exemption)
+            .as_ref()
+            .map(|e| (e.left, e.meter))
     }
 
-    /// Takes what is left of the exemption, leaving none.
-    fn take_exempt(&self) -> u64 {
-        self.0.exempt_metered.store(false, Ordering::Relaxed);
-        self.0.exempt.swap(0, Ordering::Relaxed)
+    /// Stores the exemption `tar` reads through next.
+    fn set_exemption(&self, exemption: Exemption) {
+        *lock_unpoisoned(&self.0.exemption) = Some(exemption);
     }
 
-    /// Takes the path of the sparse entry whose data was being skipped.
-    fn take_exempt_path(&self) -> Option<String> {
-        lock_unpoisoned(&self.0.exempt_path).take()
+    /// Takes the exemption whole, leaving none.
+    fn take_exemption(&self) -> Option<Exemption> {
+        lock_unpoisoned(&self.0.exemption).take()
     }
 
     /// Classifies an error `tar` raised while reading toward the next entry.
@@ -656,7 +686,7 @@ impl<R: Read> BudgetedReader<R> {
         let n = filled.len();
         self.state.total_read.fetch_add(n as u64, Ordering::Relaxed);
         let left = exempt.saturating_sub(n as u64);
-        self.state.exempt.store(left, Ordering::Relaxed);
+        self.state.set_exempt_left(left);
         self.state.meter_skipped(n)?;
         if left == 0 {
             self.state.metering.store(false, Ordering::Relaxed);
@@ -675,7 +705,7 @@ impl<R: Read> Read for BudgetedReader<R> {
             return Ok(n);
         }
 
-        let exempt = self.state.exempt.load(Ordering::Relaxed);
+        let exempt = self.state.exempt_left();
         if exempt > 0 {
             return self.read_exempt(buf, exempt);
         }
@@ -760,9 +790,7 @@ pub(crate) fn budgeted_reader_with<R: Read>(
         cumulative_synthetic: AtomicU64::new(0),
         window: Mutex::new(Vec::new()),
         after_global: AtomicBool::new(false),
-        exempt: AtomicU64::new(0),
-        exempt_metered: AtomicBool::new(false),
-        exempt_path: Mutex::new(None),
+        exemption: Mutex::new(None),
     });
     let reader = BudgetedReader {
         inner,
@@ -906,10 +934,17 @@ impl<'a, 's, R: Read> TarEntryGuard<'a, 's, R> {
         match end.checked_sub(position) {
             Some(0) => {}
             Some(rest) => {
-                let metered = self.budget.0.metering.load(Ordering::Relaxed);
-                let path = crate::bytes_text(&self.entry.path_bytes());
-                *lock_unpoisoned(&self.budget.0.exempt_path) = Some(path);
-                self.budget.set_exempt(rest, metered);
+                let meter = if self.budget.0.metering.load(Ordering::Relaxed) {
+                    SkipMeter::Metered
+                } else {
+                    SkipMeter::Free
+                };
+                let path = crate::bytes_text(&self.entry.path_bytes()).into_boxed_str();
+                self.budget.set_exemption(Exemption {
+                    left: rest,
+                    meter,
+                    path,
+                });
             }
             None => self.budget.0.abandoned.store(true, Ordering::Relaxed),
         }
@@ -1255,8 +1290,8 @@ impl<'a, R: Read> BudgetedEntries<'a, R> {
             self.poisoned = true;
             return Some(Err(crate::ArchiveError::ZipBomb(details)));
         }
-        let exempt = self.budget.exempt();
-        let metered = exempt > 0 && self.budget.0.exempt_metered.load(Ordering::Relaxed);
+        let (exempt, meter) = self.budget.peek_exemption().unwrap_or((0, SkipMeter::Free));
+        let metered = exempt > 0 && meter == SkipMeter::Metered;
         self.budget.0.metering.store(metered, Ordering::Relaxed);
         if let Some(err) = self.budget.cumulative_synthetic_violation() {
             self.poisoned = true;
@@ -1272,13 +1307,14 @@ impl<'a, R: Read> BudgetedEntries<'a, R> {
         self.budget.arm();
         let result = self.entries.next();
         self.budget.disarm();
-        let leftover = self.budget.take_exempt();
-        let skipping = self.budget.take_exempt_path();
+        let exemption = self.budget.take_exemption();
+        let leftover = exemption.as_ref().map_or(0, |e| e.left);
+        let skipping = exemption.as_ref().map(|e| &*e.path);
 
         match result {
             Some(Err(e)) => {
                 self.poisoned = true;
-                Some(Err(self.budget.classify(&e, skipping.as_deref())))
+                Some(Err(self.budget.classify(&e, skipping)))
             }
             _ if leftover > 0 => {
                 self.poisoned = true;

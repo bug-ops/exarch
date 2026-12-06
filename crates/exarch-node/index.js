@@ -117,6 +117,7 @@ module.exports.DecodeReuseKind = addon.DecodeReuseKind;
 module.exports.MarkPropagation = addon.MarkPropagation;
 module.exports.ZipConsistencyPolicy = addon.ZipConsistencyPolicy;
 module.exports.TarSparsePolicy = addon.TarSparsePolicy;
+module.exports.TarRefusal = addon.TarRefusal;
 module.exports.RepeatedPaths = addon.RepeatedPaths;
 module.exports.VerificationOptions = addon.VerificationOptions;
 module.exports.ListOptions = addon.ListOptions;

@@ -2,13 +2,14 @@
 //! every fixture they either fail with the same error (variant and cause) or
 //! succeed with the same files, symlinks and report counters.
 
-#![allow(
+#![expect(
     clippy::needless_pass_by_value,
     reason = "test helpers take their arguments by value for brevity"
 )]
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
 use std::assert_matches;

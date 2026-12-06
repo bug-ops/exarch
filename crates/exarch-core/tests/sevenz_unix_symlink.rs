@@ -8,7 +8,7 @@
 
 #![cfg_attr(
     not(unix),
-    allow(dead_code, unused_imports, reason = "the unix-only tests use these")
+    expect(dead_code, unused_imports, reason = "the unix-only tests use these")
 )]
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
@@ -56,6 +56,7 @@ use sevenz_rust2::Password;
 use sevenz_rust2::SourceReader;
 use tempfile::TempDir;
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod common;
 
 const UNIX_EXTENSION: u32 = 0x8000;

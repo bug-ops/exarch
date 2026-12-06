@@ -1839,11 +1839,6 @@ impl PyVerificationOptions {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::uninlined_format_args,
-    clippy::float_cmp,
-    reason = "tests assert exact floats with positional format arguments"
-)]
 mod tests {
     use exarch_core::MAX_CONFIG_ENTRY_LENGTH;
     use exarch_core::SolidLimits;

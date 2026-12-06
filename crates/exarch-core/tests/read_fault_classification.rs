@@ -10,6 +10,7 @@
     reason = "integration test helpers"
 )]
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
 use std::assert_matches;
@@ -511,7 +512,7 @@ fn a_full_destination_stays_io_in_every_container() {
 /// A 7z archive of two LZMA2 files in separate blocks, the first of text that
 /// compresses well.
 fn sevenz_two_blocks() -> Vec<u8> {
-    let text: Vec<u8> = (0..20_000u32).map(|i| b'a' + (i % 7) as u8).collect();
+    let text: Vec<u8> = Vec::from_fn(20_000, |i| b'a' + u8::try_from(i % 7).unwrap());
     let mut buffer = Cursor::new(Vec::new());
     let mut writer = ArchiveWriter::new(&mut buffer).unwrap();
     writer

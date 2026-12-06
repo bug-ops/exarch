@@ -2117,7 +2117,7 @@ mod tests {
     /// nextest runs each test in its own process, so umask mutation is safe.
     #[cfg(unix)]
     #[test]
-    #[allow(unsafe_code, reason = "the test swaps the process umask through libc")]
+    #[expect(unsafe_code, reason = "the test swaps the process umask through libc")]
     fn test_create_file_with_mode_bypasses_strict_umask() {
         use std::os::unix::fs::PermissionsExt;
 

@@ -23,7 +23,7 @@
 // in private modules; `redundant_pub_crate` contradicts `unreachable_pub` and
 // would push them back to `pub`.
 #![warn(unreachable_pub)]
-#![allow(
+#![expect(
     clippy::redundant_pub_crate,
     reason = "contradicts unreachable_pub, which this crate enables"
 )]
@@ -64,6 +64,10 @@ pub(crate) mod test_utils;
 mod types;
 mod writer;
 
+#[expect(
+    unreachable_pub,
+    reason = "the module is shared with binaries that use only part of it"
+)]
 #[cfg(test)]
 mod testkit;
 #[cfg(test)]
@@ -155,6 +159,7 @@ pub use error::TarExtensionKind;
 pub use error::TarHeaderField;
 pub use error::TarNonRegularKind;
 pub use error::TarPathKey;
+pub use error::TarRefusalKind;
 pub use error::TarTrailerRefusal;
 pub use error::TarTypeflag;
 pub use error::TrailerCorruption;

@@ -82,6 +82,7 @@ def test_sparse_entry_is_refused_by_default(sparse_archive, temp_dir):
     with pytest.raises(exarch.InvalidArchiveError) as caught:
         exarch.extract_archive(sparse_archive, out)
     assert caught.value.sub_code == "TAR_AMBIGUITY"
+    assert caught.value.tar_refusal == "SPARSE_OPT_IN"
     assert not (out / "hole.bin").exists()
     with pytest.raises(exarch.InvalidArchiveError):
         exarch.list_archive(sparse_archive)
@@ -118,3 +119,4 @@ def test_ambiguous_map_stays_refused_under_expand(temp_dir):
     with pytest.raises(exarch.InvalidArchiveError) as caught:
         exarch.extract_archive(path, temp_dir / "out", config)
     assert caught.value.sub_code == "TAR_AMBIGUITY"
+    assert caught.value.tar_refusal == "AMBIGUOUS"

@@ -5,6 +5,7 @@
 #![cfg(feature = "encryption")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sevenz_patch;
 
 use std::assert_matches;

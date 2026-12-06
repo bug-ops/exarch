@@ -31,6 +31,7 @@ use libfuzzer_sys::fuzz_target;
 use unicode_normalization::UnicodeNormalization;
 
 #[path = "common.rs"]
+#[expect(dead_code, reason = "helpers are used by only some fuzz targets")]
 mod common;
 
 /// The hop bound of `VirtualTree` on the strictest supported host.

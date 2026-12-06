@@ -7,6 +7,7 @@
     reason = "integration test helpers"
 )]
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod common;
 
 use exarch_core::ArchiveError;

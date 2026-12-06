@@ -34,6 +34,7 @@ def test_non_canonical_header_is_tar_ambiguity(temp_dir):
 
     assert isinstance(error, exarch.InvalidArchiveError)
     assert error.sub_code == "TAR_AMBIGUITY"
+    assert error.tar_refusal == "MALFORMED"
 
 
 def test_junk_after_the_gzip_member_is_tar_trailer(temp_dir):
@@ -41,6 +42,7 @@ def test_junk_after_the_gzip_member_is_tar_trailer(temp_dir):
 
     assert isinstance(error, exarch.InvalidArchiveError)
     assert error.sub_code == "TAR_TRAILER"
+    assert error.tar_refusal is None
 
 
 def test_over_cap_tail_is_a_security_violation_with_tar_trailer(temp_dir):
@@ -69,5 +71,6 @@ def test_core_violation_always_has_a_sub_code(temp_dir):
 
 def test_class_defaults_are_none():
     assert exarch.InvalidArchiveError.sub_code is None
+    assert exarch.InvalidArchiveError.tar_refusal is None
     assert exarch.SecurityViolationError.sub_code is None
     assert exarch.ZipInconsistencyError.sub_code is None

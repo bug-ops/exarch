@@ -30,15 +30,24 @@ use super::header::PerBlock;
 use super::header::SevenZHeader;
 use super::header::is_aes_coder;
 use super::header_probe::EncryptedHeader;
+use super::wire::CODER_HAS_PROPERTIES;
+use super::wire::MAGIC;
+use super::wire::METHOD_AES;
+use super::wire::SIGNATURE_HEADER_LEN;
+use super::wire::at;
+use super::wire::crc32;
+use super::wire::property;
+use super::wire::start_header;
 use crate::ArchiveError;
 use crate::EncryptionRefusal;
 use crate::Malformation;
 use crate::encryption::kdf::AesCoder;
 use crate::encryption::kdf::AesParams;
 use crate::encryption::kdf::DerivableParams;
-use crate::encryption::kdf::HEADER_RESERVE;
+use crate::encryption::kdf::KdfBudget;
 use crate::encryption::kdf::KdfRepeatExceeded;
 use crate::encryption::kdf::KeyRefusal;
+use crate::encryption::kdf::RAW_KEY_POWER;
 use crate::encryption::kdf::SevenZKey;
 use crate::encryption::kdf::SevenZSecret;
 use crate::formats::io_marker::IoMarker;
@@ -48,34 +57,14 @@ use sevenz_rust2::Block;
 use sevenz_rust2::Coder;
 use sevenz_rust2::Password;
 
-const AES_ID: [u8; 4] = [0x06, 0xF1, 0x07, 0x01];
-const SIGNATURE_HEADER_LEN: usize = 32;
 const PACK_LEN: u64 = 16;
-
-const K_END: u8 = 0x00;
-const K_HEADER: u8 = 0x01;
-const K_MAIN_STREAMS_INFO: u8 = 0x04;
-const K_FILES_INFO: u8 = 0x05;
-const K_PACK_INFO: u8 = 0x06;
-const K_UNPACK_INFO: u8 = 0x07;
-const K_SUBSTREAMS_INFO: u8 = 0x08;
-const K_SIZE: u8 = 0x09;
-const K_FOLDER: u8 = 0x0B;
-const K_CODERS_UNPACK_SIZE: u8 = 0x0C;
-const K_NAME: u8 = 0x11;
 
 /// Raw-key `NumCyclesPower` (`0x3F`) with the IV-size flag set, and a second
 /// size byte that declares no salt and a 15 + 1 byte IV.
-const RAW_KEY_PROPERTIES: [u8; 2] = [0x7F, 0x0F];
+const RAW_KEY_PROPERTIES: [u8; 2] = [RAW_KEY_POWER | 0x40, 0x0F];
 
 fn unsupported_coder() -> ArchiveError {
     Malformation::SevenZUnsupportedCoder.into()
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = flate2::Crc::new();
-    crc.update(bytes);
-    crc.sum()
 }
 
 /// Appends `value` in the 7z variable-length number encoding.
@@ -97,22 +86,44 @@ fn put_number(out: &mut Vec<u8>, value: u64) {
 /// A plain-header 7z archive of one folder, made of the coder bytes in `coder`
 /// (the coder count and the coder), with `pack_streams` pack streams.
 fn synthesized_archive(coder: &[u8], pack_streams: u64) -> Vec<u8> {
-    let mut header = vec![K_HEADER, K_MAIN_STREAMS_INFO, K_PACK_INFO, 0];
+    let mut header = vec![
+        property::HEADER,
+        property::MAIN_STREAMS_INFO,
+        property::PACK_INFO,
+        0,
+    ];
     put_number(&mut header, pack_streams);
-    header.push(K_SIZE);
+    header.push(property::SIZE);
     for _ in 0..pack_streams {
         put_number(&mut header, PACK_LEN);
     }
-    header.extend([K_END, K_UNPACK_INFO, K_FOLDER, 1, 0]);
+    header.extend([property::END, property::UNPACK_INFO, property::FOLDER, 1, 0]);
     header.extend_from_slice(coder);
-    header.push(K_CODERS_UNPACK_SIZE);
+    header.push(property::CODERS_UNPACK_SIZE);
     put_number(&mut header, PACK_LEN);
-    header.extend([K_END, K_SUBSTREAMS_INFO, K_END, K_END]);
-    header.extend([K_FILES_INFO, 1, K_NAME, 5, 0, b'a', 0, 0, 0, K_END, K_END]);
+    header.extend([
+        property::END,
+        property::SUBSTREAMS_INFO,
+        property::END,
+        property::END,
+    ]);
+    header.extend([
+        property::FILES_INFO,
+        1,
+        property::NAME,
+        5,
+        0,
+        b'a',
+        0,
+        0,
+        0,
+        property::END,
+        property::END,
+    ]);
 
     let packed = pack_streams.saturating_mul(PACK_LEN);
     let mut bytes = vec![0u8; SIGNATURE_HEADER_LEN];
-    bytes.splice(..6, [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]);
+    bytes.splice(..MAGIC.len(), MAGIC);
     bytes.extend(std::iter::repeat_n(
         0u8,
         usize::try_from(packed).unwrap_or_default(),
@@ -124,11 +135,11 @@ fn synthesized_archive(coder: &[u8], pack_streams: u64) -> Vec<u8> {
         crc32(&header).to_le_bytes().as_slice(),
     ]
     .concat();
-    if let Some(slot) = bytes.get_mut(12..SIGNATURE_HEADER_LEN) {
+    if let Some(slot) = bytes.get_mut(start_header::COVERED) {
         slot.copy_from_slice(&record);
     }
-    let start_crc = crc32(bytes.get(12..SIGNATURE_HEADER_LEN).unwrap_or_default());
-    if let Some(slot) = bytes.get_mut(8..12) {
+    let start_crc = crc32(bytes.get(start_header::COVERED).unwrap_or_default());
+    if let Some(slot) = bytes.get_mut(start_header::START_CRC..start_header::NEXT_OFFSET) {
         slot.copy_from_slice(&start_crc.to_le_bytes());
     }
     bytes
@@ -148,8 +159,8 @@ fn first_coder(archive: &[u8]) -> Result<Coder, ArchiveError> {
 /// The simple one-in one-out AES coder with `properties`, as sevenz-rust2
 /// parses it.
 fn donor(properties: &[u8]) -> Result<Coder, ArchiveError> {
-    let mut coder = vec![1, 0x20 | 0x04];
-    coder.extend_from_slice(&AES_ID);
+    let mut coder = vec![1, CODER_HAS_PROPERTIES | 0x04];
+    coder.extend_from_slice(&METHOD_AES);
     put_number(&mut coder, properties.len() as u64);
     coder.extend_from_slice(properties);
     first_coder(&synthesized_archive(&coder, 1))
@@ -253,8 +264,7 @@ pub(crate) struct DecodeArchive {
     by_block: PerBlock<BlockKey>,
     plain: Password,
     secret: Option<SevenZSecret>,
-    reserve: u64,
-    budget: u64,
+    budget: KdfBudget,
     spent: AtomicU64,
 }
 
@@ -325,12 +335,7 @@ impl DecodeArchive {
             by_block,
             plain: Password::empty(),
             secret: header.credentials().sevenz_secret().ok().flatten(),
-            reserve: if header.header_encrypted() {
-                HEADER_RESERVE
-            } else {
-                0
-            },
-            budget: header.kdf_budget().get(),
+            budget: header.kdf_budget(),
             spent: AtomicU64::new(0),
         }
     }
@@ -380,11 +385,7 @@ impl DecodeArchive {
                 Some(spent.saturating_add(params.rounds()))
             })
             .unwrap_or(u64::MAX);
-        let total = self
-            .reserve
-            .saturating_add(before)
-            .saturating_add(params.rounds());
-        if total > self.budget {
+        if !self.budget.admits(before.saturating_add(params.rounds())) {
             return Err(PairFailure::OverBudget);
         }
         let secret = self.secret.as_ref().ok_or(PairFailure::PasswordRequired)?;
@@ -415,10 +416,13 @@ impl EncryptedHeader {
     pub(super) fn verify_checksums(&self) -> Result<(), sevenz_rust2::Error> {
         let start = self
             .bytes
-            .bytes_at(0, SIGNATURE_HEADER_LEN as u64)
+            .bytes_at(0, at(SIGNATURE_HEADER_LEN))
             .ok_or(sevenz_rust2::Error::ChecksumVerificationFailed)?;
-        let (stored_start, stored_record) = (le::u32_at(start, 8), le::u32_at(start, 28));
-        let covered = start.get(12..SIGNATURE_HEADER_LEN).unwrap_or_default();
+        let (stored_start, stored_record) = (
+            le::u32_at(start, start_header::START_CRC),
+            le::u32_at(start, start_header::NEXT_CRC),
+        );
+        let covered = start.get(start_header::COVERED).unwrap_or_default();
         if stored_start != Some(crc32(covered)) {
             return Err(sevenz_rust2::Error::ChecksumVerificationFailed);
         }
@@ -451,15 +455,20 @@ impl EncryptedHeader {
         let (salt, secret) = key.as_bytes().split_at_checked(salt_len)?;
         let first = *self.bytes.bytes_at(site.properties_at, 1)?.first()?;
         self.bytes
-            .write_at(site.properties_at, &[(first & 0xC0) | 0x3F])?;
+            .write_at(site.properties_at, &[(first & 0xC0) | RAW_KEY_POWER])?;
         if !salt.is_empty() {
             self.bytes
                 .write_at(site.properties_at.checked_add(2)?, salt)?;
         }
         let record_crc = crc32(self.bytes.bytes_at(site.record_at, site.record_len)?);
-        self.bytes.write_at(28, &record_crc.to_le_bytes())?;
-        let start_crc = crc32(self.bytes.bytes_at(12, 20)?);
-        self.bytes.write_at(8, &start_crc.to_le_bytes())?;
+        self.bytes
+            .write_at(at(start_header::NEXT_CRC), &record_crc.to_le_bytes())?;
+        let start_crc = crc32(self.bytes.bytes_at(
+            at(start_header::COVERED.start),
+            at(start_header::COVERED.len()),
+        )?);
+        self.bytes
+            .write_at(at(start_header::START_CRC), &start_crc.to_le_bytes())?;
         Some((self.bytes, Password::from_raw(secret)))
     }
 }
@@ -520,7 +529,7 @@ mod tests {
         let properties = aes_properties(19, &[1, 2, 3], [9; 16]);
         let coder = donor(&properties).unwrap();
         assert_eq!(coder.properties(), properties);
-        assert_eq!(coder.encoder_method_id(), AES_ID);
+        assert_eq!(coder.encoder_method_id(), METHOD_AES);
     }
 
     #[test]
@@ -531,7 +540,7 @@ mod tests {
         let mut expected = RAW_KEY_PROPERTIES.to_vec();
         expected.extend_from_slice(&iv);
         assert_eq!(twin.properties(), expected);
-        assert_eq!(twin.encoder_method_id(), AES_ID);
+        assert_eq!(twin.encoder_method_id(), METHOD_AES);
         assert_eq!(AesParams::parse(twin.properties()).unwrap().salt_len(), 0);
     }
 
@@ -539,7 +548,7 @@ mod tests {
     fn a_coder_that_is_not_the_donor_shape_has_no_twin() {
         let properties = aes_properties(19, &[], [1; 16]);
         let mut complex = vec![1, 0x20 | 0x10 | 0x04];
-        complex.extend_from_slice(&AES_ID);
+        complex.extend_from_slice(&METHOD_AES);
         complex.extend([2, 1]);
         put_number(&mut complex, properties.len() as u64);
         complex.extend_from_slice(&properties);
@@ -655,11 +664,8 @@ mod tests {
                 .find(|coder| is_aes_coder(coder))
                 .unwrap();
             *coder = donor(&raw_key_properties).unwrap();
-            let header = SevenZHeader::assume_checked(archive).opened_with(
-                credentials(),
-                None,
-                std::num::NonZeroU64::MAX,
-            );
+            let header = SevenZHeader::assume_checked(archive, std::num::NonZeroU64::MAX)
+                .with_credentials(credentials());
             let blocks: Vec<_> = header.block_indices().collect();
             assert_eq!(blocks.len(), 2);
 
@@ -727,7 +733,7 @@ mod tests {
                     .map(|file| file.name().to_owned())
                     .collect::<Vec<_>>()
             };
-            assert!(header.header_encrypted());
+            assert!(header.header_key().is_some());
             assert_eq!(names(header.archive()), names(&original));
             assert_eq!(header.block_count(), original.blocks.len());
         }
@@ -775,7 +781,10 @@ mod tests {
                 .filter_map(|(at, (old, new))| (old != new).then_some(at))
                 .collect();
             let properties = usize::try_from(site.properties_at - site.record_at).unwrap() + 32;
-            let in_checksums = |at: &usize| (8..12).contains(at) || (28..32).contains(at);
+            let in_checksums = |at: &usize| {
+                (start_header::START_CRC..start_header::NEXT_OFFSET).contains(at)
+                    || (start_header::NEXT_CRC..SIGNATURE_HEADER_LEN).contains(at)
+            };
             let in_properties = |at: &usize| {
                 *at == properties
                     || (properties + 2..properties + 2 + params.salt_len()).contains(at)

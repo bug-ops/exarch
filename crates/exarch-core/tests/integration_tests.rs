@@ -2,16 +2,14 @@
 //!
 //! These tests verify end-to-end workflows with real filesystem operations.
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
-#![allow(
-    clippy::field_reassign_with_default,
-    reason = "tests adjust a default value field by field"
-)]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod common;
 mod security;
 
 #[path = "sink_support/mod.rs"]
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
 use exarch_core::ArchiveError;

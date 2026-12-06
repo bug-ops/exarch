@@ -4,6 +4,7 @@
 
 #![expect(clippy::disallowed_methods, reason = "integration test fixture setup")]
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod common;
 
 use assert_cmd::cargo::cargo_bin_cmd;

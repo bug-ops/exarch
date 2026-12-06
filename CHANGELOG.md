@@ -7,8 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- Node: eight functions (`listArchiveBytesWithProgress`, `verifyArchiveBytesWithProgress`, `extractArchiveToCallback[Sync]`, `extractArchiveToMemory[Sync]`, `extractArchiveToMemoryWithProgress[Sync]`) take their trailing arguments as one `args` object; `null` in a field now throws, and old positional tails are silently ignored (#TBD).
+- Core: a TAR ambiguity error is now `FfiKind::TarAmbiguity { refusal }` carrying the new `TarRefusalKind`, not `InvalidArchive` with a sub-code; Python exposes `tar_refusal`, Node `tarRefusal` (#TBD).
+- Core: a hardlink target that cannot be resolved (out of descriptors or memory, name too long, destination not openable) now reports `IO_ERROR` instead of `HARDLINK_ESCAPE` (#TBD).
+
 ### Changed
 
+- Dependencies: `sevenz-rust2` 0.27, `lzma-rust2` 0.26 and `zip` 9.9; closes the GHSA-98mg repeated files-info property cost in 7z (#TBD).
+- Core: 7z key-derivation admission charges each distinct key pair once and takes its limit from the opened header (#TBD).
+- Core: 7z wire constants and the CRC helper live in one `sevenz::wire` module (#TBD).
+- Core: the TAR sparse exemption is one value in the budget state, and the CLI refusal hint reads `TarRefusalKind` (#TBD).
+- Lint: every `#[allow]` is now `#[expect]` with a reason and `clippy::allow_attributes` is enabled (#TBD).
 - Core: a link target spelled through an alternate 8.3 name is refused as `ShortNameAlias` instead of a destination escape (#1380).
 - CLI: `extract` of an encrypted-header 7z derives the header key once, reusing the archive opened for the pre-listing (#1380).
 - Dependencies: the `zstd` manifest floor is 0.14.5, so a downstream build cannot resolve the vulnerable 0.14.4 (#1380).

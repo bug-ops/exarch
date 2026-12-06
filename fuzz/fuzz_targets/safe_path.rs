@@ -9,6 +9,7 @@ use libfuzzer_sys::fuzz_target;
 use tempfile::TempDir;
 
 #[path = "common.rs"]
+#[expect(dead_code, reason = "helpers are used by only some fuzz targets")]
 mod common;
 
 fn dest() -> &'static DestDir {

@@ -17,6 +17,7 @@ use exarch_core::SecurityConfig;
 use exarch_core::Staging;
 use tempfile::TempDir;
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod common;
 
 use common::sevenz_fixture;

@@ -39,13 +39,6 @@ pub(super) enum Inheritance {
     /// The destination's ACL cannot be carried faithfully, so its children
     /// inherit nothing from it and the published root stays `0700`.
     #[cfg(unix)]
-    #[cfg_attr(
-        not(acl_copy),
-        allow(
-            dead_code,
-            reason = "only platforms that look for an ACL ever withhold the inheritance"
-        )
-    )]
     Withheld(crate::NarrowingReason),
 }
 
@@ -67,7 +60,7 @@ pub(super) fn read_inheritance(
 
 /// Platforms without Unix ACLs have no inheritance to carry.
 #[cfg(not(unix))]
-#[allow(
+#[expect(
     clippy::unnecessary_wraps,
     clippy::missing_const_for_fn,
     reason = "keeps the call sites platform-neutral"
@@ -117,8 +110,8 @@ mod imp {
         Copy(super::CopiedAcl),
         /// The ACL cannot be copied faithfully: the root stays `0700`.
         #[cfg_attr(
-            not(acl_copy),
-            allow(
+            all(not(acl_copy), not(test)),
+            expect(
                 dead_code,
                 reason = "only platforms that look for an ACL ever fall back to a private root"
             )
@@ -145,7 +138,7 @@ mod imp {
     /// destination's owner entry to the wrong user, so it is not copied.
     #[cfg_attr(
         not(acl_copy),
-        allow(
+        expect(
             unused_variables,
             clippy::needless_pass_by_value,
             reason = "only a copied ACL depends on who owns the root"
@@ -175,13 +168,13 @@ mod imp {
         /// probe.
         #[cfg_attr(
             target_os = "macos",
-            allow(dead_code, reason = "macOS lists the inherited entries instead")
+            expect(dead_code, reason = "macOS lists the inherited entries instead")
         )]
         MaskedByMode,
         /// The list the directory inherited, read before it is cleared.
         #[cfg_attr(
             not(target_os = "macos"),
-            allow(dead_code, reason = "only macOS lists the inherited entries")
+            expect(dead_code, reason = "only macOS lists the inherited entries")
         )]
         Captured(AclPlan),
     }
@@ -201,7 +194,7 @@ mod imp {
 
     /// Only macOS lists what a new directory inherited.
     #[cfg(not(target_os = "macos"))]
-    #[allow(
+    #[expect(
         clippy::unnecessary_wraps,
         clippy::missing_const_for_fn,
         reason = "keeps the signature of the platform that captures the parent's list"
@@ -242,7 +235,7 @@ mod imp {
 
     /// Other Unixes carry no ACL handling.
     #[cfg(not(acl_copy))]
-    #[allow(
+    #[expect(
         clippy::unnecessary_wraps,
         clippy::missing_const_for_fn,
         reason = "keeps the signature of the platforms that stage an ACL"
@@ -265,7 +258,7 @@ mod imp {
 
     /// Other Unixes carry no ACL handling.
     #[cfg(not(acl_copy))]
-    #[allow(
+    #[expect(
         clippy::unnecessary_wraps,
         clippy::missing_const_for_fn,
         reason = "keeps the signature of the platforms that clear an ACL"
@@ -276,7 +269,7 @@ mod imp {
 
     /// Other Unixes carry no ACL detection.
     #[cfg(not(acl_copy))]
-    #[allow(
+    #[expect(
         clippy::unnecessary_wraps,
         clippy::missing_const_for_fn,
         reason = "keeps the signature of the platforms that read an ACL"
@@ -1900,7 +1893,7 @@ mod imp {
     #[derive(Debug, Clone, Copy)]
     pub(in crate::staging) struct AclPlan;
 
-    #[allow(
+    #[expect(
         clippy::unnecessary_wraps,
         clippy::missing_const_for_fn,
         reason = "keeps the call sites platform-neutral"

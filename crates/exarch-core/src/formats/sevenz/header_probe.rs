@@ -23,12 +23,16 @@ use lzma_rust2::LzmaReader;
 use lzma_rust2::lzma_get_memory_usage_by_props;
 use lzma_rust2::lzma2_get_memory_usage;
 
-use super::SIGNATURE_HEADER_LEN;
-use super::SIGNATURE_HEADER_SIZE;
 use super::admit;
-use super::header::SEVENZ_MAGIC;
 use super::prefetched::PrefetchedHeader;
 use super::raw_key::AesSite;
+use super::wire::CODER_HAS_PROPERTIES;
+use super::wire::MAGIC;
+use super::wire::METHOD_AES;
+use super::wire::SIGNATURE_HEADER_LEN;
+use super::wire::SIGNATURE_HEADER_SIZE;
+use super::wire::property;
+use super::wire::start_header;
 use crate::Malformation;
 use crate::SevenZHeaderTable;
 use crate::encryption::kdf;
@@ -37,29 +41,12 @@ use crate::encryption::kdf::KeyMode;
 use crate::formats::le;
 use crate::formats::le::le64;
 
-const K_END: u8 = 0x00;
-const K_HEADER: u8 = 0x01;
-const K_ARCHIVE_PROPERTIES: u8 = 0x02;
-const K_ADDITIONAL_STREAMS_INFO: u8 = 0x03;
-const K_MAIN_STREAMS_INFO: u8 = 0x04;
-const K_FILES_INFO: u8 = 0x05;
-const K_PACK_INFO: u8 = 0x06;
-const K_UNPACK_INFO: u8 = 0x07;
-const K_SUBSTREAMS_INFO: u8 = 0x08;
-const K_SIZE: u8 = 0x09;
-const K_CRC: u8 = 0x0A;
-const K_FOLDER: u8 = 0x0B;
-const K_CODERS_UNPACK_SIZE: u8 = 0x0C;
-const K_NUM_UNPACK_STREAM: u8 = 0x0D;
-const K_ENCODED_HEADER: u8 = 0x17;
 const CODER_ID_SIZE_MASK: u8 = 0x0F;
 const CODER_COMPLEX: u8 = 0x10;
-const CODER_HAS_PROPERTIES: u8 = 0x20;
 const CODER_RESERVED: u8 = 0x80;
 const METHOD_COPY: &[u8] = &[0x00];
 const METHOD_LZMA: &[u8] = &[0x03, 0x01, 0x01];
 const METHOD_LZMA2: &[u8] = &[0x21];
-const METHOD_AES: &[u8] = &[0x06, 0xF1, 0x07, 0x01];
 /// sevenz-rust2's limits on the coders and input streams of one folder.
 const MAX_CODERS: u64 = 64;
 const MAX_IN_STREAMS: u64 = 64;
@@ -160,12 +147,12 @@ fn next_header<R: Read + Seek>(source: &mut R) -> io::Result<NextHeader> {
 }
 
 fn parse_next_header(start: &[u8; SIGNATURE_HEADER_LEN]) -> NextHeader {
-    let offset = le64::<12, SIGNATURE_HEADER_LEN>(start);
-    let size = le64::<20, SIGNATURE_HEADER_LEN>(start);
+    let offset = le64::<{ start_header::NEXT_OFFSET }, SIGNATURE_HEADER_LEN>(start);
+    let size = le64::<{ start_header::NEXT_SIZE }, SIGNATURE_HEADER_LEN>(start);
     let Some(at) = SIGNATURE_HEADER_SIZE.checked_add(offset) else {
         return NextHeader::Foreign;
     };
-    if start[..6] != SEVENZ_MAGIC {
+    if !start.starts_with(&MAGIC) {
         NextHeader::Foreign
     } else if size == 0 {
         NextHeader::Absent
@@ -301,8 +288,8 @@ fn probe_io<R: Read + Seek>(source: &mut R, max_bytes: u64) -> io::Result<Declar
     let mut first = [0u8; 1];
     source.read_exact(&mut first)?;
     Ok(match first[0] {
-        K_HEADER => DeclaredHeader::Plain { bytes: size },
-        K_ENCODED_HEADER if size <= max_bytes => {
+        property::HEADER => DeclaredHeader::Plain { bytes: size },
+        property::ENCODED_HEADER if size <= max_bytes => {
             source.seek(SeekFrom::Start(at))?;
             let record = read_bounded(&mut *source, size)?;
             EncodedRecord::parse(&record).map_or(DeclaredHeader::Unrecognized, |record| {
@@ -367,8 +354,8 @@ fn read_header<R: Read + Seek>(
         return Err(Stop::NotApplicable);
     }
     match bytes.first() {
-        Some(&K_HEADER) => Ok(bytes),
-        Some(&K_ENCODED_HEADER) => {
+        Some(&property::HEADER) => Ok(bytes),
+        Some(&property::ENCODED_HEADER) => {
             let record = EncodedRecord::parse(&bytes).ok_or(Stop::Unmodelled)?;
             decode_header(source, &record, max_bytes, memory_kib)
         }
@@ -515,7 +502,7 @@ impl<'a> EncodedRecord<'a> {
     /// the probe cannot follow.
     fn parse(bytes: &'a [u8]) -> Option<Self> {
         let mut bytes = Bytes(bytes);
-        bytes.expect(K_ENCODED_HEADER)?;
+        bytes.expect(property::ENCODED_HEADER)?;
         let streams = bytes.streams_info()?;
         (streams.packs == 1 && streams.folders.count == 1).then_some(())?;
         Some(Self {
@@ -646,26 +633,26 @@ impl<'a> Bytes<'a> {
 
     /// The tables of a plain header, read up to its files info.
     fn header_entries(&mut self) -> Option<DeclaredTables> {
-        self.expect(K_HEADER)?;
+        self.expect(property::HEADER)?;
         let mut next = self.byte()?;
-        if next == K_ARCHIVE_PROPERTIES {
-            while self.byte()? != K_END {
+        if next == property::ARCHIVE_PROPERTIES {
+            while self.byte()? != property::END {
                 let size = self.number()?;
                 self.take(usize::try_from(size).ok()?)?;
             }
             next = self.byte()?;
         }
-        if next == K_ADDITIONAL_STREAMS_INFO {
+        if next == property::ADDITIONAL_STREAMS_INFO {
             return None;
         }
         let mut streams = Streams::default();
-        if next == K_MAIN_STREAMS_INFO {
+        if next == property::MAIN_STREAMS_INFO {
             streams = self.streams_info()?;
             next = self.byte()?;
         }
         let entries = match next {
-            K_FILES_INFO => self.number()?,
-            K_END => 0,
+            property::FILES_INFO => self.number()?,
+            property::END => 0,
             _ => return None,
         };
         Some(streams.tables(entries))
@@ -675,19 +662,19 @@ impl<'a> Bytes<'a> {
     fn streams_info(&mut self) -> Option<Streams<'a>> {
         let mut streams = Streams::default();
         let mut next = self.byte()?;
-        if next == K_PACK_INFO {
+        if next == property::PACK_INFO {
             self.pack_info(&mut streams)?;
             next = self.byte()?;
         }
-        if next == K_UNPACK_INFO {
+        if next == property::UNPACK_INFO {
             streams.folders = self.unpack_info()?;
             next = self.byte()?;
         }
-        if next == K_SUBSTREAMS_INFO {
+        if next == property::SUBSTREAMS_INFO {
             streams.substreams = Some(self.substreams_info(&streams.folders)?);
             next = self.byte()?;
         }
-        (next == K_END).then_some(streams)
+        (next == property::END).then_some(streams)
     }
 
     fn pack_info(&mut self, streams: &mut Streams<'a>) -> Option<()> {
@@ -696,14 +683,14 @@ impl<'a> Bytes<'a> {
         streams.packs = packs;
         loop {
             match self.byte()? {
-                K_END => return Some(()),
-                K_SIZE => {
+                property::END => return Some(()),
+                property::SIZE => {
                     if packs > 0 {
                         streams.first_pack_size = Some(self.number()?);
                     }
                     self.skip_numbers(packs.saturating_sub(1))?;
                 }
-                K_CRC => {
+                property::CRC => {
                     self.digests(packs)?;
                 }
                 _ => return None,
@@ -712,7 +699,7 @@ impl<'a> Bytes<'a> {
     }
 
     fn unpack_info(&mut self) -> Option<Folders<'a>> {
-        self.expect(K_FOLDER)?;
+        self.expect(property::FOLDER)?;
         let mut folders = Folders {
             count: self.number()?,
             ..Folders::default()
@@ -728,7 +715,7 @@ impl<'a> Bytes<'a> {
                 folders.first_chain_complete = chain_complete;
             }
         }
-        self.expect(K_CODERS_UNPACK_SIZE)?;
+        self.expect(property::CODERS_UNPACK_SIZE)?;
         for index in 0..out_streams {
             let size = self.number()?;
             if index == 0 {
@@ -737,11 +724,11 @@ impl<'a> Bytes<'a> {
             folders.largest_unpack_size = folders.largest_unpack_size.max(Some(size));
         }
         let mut next = self.byte()?;
-        if next == K_CRC {
+        if next == property::CRC {
             folders.crcs = self.digests(folders.count)?;
             next = self.byte()?;
         }
-        (next == K_END).then_some(folders)
+        (next == property::END).then_some(folders)
     }
 
     /// One folder, as sevenz-rust2 reads it: coders with one output stream
@@ -800,7 +787,7 @@ impl<'a> Bytes<'a> {
             .filter(|&index| !folders.crcs.defined(index))
             .count() as u64;
         let mut next = self.byte()?;
-        if next == K_NUM_UNPACK_STREAM {
+        if next == property::NUM_UNPACK_STREAM {
             (total, sizes, digests) = (0, 0, 0);
             for index in 0..folders.count {
                 let streams = self.number()?;
@@ -812,12 +799,12 @@ impl<'a> Bytes<'a> {
             }
             next = self.byte()?;
         }
-        if next == K_SIZE {
+        if next == property::SIZE {
             self.skip_numbers(sizes)?;
             next = self.byte()?;
         }
-        while next != K_END {
-            (next == K_CRC).then_some(())?;
+        while next != property::END {
+            (next == property::CRC).then_some(())?;
             self.digests(digests)?;
             next = self.byte()?;
         }
@@ -828,6 +815,7 @@ impl<'a> Bytes<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::formats::sevenz::wire::crc32;
     use sevenz_rust2::Archive;
     use sevenz_rust2::ArchiveEntry;
     use sevenz_rust2::ArchiveWriter;
@@ -893,7 +881,11 @@ mod tests {
 
     #[test]
     fn a_plain_header_declares_its_own_size() {
-        let size = u64::from_le_bytes(*LARGE_FILE[20..28].as_array().unwrap());
+        let size = u64::from_le_bytes(
+            *LARGE_FILE[start_header::NEXT_SIZE..start_header::NEXT_CRC]
+                .as_array()
+                .unwrap(),
+        );
         assert_eq!(probed(LARGE_FILE), DeclaredHeader::Plain { bytes: size });
     }
 
@@ -913,15 +905,21 @@ mod tests {
     #[test]
     fn a_header_offset_past_the_file_is_unrecognized() {
         let mut bytes = SIMPLE.to_vec();
-        bytes[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
+        bytes[start_header::NEXT_OFFSET..start_header::NEXT_SIZE]
+            .copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(probed(&bytes), DeclaredHeader::Unrecognized);
-        bytes[12..20].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        bytes[start_header::NEXT_OFFSET..start_header::NEXT_SIZE]
+            .copy_from_slice(&(1u64 << 40).to_le_bytes());
         assert_eq!(probed(&bytes), DeclaredHeader::Unrecognized);
     }
 
     #[test]
     fn an_encoded_record_over_the_byte_limit_is_not_read() {
-        let size = u64::from_le_bytes(*SIMPLE[20..28].as_array().unwrap());
+        let size = u64::from_le_bytes(
+            *SIMPLE[start_header::NEXT_SIZE..start_header::NEXT_CRC]
+                .as_array()
+                .unwrap(),
+        );
         let at = |max| probe(&mut Cursor::new(SIMPLE), max);
         assert_eq!(at(size - 1), DeclaredHeader::Unrecognized);
         assert_matches!(at(size), DeclaredHeader::Encoded { .. });
@@ -967,7 +965,7 @@ mod tests {
             let Ok(archive) = Archive::read(&mut Cursor::new(&bytes), &Password::empty()) else {
                 continue;
             };
-            if bytes[20..28] == [0; 8] {
+            if bytes[start_header::NEXT_SIZE..start_header::NEXT_CRC] == [0; 8] {
                 continue;
             }
             assert_eq!(
@@ -1016,7 +1014,7 @@ mod tests {
 
     #[test]
     fn a_large_entry_count_is_read_as_declared() {
-        let mut header = vec![K_HEADER, K_FILES_INFO, 0xFF];
+        let mut header = vec![property::HEADER, property::FILES_INFO, 0xFF];
         header.extend(u64::MAX.to_le_bytes());
         assert_eq!(
             Bytes(&header).header_entries().map(DeclaredTables::entries),
@@ -1026,7 +1024,7 @@ mod tests {
 
     #[test]
     fn a_header_without_files_info_declares_no_entries() {
-        let header = [K_HEADER, K_END];
+        let header = [property::HEADER, property::END];
         assert_eq!(
             Bytes(&header).header_entries().map(DeclaredTables::entries),
             Some(0)
@@ -1035,26 +1033,35 @@ mod tests {
 
     #[test]
     fn a_header_the_walker_does_not_model_declares_nothing() {
-        let additional = [K_HEADER, K_ADDITIONAL_STREAMS_INFO, K_END];
+        let additional = [
+            property::HEADER,
+            property::ADDITIONAL_STREAMS_INFO,
+            property::END,
+        ];
         assert!(Bytes(&additional).header_entries().is_none());
-        let truncated = [K_HEADER, K_MAIN_STREAMS_INFO, K_PACK_INFO, 0x00];
+        let truncated = [
+            property::HEADER,
+            property::MAIN_STREAMS_INFO,
+            property::PACK_INFO,
+            0x00,
+        ];
         assert!(Bytes(&truncated).header_entries().is_none());
-        let junk = [K_HEADER, 0x7E];
+        let junk = [property::HEADER, 0x7E];
         assert!(Bytes(&junk).header_entries().is_none());
     }
 
     /// A plain header with `folders` one-coder folders and `entries` entries,
     /// whose streams info holds `extra` after the folders' unpack info.
     fn plain_header(pack_info: &[u8], folders: u8, extra: &[u8], entries: u8) -> Vec<u8> {
-        let mut header = vec![K_HEADER, K_MAIN_STREAMS_INFO];
+        let mut header = vec![property::HEADER, property::MAIN_STREAMS_INFO];
         header.extend(pack_info);
-        header.extend([K_UNPACK_INFO, K_FOLDER, folders, 0]);
+        header.extend([property::UNPACK_INFO, property::FOLDER, folders, 0]);
         header.extend((0..folders).flat_map(|_| [1, 0x01, 0x00]));
-        header.push(K_CODERS_UNPACK_SIZE);
+        header.push(property::CODERS_UNPACK_SIZE);
         header.extend(vec![1u8; usize::from(folders)]);
-        header.extend([K_END]);
+        header.extend([property::END]);
         header.extend(extra);
-        header.extend([K_END, K_FILES_INFO, entries, K_END]);
+        header.extend([property::END, property::FILES_INFO, entries, property::END]);
         header
     }
 
@@ -1088,7 +1095,12 @@ mod tests {
 
     #[test]
     fn more_sub_streams_than_entries_exceed_the_sub_stream_bound() {
-        let extra = [K_SUBSTREAMS_INFO, K_NUM_UNPACK_STREAM, 5, K_END];
+        let extra = [
+            property::SUBSTREAMS_INFO,
+            property::NUM_UNPACK_STREAM,
+            5,
+            property::END,
+        ];
         let tables = walked(&plain_header(&[], 1, &extra, 1));
         assert_eq!(tables.sub_streams, 5);
         assert_eq!(too_large(tables), (SevenZHeaderTable::SubStreams, 5, 1));
@@ -1096,7 +1108,7 @@ mod tests {
 
     #[test]
     fn pack_streams_beyond_what_the_blocks_use_exceed_the_pack_bound() {
-        let pack_info = [K_PACK_INFO, 0, 0x87, 0xD0, K_END];
+        let pack_info = [property::PACK_INFO, 0, 0x87, 0xD0, property::END];
         let tables = walked(&plain_header(&pack_info, 1, &[], 1));
         assert_eq!((tables.pack_streams, tables.packed_by_blocks), (2000, 1));
         assert_eq!(too_large(tables), (SevenZHeaderTable::PackStreams, 2000, 1));
@@ -1105,7 +1117,7 @@ mod tests {
 
     #[test]
     fn a_header_without_streams_declares_empty_tables() {
-        let header = [K_HEADER, K_FILES_INFO, 4, K_END];
+        let header = [property::HEADER, property::FILES_INFO, 4, property::END];
         let tables = walked(&header);
         assert_eq!(tables.entries(), 4);
         assert!(tables.within_bounds(0).is_ok());
@@ -1136,7 +1148,10 @@ mod tests {
         two_packs.splice(6..6, [0]);
         assert!(EncodedRecord::parse(&two_packs).is_none());
         let mut two_blocks = record_of(&[(METHOD_LZMA2, &[1])], 7, 5);
-        let at = two_blocks.iter().position(|&b| b == K_FOLDER).unwrap();
+        let at = two_blocks
+            .iter()
+            .position(|&b| b == property::FOLDER)
+            .unwrap();
         two_blocks[at + 1] = 2;
         assert!(EncodedRecord::parse(&two_blocks).is_none());
     }
@@ -1149,15 +1164,21 @@ mod tests {
     /// as `(id, properties)`, bound in a chain.
     fn record_of(coders: &[(&[u8], &[u8])], pack_size: u8, decoded: u8) -> Vec<u8> {
         let mut record = vec![
-            K_ENCODED_HEADER,
-            K_PACK_INFO,
+            property::ENCODED_HEADER,
+            property::PACK_INFO,
             0,
             1,
-            K_SIZE,
+            property::SIZE,
             pack_size,
-            K_END,
+            property::END,
         ];
-        record.extend([K_UNPACK_INFO, K_FOLDER, 1, 0, byte(coders.len())]);
+        record.extend([
+            property::UNPACK_INFO,
+            property::FOLDER,
+            1,
+            0,
+            byte(coders.len()),
+        ]);
         for (id, properties) in coders {
             let props = if properties.is_empty() {
                 0
@@ -1174,9 +1195,9 @@ mod tests {
         for coder in 1..coders.len() {
             record.extend([byte(coder - 1), byte(coder)]);
         }
-        record.push(K_CODERS_UNPACK_SIZE);
+        record.push(property::CODERS_UNPACK_SIZE);
         record.extend(vec![decoded; coders.len()]);
-        record.extend([K_END, K_END]);
+        record.extend([property::END, property::END]);
         record
     }
 
@@ -1213,7 +1234,7 @@ mod tests {
     /// The archive made of `record` as its next header, with `packed` bytes
     /// before it.
     fn archive_with_record(packed: &[u8], record: &[u8]) -> Vec<u8> {
-        let mut bytes = SEVENZ_MAGIC.to_vec();
+        let mut bytes = MAGIC.to_vec();
         bytes.extend([0, 4, 0, 0, 0, 0]);
         bytes.extend((packed.len() as u64).to_le_bytes());
         bytes.extend((record.len() as u64).to_le_bytes());
@@ -1236,12 +1257,20 @@ mod tests {
 
     #[test]
     fn an_encryption_coder_anywhere_in_the_folder_is_refused_as_encrypted() {
-        let on_chain = record_of(&[(METHOD_LZMA, &[0; 5]), (METHOD_AES, &[0; 4])], 4, 4);
-        let single = record_of(&[(METHOD_AES, &[0; 4])], 4, 4);
-        let mut off_chain = record_of(&[(METHOD_AES, &[0; 4]), (METHOD_LZMA, &[0; 5])], 4, 4);
+        let on_chain = record_of(
+            &[(METHOD_LZMA, &[0; 5]), (METHOD_AES.as_slice(), &[0; 4])],
+            4,
+            4,
+        );
+        let single = record_of(&[(METHOD_AES.as_slice(), &[0; 4])], 4, 4);
+        let mut off_chain = record_of(
+            &[(METHOD_AES.as_slice(), &[0; 4]), (METHOD_LZMA, &[0; 5])],
+            4,
+            4,
+        );
         let at = off_chain
             .windows(3)
-            .position(|w| w == [0, 1, K_CODERS_UNPACK_SIZE])
+            .position(|w| w == [0, 1, property::CODERS_UNPACK_SIZE])
             .unwrap();
         off_chain[at + 1] = 0;
         // The key is named only when the coder is on the header's decode chain.
@@ -1274,8 +1303,14 @@ mod tests {
         let raw = [0x3F, 0];
         let derived = [19, 0];
         for coders in [
-            [(METHOD_AES, &raw[..]), (METHOD_LZMA, &[0; 5][..])],
-            [(METHOD_AES, &derived[..]), (METHOD_AES, &raw[..])],
+            [
+                (METHOD_AES.as_slice(), &raw[..]),
+                (METHOD_LZMA, &[0; 5][..]),
+            ],
+            [
+                (METHOD_AES.as_slice(), &derived[..]),
+                (METHOD_AES.as_slice(), &raw[..]),
+            ],
         ] {
             let bytes = archive_with_record(&[0; 4], &record_of(&coders, 4, 4));
             assert_eq!(
@@ -1331,7 +1366,7 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "7z"))
             .map(|path| std::fs::read(path).unwrap())
-            .filter(|bytes| bytes[20..28] != [0; 8])
+            .filter(|bytes| bytes[start_header::NEXT_SIZE..start_header::NEXT_CRC] != [0; 8])
             .filter(|bytes| Archive::read(&mut Cursor::new(bytes), &Password::empty()).is_ok())
             .collect();
         seeds.sort();
@@ -1343,34 +1378,38 @@ mod tests {
         let first_ids: Vec<u8> = FIXTURE_SEEDS
             .iter()
             .map(|bytes| {
-                let offset =
-                    usize::try_from(u64::from_le_bytes(*bytes[12..20].as_array().unwrap()))
-                        .unwrap();
+                let offset = usize::try_from(u64::from_le_bytes(
+                    *bytes[start_header::NEXT_OFFSET..start_header::NEXT_SIZE]
+                        .as_array()
+                        .unwrap(),
+                ))
+                .unwrap();
                 bytes[32 + offset]
             })
             .collect();
-        assert!(first_ids.contains(&K_HEADER));
-        assert!(first_ids.contains(&K_ENCODED_HEADER));
-    }
-
-    fn crc32(data: &[u8]) -> u32 {
-        let mut crc = flate2::Crc::new();
-        crc.update(data);
-        crc.sum()
+        assert!(first_ids.contains(&property::HEADER));
+        assert!(first_ids.contains(&property::ENCODED_HEADER));
     }
 
     /// `bytes` with the byte at `at` of its next header replaced and both
     /// checksums refreshed, so that only the header's content is wrong.
     fn with_mutated_header(bytes: &[u8], at: usize, value: u8) -> Vec<u8> {
         let mut out = bytes.to_vec();
-        let offset = usize::try_from(u64::from_le_bytes(*out[12..20].as_array().unwrap())).unwrap();
+        let offset = usize::try_from(u64::from_le_bytes(
+            *out[start_header::NEXT_OFFSET..start_header::NEXT_SIZE]
+                .as_array()
+                .unwrap(),
+        ))
+        .unwrap();
         let start = 32 + offset;
         let at = start + at % (out.len() - start);
         out[at] = value;
         let header_crc = crc32(&out[start..]);
-        out[28..32].copy_from_slice(&header_crc.to_le_bytes());
-        let start_crc = crc32(&out[12..32]);
-        out[8..12].copy_from_slice(&start_crc.to_le_bytes());
+        out[start_header::NEXT_CRC..SIGNATURE_HEADER_LEN]
+            .copy_from_slice(&header_crc.to_le_bytes());
+        let start_crc = crc32(&out[start_header::COVERED]);
+        out[start_header::START_CRC..start_header::NEXT_OFFSET]
+            .copy_from_slice(&start_crc.to_le_bytes());
         out
     }
 
@@ -1431,12 +1470,12 @@ mod tests {
     /// An archive whose plain header skips `padding` bytes of archive
     /// properties and then declares `entries` entries.
     fn padded_plain_archive(padding: usize, entries: u8) -> Vec<u8> {
-        let mut header = vec![K_HEADER, K_ARCHIVE_PROPERTIES, 0x7F];
+        let mut header = vec![property::HEADER, property::ARCHIVE_PROPERTIES, 0x7F];
         header.extend([0xC0 | u8::try_from(padding >> 16).unwrap()]);
         header.extend(u16::try_from(padding & 0xFFFF).unwrap().to_le_bytes());
         header.extend(vec![0u8; padding]);
-        header.extend([K_END, K_FILES_INFO, entries, K_END]);
-        let mut bytes = SEVENZ_MAGIC.to_vec();
+        header.extend([property::END, property::FILES_INFO, entries, property::END]);
+        let mut bytes = MAGIC.to_vec();
         bytes.extend([0, 4, 0, 0, 0, 0]);
         bytes.extend(0u64.to_le_bytes());
         bytes.extend((header.len() as u64).to_le_bytes());
@@ -1456,7 +1495,11 @@ mod tests {
     #[test]
     fn a_header_over_the_byte_limit_is_not_read() {
         let bytes = padded_plain_archive(5000, 3);
-        let size = u64::from_le_bytes(*bytes[20..28].as_array().unwrap());
+        let size = u64::from_le_bytes(
+            *bytes[start_header::NEXT_SIZE..start_header::NEXT_CRC]
+                .as_array()
+                .unwrap(),
+        );
         assert_eq!(
             read(&bytes, size - 1, MEMORY_KIB),
             HeaderEntries::NotApplicable
@@ -1465,7 +1508,7 @@ mod tests {
     }
 
     fn signature(offset: u64, size: u64) -> Vec<u8> {
-        let mut bytes = SEVENZ_MAGIC.to_vec();
+        let mut bytes = MAGIC.to_vec();
         bytes.extend_from_slice(&[0, 4, 0, 0, 0, 0]);
         bytes.extend_from_slice(&offset.to_le_bytes());
         bytes.extend_from_slice(&size.to_le_bytes());
@@ -1515,7 +1558,7 @@ mod tests {
     fn a_record_over_the_cap_is_refused() {
         let bytes = encrypted_header_archive();
         let record =
-            le64::<20, SIGNATURE_HEADER_LEN>(bytes[..SIGNATURE_HEADER_LEN].try_into().unwrap());
+            le64::<20, SIGNATURE_HEADER_LEN>(bytes.first_chunk::<SIGNATURE_HEADER_LEN>().unwrap());
         assert_matches!(
             prefetch_encoded_header(&mut Cursor::new(&bytes), record - 1, ROOMY),
             Err(FetchFailure::TooLarge)
@@ -1525,7 +1568,7 @@ mod tests {
     #[test]
     fn the_packed_header_is_held_to_the_decoded_size_plus_one_aes_block() {
         let fetch = |pack: u8, decoded: u8| {
-            let record = record_of(&[(METHOD_AES, &[19, 0])], pack, decoded);
+            let record = record_of(&[(METHOD_AES.as_slice(), &[19, 0])], pack, decoded);
             let packed = vec![0u8; usize::from(pack)];
             prefetch_encoded_header(
                 &mut Cursor::new(archive_with_record(&packed, &record)),
@@ -1540,7 +1583,7 @@ mod tests {
 
     #[test]
     fn the_buffered_header_counts_against_the_memory_limit() {
-        let record = record_of(&[(METHOD_AES, &[19, 0])], 21, 5);
+        let record = record_of(&[(METHOD_AES.as_slice(), &[19, 0])], 21, 5);
         let buffered = record.len() as u64 + 21;
         let fetch = |memory: u64| {
             prefetch_encoded_header(
@@ -1554,7 +1597,7 @@ mod tests {
     }
 
     fn record_with_aes(properties: &[u8]) -> Vec<u8> {
-        record_of(&[(METHOD_AES, properties)], 21, 5)
+        record_of(&[(METHOD_AES.as_slice(), properties)], 21, 5)
     }
 
     #[test]
@@ -1576,7 +1619,11 @@ mod tests {
     #[test]
     fn a_packed_header_of_several_coders_is_held_to_the_cap_plus_one_aes_block() {
         let fetch = |pack: u8| {
-            let record = record_of(&[(METHOD_LZMA2, &[1]), (METHOD_AES, &[19, 0])], pack, 5);
+            let record = record_of(
+                &[(METHOD_LZMA2, &[1]), (METHOD_AES.as_slice(), &[19, 0])],
+                pack,
+                5,
+            );
             let packed = vec![0u8; usize::from(pack)];
             prefetch_encoded_header(
                 &mut Cursor::new(archive_with_record(&packed, &record)),
@@ -1590,7 +1637,7 @@ mod tests {
 
     #[test]
     fn a_decoded_size_over_the_cap_is_refused() {
-        let record = record_of(&[(METHOD_AES, &[19, 0])], 5, 100);
+        let record = record_of(&[(METHOD_AES.as_slice(), &[19, 0])], 5, 100);
         assert_matches!(
             prefetch_encoded_header(
                 &mut Cursor::new(archive_with_record(&[0; 5], &record)),
@@ -1614,7 +1661,7 @@ mod tests {
     #[test]
     fn a_layout_the_probe_does_not_follow_is_unmodelled() {
         let mut plain = signature(0, 1);
-        plain.push(K_HEADER);
+        plain.push(property::HEADER);
         assert_matches!(
             prefetch_encoded_header(&mut Cursor::new(plain), ROOMY, ROOMY),
             Err(FetchFailure::Unmodelled),

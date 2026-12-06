@@ -1,4 +1,3 @@
-use super::SEVENZ_MAGIC;
 use super::admit::ADMITTED;
 use super::admit::RefusalScope;
 use super::admit::SevenZRefusal;
@@ -19,6 +18,8 @@ use super::links::BlockStop;
 use super::lzma2::DecodeKnobs;
 use super::verify::entries_uncovered_by_block_crc;
 use super::verify::payload_by_block;
+use super::wire::MAGIC;
+use super::wire::SIGNATURE_HEADER_SIZE;
 #[cfg(unix)]
 use super::write::Destination;
 #[cfg(unix)]
@@ -389,7 +390,7 @@ pub(super) fn load_fixture(name: &str) -> Vec<u8> {
 #[test]
 fn test_magic_only_buffer_is_invalid_archive() {
     // Create invalid data - this will fail to parse
-    let data = SEVENZ_MAGIC.to_vec();
+    let data = MAGIC.to_vec();
     let cursor = Cursor::new(data);
 
     // new() will fail because it's not a valid archive, but that's expected
@@ -415,7 +416,7 @@ fn test_invalid_magic_rejected() {
 fn test_load_fixture_helper() {
     let data = load_fixture("simple.7z");
     assert!(!data.is_empty());
-    assert_eq!(&data[0..6], &SEVENZ_MAGIC);
+    assert_eq!(&data[0..6], &MAGIC);
 }
 
 /// Reserves a throwaway [`QuotaPermit`] of `bytes` for use in tests that call
@@ -894,7 +895,10 @@ fn test_compression_block_uncompressed_overflow_is_rejected() {
     archive.files[members[1]].size = 1;
 
     assert_matches!(
-        sevenz_entry_compression(&SevenZHeader::assume_checked(archive), len),
+        sevenz_entry_compression(
+            &SevenZHeader::assume_checked(archive, std::num::NonZeroU64::MAX),
+            len
+        ),
         Err(ArchiveError::QuotaExceeded {
             resource: QuotaResource::IntegerOverflow
         })
@@ -2272,7 +2276,7 @@ fn directory_entry_names(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
 /// existing one must leave the original in place instead of deleting it first.
 #[test]
 fn test_force_overwrite_decode_failure_keeps_original() {
-    let payload: Vec<u8> = (0..4096u32).map(|i| (i * 31 % 251) as u8).collect();
+    let payload: Vec<u8> = Vec::from_fn(4096, |i| u8::try_from(i * 31 % 251).unwrap());
     let mut data = make_sevenz_archive(&[("target.bin", &payload)]);
     data[32 + 100] ^= 0xFF;
 
@@ -2666,14 +2670,14 @@ fn test_decoder_memory_bound_uses_declared_file_sizes_beyond_the_unpack_size() {
         .with_allow_solid_archives(true)
         .with_max_decoder_memory(crate::non_zero!(1024 * 1024));
 
-    let header = SevenZHeader::assume_checked(archive.clone());
+    let header = SevenZHeader::assume_checked(archive.clone(), std::num::NonZeroU64::MAX);
     assert!(
         sevenz_refusals(&header, &config).is_empty(),
         "a small block is admitted"
     );
 
     archive.files[0].size = 512 * 1024 * 1024;
-    let header = SevenZHeader::assume_checked(archive);
+    let header = SevenZHeader::assume_checked(archive, std::num::NonZeroU64::MAX);
     let refusals: Vec<_> = sevenz_refusals(&header, &config)
         .into_iter()
         .filter(|r| r.scope == RefusalScope::Block(first_block(&header)))
@@ -2692,14 +2696,17 @@ fn refusal_messages_after_resizing(sizes: [u64; 2]) -> Vec<String> {
     let mut archive = Archive::read(&mut Cursor::new(bytes), &Password::empty()).unwrap();
     archive.files[0].size = sizes[0];
     archive.files[1].size = sizes[1];
-    block_refusals(&SevenZHeader::assume_checked(archive))
-        .into_iter()
-        .filter(|r| matches!(r.scope, RefusalScope::Block(_)))
-        .map(|r| match r.error {
-            ArchiveError::InvalidArchive(message) => message.to_string(),
-            other => panic!("unexpected refusal {other:?}"),
-        })
-        .collect()
+    block_refusals(&SevenZHeader::assume_checked(
+        archive,
+        std::num::NonZeroU64::MAX,
+    ))
+    .into_iter()
+    .filter(|r| matches!(r.scope, RefusalScope::Block(_)))
+    .map(|r| match r.error {
+        ArchiveError::InvalidArchive(message) => message.to_string(),
+        other => panic!("unexpected refusal {other:?}"),
+    })
+    .collect()
 }
 
 #[test]
@@ -2746,9 +2753,12 @@ fn test_payload_by_block_skips_anti_items_and_stream_less_files() {
     let slots = [None, Some(a), Some(empty), Some(b)];
 
     assert_eq!(
-        payload_by_block(&SevenZHeader::assume_checked(archive), &slots)
-            .iter()
-            .collect::<Vec<_>>(),
+        payload_by_block(
+            &SevenZHeader::assume_checked(archive, std::num::NonZeroU64::MAX),
+            &slots
+        )
+        .iter()
+        .collect::<Vec<_>>(),
         [&vec![(FileIndex::at(1), a), (FileIndex::at(3), b)]]
     );
 }
@@ -2779,7 +2789,7 @@ fn scan_failing_file(error: io::Error) -> (bool, Option<BlockStop>, Vec<IssueCat
     let mut archive = Archive::default();
     archive.files = vec![file.clone()];
     let keep_going = scan.visit(
-        &SevenZHeader::assume_checked(archive),
+        &SevenZHeader::assume_checked(archive, std::num::NonZeroU64::MAX),
         &file,
         &mut FailingReader(Some(error)),
     );

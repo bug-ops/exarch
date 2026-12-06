@@ -109,6 +109,7 @@ _InvalidArchiveSubCode = Literal[
     "TAR_READER",
     "SEVENZ_READER",
 ]
+_TarRefusal = Literal["MALFORMED", "AMBIGUOUS", "UNSUPPORTED", "METADATA_LIMIT", "SPARSE_OPT_IN"]  # noqa: E501  # fmt: skip
 _QuotaSubCode = Literal[
     "FILE_COUNT",
     "TOTAL_SIZE",
@@ -3019,6 +3020,13 @@ class InvalidArchiveError(ArchiveError):
             of the structural check built on it), ``"TAR_READER"`` or
             ``"SEVENZ_READER"`` (a failure of the TAR or 7z reader) for the
             refusal of that family; ``None`` otherwise.
+        tar_refusal: Set with ``sub_code == "TAR_AMBIGUITY"``, ``None``
+            otherwise. ``"MALFORMED"`` for a header or record that is not valid
+            TAR, ``"AMBIGUOUS"`` for a well-formed construct that readers
+            disagree on (refused deliberately), ``"UNSUPPORTED"`` for a
+            construct exarch does not read, ``"METADATA_LIMIT"`` for a global
+            PAX header over the metadata limit, and ``"SPARSE_OPT_IN"`` for a
+            GNU sparse entry that ``tar_sparse="expand"`` reads.
         non_utf8_entry_path: The injectively escaped entry path (a backslash is
             ``\\x5C``, each invalid byte ``\\xNN``) when a listing or in-memory
             extraction refused an entry name that is not valid UTF-8; ``None``
@@ -3026,4 +3034,5 @@ class InvalidArchiveError(ArchiveError):
     """
 
     sub_code: _InvalidArchiveSubCode | None
+    tar_refusal: _TarRefusal | None
     non_utf8_entry_path: str | None

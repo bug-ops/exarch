@@ -146,10 +146,11 @@ ZIP archives with WinZip AES and 7z archives with AES-256 are read when you pass
 a `Uint8Array` (a `Buffer` works) as the `password` argument of `extractArchive`,
 `extractArchiveSync`, `extractArchiveWithProgress`, `listArchive`,
 `listArchiveSync`, `verifyArchive`, `verifyArchiveSync`, the
-`listArchiveBytes` and `verifyArchiveBytes` families (also the `WithProgress` and
-`Sync` forms; last parameter, after `signal` or `progress`),
-`extractArchiveToMemory[WithProgress][Sync]` or `extractArchiveToCallback[Sync]`
-(the last parameter, after `signal`). A string is refused
+`listArchiveBytes[Sync]` and `verifyArchiveBytes[Sync]` and the `WithProgressSync`
+forms (last parameter, after `progress`), or as `args.password` of
+`listArchiveBytesWithProgress`, `verifyArchiveBytesWithProgress`,
+`extractArchiveToMemory[WithProgress][Sync]` and `extractArchiveToCallback[Sync]`
+(see [Archives in Memory](#archives-in-memory)). A string is refused
 because it cannot be wiped; exarch wipes its own copy and you wipe yours.
 
 ```javascript
@@ -189,7 +190,7 @@ const data = fs.readFileSync('archive.tar.gz');
 const manifest = await listArchiveBytes(data);
 const report = await verifyArchiveBytes(data);
 
-const result = await extractArchiveToMemory(data, null, null, 64 * 1024 * 1024);
+const result = await extractArchiveToMemory(data, null, null, { maxBytes: 64 * 1024 * 1024 });
 for (const entry of result.entries) {
   console.log(entry.path, entry.kind); // 'file', 'directory' or 'symlink'; 'hardlink' only from extractArchiveToCallback
   if (entry.kind === 'file') {
@@ -209,14 +210,34 @@ defaults to the config's `maxTotalSize`; exceeding it rejects with
 `QUOTA_EXCEEDED`. `pathModel: 'portable'` validates names against the strictest
 rules of every platform instead of this host's.
 
-Every in-memory function takes its arguments in one order: the data, `config`,
-`options`, the function's own arguments (`maxBytes`, `pathModel`), `format`,
-`progress`, `signal`. `listArchiveBytes(data, config?, options?, format?, signal?)`
-is one example.
+`listArchiveBytes`, `verifyArchiveBytes` and their `Sync` forms take positional
+arguments: `(data, config?, options?, format?, signal?)` (the `Sync` forms have no
+`signal`).
+
+Eight functions take everything after `options` as one optional `args`
+object, so you set only the fields you need: `listArchiveBytesWithProgress`,
+`verifyArchiveBytesWithProgress`, `extractArchiveToCallback[Sync]`,
+`extractArchiveToMemory[Sync]` and `extractArchiveToMemoryWithProgress[Sync]`.
+The fields are `maxBytes`, `pathModel`, `format`, `progress`, `signal` and
+`password`; each function accepts the ones that apply to it (the `Sync` forms
+have no `signal`, only the callback functions lack `maxBytes`, and only the
+`WithProgress` forms take `progress`). The interfaces are `ProgressCallArgs`,
+`CallbackCallArgs`, `CallbackSyncCallArgs`, `MemoryCallArgs`,
+`MemorySyncCallArgs`, `MemoryProgressCallArgs` and
+`MemoryProgressSyncCallArgs`. Omit a field or pass `undefined`; `null` in a field
+throws a `TypeError`. `args` itself may be `null`.
+
+```javascript
+const result = await extractArchiveToMemory(data, null, null, {
+  maxBytes: 64 * 1024 * 1024,
+  format: 'TarGz',
+  signal: AbortSignal.timeout(10_000),
+});
+```
 
 `listArchiveBytesWithProgress`, `verifyArchiveBytesWithProgress` and
 `extractArchiveToMemoryWithProgress` (async only) take a `progress` callback
-after `format` (and before the optional `signal`), called with `(err, [path, total, current, bytesWritten])`;
+in `args`, called with `(err, [path, total, current, bytesWritten])`;
 `current` counts from 1 and `total` is `null` while the entry count is unknown (a TAR stream). A throwing callback stops the
 run before the next entry, and the promise rejects with
 `PROGRESS_CALLBACK_ERROR` and the result is discarded.
@@ -238,7 +259,8 @@ async exarch call in the process.
 These seven async functions (`listArchiveBytes`, `verifyArchiveBytes`,
 `extractArchiveToMemory`, `extractArchiveToCallback` and the `WithProgress`
 variants of the first three) take an optional `signal?: AbortSignal` as their
-last argument. Aborting rejects the promise with `code === 'ABORT_ERR'`,
+`args.signal` (positional `signal` for `listArchiveBytes` and
+`verifyArchiveBytes`). Aborting rejects the promise with `code === 'ABORT_ERR'`,
 `name === 'AbortError'` and `cause` set to `signal.reason`, frees the worker
 thread and queues the close of the stream without waiting for it. A signal that
 is already aborted rejects without opening the archive. The abort is noticed
@@ -252,7 +274,7 @@ resolves normally. A value that is not an
 `AbortSignal` (any object with `aborted` and `addEventListener` is accepted,
 including a signal from another realm) throws a `TypeError` synchronously.
 
-`extractArchiveToCallback(data, onEntry, config?, options?, pathModel?, format?, signal?)`
+`extractArchiveToCallback(data, onEntry, config?, options?, args?)`
 hands each verified entry to `onEntry(entry)` instead of collecting them, so
 memory use is one file at a time (bounded by `maxFileSize`). A file arrives
 whole, after its size was verified. Entries are provisional: each is
@@ -287,8 +309,9 @@ can neither detach nor change the input under the parser. A callback that return
 so it cannot become an unhandled rejection); use the async function for async
 work.
 
-`extractArchiveToMemoryWithProgressSync`, `listArchiveBytesWithProgressSync` and
-`verifyArchiveBytesWithProgressSync` take the progress callback last; its calls
+`listArchiveBytesWithProgressSync` and `verifyArchiveBytesWithProgressSync` take
+the progress callback last (positional), and `extractArchiveToMemoryWithProgressSync`
+takes it as `args.progress`; its calls
 arrive only after the function has returned, and a throw there is an
 `uncaughtException`.
 
@@ -328,6 +351,7 @@ try {
 | `code` | always | An `ErrorCode` such as `'PATH_TRAVERSAL'`, `'QUOTA_EXCEEDED'` or `'SECURITY_VIOLATION'`. A path rejected at the boundary (null byte, too long) is `'SECURITY_VIOLATION'` and a rejected setter value (a zero or negative limit, a non-positive ratio, an unusable list entry) is `'INVALID_CONFIGURATION'` with a `setting` naming it. Errors raised by the binding itself (an internal panic, a failed argument conversion) are `ExarchNativeError`: `code` is napi's status string (`'GenericFailure'`, `'InvalidArg'`, ...), not an `ErrorCode`, and no other property is set. |
 | `relaxableBy` | a `SECURITY_VIOLATION` that a `SecurityConfig` setting would admit | The `PolicySetting` id, for example `'symlinks'` |
 | `subCode` | an `INVALID_ARCHIVE` with a finer classification, every core `SECURITY_VIOLATION`, every `QUOTA_EXCEEDED` and every `ZIP_BOMB` | on `INVALID_ARCHIVE`, `'TAR_AMBIGUITY'` (a TAR header read differently by different tools), `'TAR_TRAILER'` (the stream after the TAR end-of-archive marker is corrupt or truncated), `'ZIP_READER'` (a failure of the ZIP reader or of the structural check built on it), `'LINK_TARGET'`, `'DUPLICATE_ENTRY'`, `'ENTRY_NAME'`, `'DECLARED_SIZE'`, `'INTEGRITY'` (the refusal of that family), `'TAR_READER'` or `'SEVENZ_READER'` (a failure of the TAR or 7z reader); on `SECURITY_VIOLATION`, the family of the refusal, one of `'PATH_NAME'`, `'PATH_DEPTH'`, `'LINK_TARGET'`, `'LINK_POLICY'`, `'EXISTING_SYMLINK'`, `'ENTRY_TYPE'`, `'ROOT_ENTRY'`, `'ENCRYPTED'`, `'COMPRESSION_METHOD'`, `'SOLID_ARCHIVE'`, `'DECLARED_SIZE'`, `'CONCURRENT_CHANGE'`, `'TAR_METADATA'`, `'TAR_TRAILER'`, `'PLATFORM'`, `'OUTPUT_CONFLICT'`, `'SOURCE_PATH'`; on `QUOTA_EXCEEDED`, the quota (`'FILE_COUNT'`, `'TOTAL_SIZE'`, `'FILE_SIZE'`, `'INTEGER_OVERFLOW'`, `'DECODER_MEMORY'`, `'COMPRESSED_MEMBERS'`, `'TREE_NODES'`, `'SINK_CAPACITY'`, `'SOLID_BLOCK_MEMORY'`, `'HEADER_SIZE'` or `'HEADER_ENTRY_COUNT'`); on `ZIP_BOMB`, what the ratio was measured over (`'ENTRY'`, `'SOLID_BLOCK'` or `'SKIPPED_ENTRIES'`); typed `InvalidArchiveSubCode`, `SecurityViolationSubCode`, `QuotaSubCode` or `ZipBombSubCode` |
+| `tarRefusal` | an `INVALID_ARCHIVE` with `subCode === 'TAR_AMBIGUITY'` | Why the TAR header was refused, typed `TarRefusal`: `'MALFORMED'` (not valid TAR), `'AMBIGUOUS'` (well-formed, but readers disagree; refused deliberately), `'UNSUPPORTED'` (a construct exarch does not read), `'METADATA_LIMIT'` (a global PAX header over `maxTarMetadataBytes`) or `'SPARSE_OPT_IN'` (a GNU sparse entry that `tarSparse: 'expand'` reads) |
 | `nonUtf8EntryPath` | an `INVALID_ARCHIVE` (`'ENTRY_NAME'`) refusal of an entry name that is not valid UTF-8 | The name written injectively: a backslash is `\x5C`, each invalid byte `\xNN` |
 | `restore`, `backupPath` | an `IO_ERROR` from a failed `'atomic_replace'` | `restore` is `'not_needed'`, `'restored'` or `'failed'`; `backupPath` names where the original remains after `'failed'`; paths are redacted like the message |
 | `leftoverPath` | a staging directory or an empty output reservation file stayed on disk (a failed `'atomic_replace'`, a rolled-back extraction, a creation that left its reservation) | The leftover, redacted like the message |

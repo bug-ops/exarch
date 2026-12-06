@@ -16,6 +16,8 @@
 //!   failure has a finer classification, a [`SecurityViolationSubCode`] on
 //!   every core `SECURITY_VIOLATION`, a [`QuotaSubCode`] on every
 //!   `QUOTA_EXCEEDED` and a [`ZipBombSubCode`] on every `ZIP_BOMB`.
+//! - `tarRefusal`: a [`TarRefusal`] on an `INVALID_ARCHIVE` whose `subCode` is
+//!   `TAR_AMBIGUITY`.
 //! - `setting`: the [`ConfigSetting`] an `INVALID_CONFIGURATION` refused.
 //! - `ioKind`: the [`IoKind`] of an `IO_ERROR`.
 //! - `errno`, `strerror`, `path`: the OS failure behind a
@@ -235,6 +237,29 @@ pub enum InvalidArchiveSubCode {
     /// A failure of the 7z reader.
     #[napi(value = "SEVENZ_READER")]
     SevenZReader,
+}
+
+/// Value of the `tarRefusal` property of an `INVALID_ARCHIVE` error whose
+/// `subCode` is `'TAR_AMBIGUITY'`: why the TAR header was refused.
+// A unit test keeps the spellings equal to core's.
+#[napi(string_enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TarRefusal {
+    /// A header or record that is not valid TAR; no option relaxes it.
+    #[napi(value = "MALFORMED")]
+    Malformed,
+    /// Well formed, but readers disagree on what it means; refused on purpose.
+    #[napi(value = "AMBIGUOUS")]
+    Ambiguous,
+    /// A construct exarch does not read; other tools may.
+    #[napi(value = "UNSUPPORTED")]
+    Unsupported,
+    /// A global PAX header over the metadata limit.
+    #[napi(value = "METADATA_LIMIT")]
+    MetadataLimit,
+    /// A GNU sparse entry that `tarSparse: 'expand'` reads.
+    #[napi(value = "SPARSE_OPT_IN")]
+    SparseOptIn,
 }
 
 /// Value of the `subCode` property of a `QUOTA_EXCEEDED` error: the quota
@@ -775,6 +800,18 @@ mirror_from_core!(
     ]
 );
 mirror_from_core!(
+    TarRefusal,
+    exarch_core::TarRefusalKind,
+    "TAR refusal kind",
+    [
+        Malformed,
+        Ambiguous,
+        Unsupported,
+        MetadataLimit,
+        SparseOptIn
+    ]
+);
+mirror_from_core!(
     SecurityViolationSubCode,
     exarch_core::SecurityViolationSubCode,
     "security violation sub-code",
@@ -1170,6 +1207,7 @@ struct ErrorProps {
     code: JsCode,
     relaxable_by: Option<CorePolicySetting>,
     sub_code: Option<SubCode>,
+    tar_refusal: Option<exarch_core::TarRefusalKind>,
     reason: Option<&'static str>,
     setting: Option<exarch_core::ConfigSetting>,
     io_kind: Option<exarch_core::IoKind>,
@@ -1189,6 +1227,7 @@ impl ErrorProps {
             code,
             relaxable_by: None,
             sub_code: None,
+            tar_refusal: None,
             reason: None,
             setting: None,
             io_kind: None,
@@ -1240,6 +1279,7 @@ fn describe_core(err: CoreError, cause: Option<Error>) -> Described {
     );
     props.relaxable_by = kind.relaxable_by();
     props.sub_code = kind.sub_code();
+    props.tar_refusal = kind.tar_refusal();
     props.reason = reason;
     props.setting = kind.setting();
     props.io_kind = kind.io_kind().map(exarch_core::IoKind::from);
@@ -1368,6 +1408,9 @@ fn apply(env: Env, described: Described) -> napi::Result<Error> {
     }
     if let Some(sub_code) = props.sub_code {
         set_property(&mut obj, "subCode", sub_code.as_str());
+    }
+    if let Some(refusal) = props.tar_refusal {
+        set_property(&mut obj, "tarRefusal", refusal.as_str());
     }
     if let Some(reason) = props.reason {
         set_property(&mut obj, "reason", reason);
@@ -1759,6 +1802,15 @@ mod tests {
     }
 
     #[test]
+    fn test_tar_refusal_union_matches_core() {
+        let expected: BTreeSet<String> = exarch_core::TarRefusalKind::ALL
+            .iter()
+            .map(|kind| kind.as_str().to_string())
+            .collect();
+        assert_eq!(dts_union("TarRefusal"), expected);
+    }
+
+    #[test]
     fn test_security_violation_sub_code_union_matches_core() {
         let expected: BTreeSet<String> = CoreSecurityViolationSubCode::ALL
             .iter()
@@ -1925,6 +1977,20 @@ mod tests {
     );
 
     mirror_maps_to_core!(
+        test_every_tar_refusal_mirror_value_is_a_core_variant,
+        TarRefusal,
+        exarch_core::TarRefusalKind,
+        "TarRefusal",
+        [
+            Malformed,
+            Ambiguous,
+            Unsupported,
+            MetadataLimit,
+            SparseOptIn
+        ]
+    );
+
+    mirror_maps_to_core!(
         test_every_invalid_archive_sub_code_mirror_value_is_a_core_variant,
         InvalidArchiveSubCode,
         CoreInvalidArchiveSubCode,
@@ -2045,6 +2111,11 @@ mod tests {
         exarch_core::ConfigSetting
     );
     every_core_variant_converts!(
+        every_tar_refusal_converts,
+        TarRefusal,
+        exarch_core::TarRefusalKind
+    );
+    every_core_variant_converts!(
         every_invalid_archive_sub_code_converts,
         InvalidArchiveSubCode,
         CoreInvalidArchiveSubCode
@@ -2135,6 +2206,18 @@ mod tests {
             Some(SubCode::InvalidArchive(
                 CoreInvalidArchiveSubCode::TarAmbiguity
             ))
+        );
+        assert_eq!(
+            d.props.tar_refusal,
+            Some(exarch_core::TarRefusalKind::Malformed)
+        );
+        assert_eq!(
+            described(CoreError::TarAmbiguity(
+                exarch_core::TarAmbiguity::SparseEntry
+            ))
+            .props
+            .tar_refusal,
+            Some(exarch_core::TarRefusalKind::SparseOptIn)
         );
     }
 

@@ -14,6 +14,7 @@ use exarch_core::IoKind;
 use exarch_core::PartialOutcome;
 use exarch_core::PolicySetting;
 use exarch_core::SubCode;
+use exarch_core::TarRefusalKind;
 use pyo3::PyTypeInfo;
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
@@ -265,6 +266,12 @@ fn convert_error_with_py(
             kind.relaxable_by().map(PolicySetting::as_str),
         );
         set_optional_str(py, &err, "sub_code", kind.sub_code().map(SubCode::as_str));
+        set_optional_str(
+            py,
+            &err,
+            "tar_refusal",
+            kind.tar_refusal().map(TarRefusalKind::as_str),
+        );
         set_optional_str(py, &err, "reason", reason);
         set_optional_str(
             py,
@@ -624,6 +631,7 @@ pub fn register_exceptions(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SecurityViolationError", security_violation)?;
     let invalid_archive = m.py().get_type::<InvalidArchiveError>();
     invalid_archive.setattr("sub_code", m.py().None())?;
+    invalid_archive.setattr("tar_refusal", m.py().None())?;
     invalid_archive.setattr("non_utf8_entry_path", m.py().None())?;
     m.add("InvalidArchiveError", invalid_archive)?;
     m.add(
@@ -637,7 +645,7 @@ pub fn register_exceptions(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 #[cfg(test)]
-#[allow(
+#[expect(
     clippy::uninlined_format_args,
     reason = "test assertions use positional format arguments"
 )]

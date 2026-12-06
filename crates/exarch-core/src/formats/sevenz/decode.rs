@@ -1,7 +1,6 @@
 //! Block decoding: walks the entries of a parsed archive in archive order and
 //! hands each to a callback, decoding blocks sequentially or on worker threads.
 
-use super::SIGNATURE_HEADER_SIZE;
 use super::admit::block_span;
 use super::admit::lzma2_dict_size;
 use super::header::BlockIndex;
@@ -9,6 +8,7 @@ use super::header::SevenZHeader;
 use super::lzma2::DecodeKnobs;
 use super::lzma2::Lzma2Stream;
 use super::lzma2::with_parallel_reader;
+use super::wire::SIGNATURE_HEADER_SIZE;
 use crate::ParallelDecode;
 use crate::formats::bounded_read::read_prefix;
 use crate::formats::source_fault::is_sevenz_checksum;

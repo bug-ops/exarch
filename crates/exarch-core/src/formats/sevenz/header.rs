@@ -17,6 +17,9 @@ use super::header_probe::header_entries;
 use super::header_probe::prefetch_encoded_header;
 use super::header_probe::probe;
 use super::raw_key::DecodeArchive;
+use super::wire::MAGIC;
+use super::wire::METHOD_AES;
+use super::wire::SIGNATURE_HEADER_SIZE;
 use crate::ArchiveError;
 use crate::EncryptionRefusal;
 use crate::Malformation;
@@ -25,6 +28,7 @@ use crate::Result;
 use crate::Violation;
 use crate::encryption::Credentials;
 use crate::encryption::kdf::AesParams;
+use crate::encryption::kdf::KdfBudget;
 use crate::encryption::kdf::KdfRuns;
 use crate::encryption::kdf::KeyMode;
 use crate::encryption::kdf::KeySource;
@@ -43,12 +47,9 @@ use std::io::SeekFrom;
 use std::num::NonZeroU64;
 use std::sync::OnceLock;
 
-/// The six signature bytes every 7z archive starts with.
-pub(crate) const SEVENZ_MAGIC: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
-
 /// A valid empty 7z archive is exactly 32 bytes: signature (6) + version (2) +
 /// start header CRC (4) + start header (20). Shorter files are truncated.
-const EMPTY_ARCHIVE_SIZE: u64 = 32;
+const EMPTY_ARCHIVE_SIZE: u64 = SIGNATURE_HEADER_SIZE;
 
 /// Index of a block of a [`SevenZHeader`], in range for that header.
 ///
@@ -146,8 +147,7 @@ pub(crate) struct SevenZHeader {
     archive: Archive,
     decode: OnceLock<DecodeArchive>,
     credentials: Credentials,
-    header_encrypted: bool,
-    kdf_budget: NonZeroU64,
+    kdf_work: NonZeroU64,
     header_key: Option<HeaderKey>,
 }
 
@@ -161,12 +161,19 @@ pub(super) struct HeaderKey {
 
 impl SevenZHeader {
     /// Checks that `archive`'s stream map holds an offset for every pack
-    /// stream.
+    /// stream, and keeps what the decoding and admission that follow need: the
+    /// password the archive was opened with, the key of its encrypted header
+    /// and the `max_kdf_work` it was opened under.
     ///
     /// Upstream leaves the offsets empty when the header lists pack streams
     /// but no blocks; no block then reads them, but the accessor promises one
     /// offset per pack stream, so such a header is refused.
-    fn check(archive: Archive) -> Result<Self> {
+    fn check(
+        archive: Archive,
+        credentials: Credentials,
+        header_key: Option<HeaderKey>,
+        kdf_work: NonZeroU64,
+    ) -> Result<Self> {
         let offsets = archive.stream_map.pack_stream_offsets().len();
         let pack_streams = archive.pack_sizes().len();
         if offsets != pack_streams {
@@ -177,38 +184,24 @@ impl SevenZHeader {
                 },
             ));
         }
-        Ok(Self::new(archive))
+        Ok(Self {
+            archive,
+            decode: OnceLock::new(),
+            credentials,
+            kdf_work,
+            header_key,
+        })
     }
 
     /// The header of the valid empty archive.
-    fn empty() -> Self {
-        Self::new(Archive::default())
-    }
-
-    fn new(archive: Archive) -> Self {
+    fn empty(kdf_work: NonZeroU64) -> Self {
         Self {
-            archive,
+            archive: Archive::default(),
             decode: OnceLock::new(),
             credentials: Credentials::default(),
-            header_encrypted: false,
-            kdf_budget: NonZeroU64::MAX,
+            kdf_work,
             header_key: None,
         }
-    }
-
-    /// Keeps the password the archive was opened with, and the key of its
-    /// encrypted header, for the decoding and admission that follow.
-    pub(super) fn opened_with(
-        mut self,
-        credentials: Credentials,
-        header_key: Option<HeaderKey>,
-        kdf_budget: NonZeroU64,
-    ) -> Self {
-        self.credentials = credentials;
-        self.header_encrypted = header_key.is_some();
-        self.header_key = header_key;
-        self.kdf_budget = kdf_budget;
-        self
     }
 
     /// The key the encrypted header was opened with, `None` for a plain header.
@@ -216,20 +209,19 @@ impl SevenZHeader {
         self.header_key.as_ref()
     }
 
-    /// The `max_kdf_work` the archive was opened under.
-    pub(super) const fn kdf_budget(&self) -> NonZeroU64 {
-        self.kdf_budget
+    /// The key derivation budget the archive was opened under: its
+    /// `max_kdf_work`, the reservation of an encrypted header, and that
+    /// header's pair, whose derivation is already paid.
+    pub(super) fn kdf_budget(&self) -> KdfBudget {
+        self.header_key.as_ref().map_or_else(
+            || KdfBudget::plain(self.kdf_work),
+            |key| KdfBudget::encrypted_header(self.kdf_work, Some(key.params)),
+        )
     }
 
     /// The password the archive was opened with.
     pub(crate) const fn credentials(&self) -> &Credentials {
         &self.credentials
-    }
-
-    /// Whether the header itself was encrypted, which costs one key
-    /// derivation `exarch` cannot observe.
-    pub(crate) const fn header_encrypted(&self) -> bool {
-        self.header_encrypted
     }
 
     /// Whether the block holds AES-encrypted content.
@@ -238,10 +230,24 @@ impl SevenZHeader {
     }
 
     /// Wraps a hand-built archive without checking it, for tests that
-    /// construct inconsistent-looking archives on purpose.
+    /// construct inconsistent-looking archives on purpose, with no password,
+    /// a plain header and `kdf_work` as its `max_kdf_work`.
     #[cfg(test)]
-    pub(crate) fn assume_checked(archive: Archive) -> Self {
-        Self::new(archive)
+    pub(crate) fn assume_checked(archive: Archive, kdf_work: NonZeroU64) -> Self {
+        Self {
+            archive,
+            decode: OnceLock::new(),
+            credentials: Credentials::default(),
+            kdf_work,
+            header_key: None,
+        }
+    }
+
+    /// Keeps `credentials` on a hand-built archive, for tests that decode it.
+    #[cfg(all(test, feature = "encryption"))]
+    pub(crate) fn with_credentials(mut self, credentials: Credentials) -> Self {
+        self.credentials = credentials;
+        self
     }
 
     /// The parsed archive, for `sevenz-rust2` calls that take it whole.
@@ -359,24 +365,6 @@ impl SevenZHeader {
             .copied()
     }
 
-    /// Whether the block's coders may be built as a graph (see
-    /// [`walks_coder_graph`]); a block whose pack streams cannot be counted
-    /// counts as one.
-    pub(crate) fn block_walks_graph(&self, block: BlockIndex) -> bool {
-        let firsts = self.archive.stream_map.block_first_pack_stream_index();
-        let packs = firsts.get(block.0).map_or(0, |&first| {
-            let end = firsts
-                .get(block.0.saturating_add(1))
-                .copied()
-                .unwrap_or_else(|| self.archive.pack_sizes().len());
-            end.saturating_sub(first)
-        });
-        self.archive
-            .blocks
-            .get(block.0)
-            .is_none_or(|b| walks_coder_graph(b, packs))
-    }
-
     /// Offset of each pack stream from the first one.
     pub(crate) fn pack_stream_offsets(&self) -> &[u64] {
         self.archive.stream_map.pack_stream_offsets()
@@ -399,90 +387,7 @@ const HEADER_BYTES_PER_ENTRY: u64 = 256;
 const HEADER_BYTES_BASE: u64 = 64 * 1024;
 
 pub(super) fn is_aes_coder(coder: &sevenz_rust2::Coder) -> bool {
-    coder.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256
-}
-
-/// The AES coders of `block` that sevenz-rust2 builds a decoder for, in the
-/// order it builds them: the coder chain from the first pack stream on.
-fn reached_aes_coders(block: &Block) -> Vec<&sevenz_rust2::Coder> {
-    block
-        .ordered_coder_iter()
-        .map(|(_, coder)| coder)
-        .filter(|coder| is_aes_coder(coder))
-        .collect()
-}
-
-/// Whether sevenz-rust2 may build the coders of `block` by walking a coder
-/// graph instead of one chain.
-///
-/// The library does so when the block has more input streams than output
-/// streams, which means more than one pack stream (the pack streams are the
-/// inputs no bind pair consumes, and exactly one output is left unbound). Its
-/// graph walk starts at the main coder, takes the inputs of a multi-input
-/// coder left to right and builds side chains too, in an order that cannot be
-/// read from the public block API, so the derivations of its AES coders are
-/// bounded by their count instead of an order. A block counts as a plain chain
-/// only when it has one pack stream, no BCJ2 coder, and the chain from the
-/// first pack stream reaches every coder exactly once; anything else is
-/// treated as a graph, which can only over-charge.
-pub(super) fn walks_coder_graph(block: &Block, pack_streams: usize) -> bool {
-    let mut reached: Vec<usize> = block.ordered_coder_iter().map(|(index, _)| index).collect();
-    reached.sort_unstable();
-    reached.dedup();
-    pack_streams != 1
-        || reached.len() != block.coders.len()
-        || block
-            .coders
-            .iter()
-            .any(|coder| coder.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_BCJ2)
-}
-
-/// The AES coders of `block` in decode order followed by any AES coder the
-/// chain does not reach, in listed order; for a `graph` block (see
-/// [`walks_coder_graph`]) all of them in listed order. What admission charges.
-pub(super) fn aes_coders_in_decode_order(block: &Block, graph: bool) -> Vec<&sevenz_rust2::Coder> {
-    if graph {
-        return block
-            .coders
-            .iter()
-            .filter(|coder| is_aes_coder(coder))
-            .collect();
-    }
-    let mut ordered = reached_aes_coders(block);
-    let unreached: Vec<_> = block
-        .coders
-        .iter()
-        .filter(|coder| {
-            is_aes_coder(coder) && !ordered.iter().any(|seen| std::ptr::eq(*seen, *coder))
-        })
-        .collect();
-    ordered.extend(unreached);
-    ordered
-}
-
-/// Charges the AES keys of `block` through `charge`, in the order and with the
-/// cache semantics admission and the runtime repeat check both rely on: decode
-/// order with [`KeySource::Block`] for a chain, listed order with
-/// [`KeySource::Uncached`] for a `graph` block. The one statement of the KDF
-/// accounting walk.
-///
-/// # Errors
-///
-/// The first error `charge` returns.
-pub(super) fn charge_block_keys<E>(
-    block: &Block,
-    graph: bool,
-    mut charge: impl FnMut(KeySource<'_>) -> std::result::Result<(), E>,
-) -> std::result::Result<(), E> {
-    for coder in aes_coders_in_decode_order(block, graph) {
-        let properties = coder.properties();
-        charge(if graph {
-            KeySource::Uncached(properties)
-        } else {
-            KeySource::Block(properties)
-        })?;
-    }
-    Ok(())
+    coder.encoder_method_id() == METHOD_AES
 }
 
 fn block_is_encrypted(block: &Block) -> bool {
@@ -697,7 +602,7 @@ pub(crate) fn open_sevenz_header<R: Read + Seek>(
             Ok((parsed, key)) => (parsed, Some(key)),
             Err(HeaderReadFailure::Refused(error)) => return Err(error),
             Err(HeaderReadFailure::Checksum(error)) => {
-                return header_failure(&error, &tap, source, parse_limit, true);
+                return header_failure(&error, &tap, source, parse_limit, limit.kdf_work, true);
             }
         },
     };
@@ -712,13 +617,16 @@ pub(crate) fn open_sevenz_header<R: Read + Seek>(
                     },
                 });
             }
-            Ok(SevenZHeader::check(archive)?.opened_with(
-                credentials.clone(),
-                header_key,
-                limit.kdf_work,
-            ))
+            SevenZHeader::check(archive, credentials.clone(), header_key, limit.kdf_work)
         }
-        Err(error) => header_failure(&error, &tap, source, parse_limit, header_encrypted),
+        Err(error) => header_failure(
+            &error,
+            &tap,
+            source,
+            parse_limit,
+            limit.kdf_work,
+            header_encrypted,
+        ),
     }
 }
 
@@ -799,7 +707,10 @@ fn admit_encrypted_header(
     limit: HeaderLimit,
     key: KeyMode,
 ) -> Result<SevenZSecret> {
-    Ok(KdfRuns::new(limit.kdf_work, true).admit_key(credentials, KeySource::Header(key))?)
+    Ok(
+        KdfRuns::new(KdfBudget::encrypted_header(limit.kdf_work, None))
+            .admit_key(credentials, KeySource::Header(key))?,
+    )
 }
 
 /// The result of a header parse that failed with `error`: a fault the source
@@ -812,6 +723,7 @@ fn header_failure<R: Read + Seek>(
     tap: &SourceTap,
     source: &mut R,
     limit: HeaderCap,
+    kdf_work: NonZeroU64,
     header_encrypted: bool,
 ) -> Result<SevenZHeader> {
     if let Some(fault) = tap.fault() {
@@ -829,7 +741,7 @@ fn header_failure<R: Read + Seek>(
         return Err(common::encrypted_archive_error());
     }
     if is_empty_sevenz_archive(error, source) {
-        return Ok(SevenZHeader::empty());
+        return Ok(SevenZHeader::empty(kdf_work));
     }
     Err(ArchiveError::from(Malformation::SevenZHeaderUnreadable {
         detail: error.to_string().into(),
@@ -853,12 +765,17 @@ fn is_empty_sevenz_archive<R: Read + Seek>(err: &sevenz_rust2::Error, source: &m
         return false;
     }
     let mut magic = [0u8; 6];
-    source.read_exact(&mut magic).is_ok() && magic == SEVENZ_MAGIC
+    source.read_exact(&mut magic).is_ok() && magic == MAGIC
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "encryption")]
+    use crate::formats::sevenz::wire::SIGNATURE_HEADER_LEN;
+    use crate::formats::sevenz::wire::crc32;
+    #[cfg(feature = "encryption")]
+    use crate::formats::sevenz::wire::start_header;
     use std::assert_matches;
     use std::io::Cursor;
 
@@ -874,56 +791,7 @@ mod tests {
     fn header_with_blocks(count: usize) -> SevenZHeader {
         let mut archive = Archive::default();
         archive.blocks = vec![Block::default(); count];
-        SevenZHeader::assume_checked(archive)
-    }
-
-    #[cfg(feature = "encryption")]
-    #[test]
-    fn aes_coders_in_decode_order_follow_the_chain_and_agree_with_writer_output() {
-        use sevenz_rust2::ArchiveEntry;
-        use sevenz_rust2::ArchiveWriter;
-        use sevenz_rust2::EncoderMethod;
-        use sevenz_rust2::encoder_options::AesEncoderOptions;
-
-        let aes = |salt: u8| {
-            let mut options = AesEncoderOptions::new(Password::new("pw"));
-            options.salt = [salt; 16];
-            options.num_cycles_power = 4;
-            options
-        };
-        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
-        writer.set_encrypt_header(false);
-        writer.set_content_methods(vec![
-            aes(1).into(),
-            aes(2).into(),
-            EncoderMethod::COPY.into(),
-        ]);
-        let mut entry = ArchiveEntry::new_file("a");
-        entry.has_stream = true;
-        entry.size = 4;
-        writer
-            .push_archive_entry(entry, Some(Cursor::new(b"data".to_vec())))
-            .unwrap();
-        let bytes = writer.finish().unwrap().into_inner();
-        let header = read_sevenz_header(&mut Cursor::new(bytes), HeaderLimit::UNLIMITED).unwrap();
-        let block = header.block(BlockIndex::first());
-
-        let by_salt = |coders: Vec<&sevenz_rust2::Coder>| {
-            coders
-                .iter()
-                .filter_map(|coder| coder.properties().get(2).copied())
-                .collect::<Vec<_>>()
-        };
-        let listed = by_salt(
-            block
-                .coders
-                .iter()
-                .filter(|coder| coder.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)
-                .collect(),
-        );
-        let decoded = by_salt(aes_coders_in_decode_order(block, false));
-        assert_eq!(listed.len(), 2);
-        assert_eq!(decoded, listed);
+        SevenZHeader::assume_checked(archive, std::num::NonZeroU64::MAX)
     }
 
     #[cfg(feature = "encryption")]
@@ -1026,13 +894,16 @@ mod tests {
             writer.set_content_methods(aes_methods(salt, 6));
             push_file(&mut writer, name);
         }
-        let header = open_with_pw(writer.finish().unwrap().into_inner())
-            .unwrap()
-            .opened_with(
-                credentials_for("pw"),
-                None,
-                NonZeroU64::new(1 << 6).unwrap(),
-            );
+        let limit = HeaderLimit {
+            kdf_work: NonZeroU64::new(1 << 6).unwrap(),
+            ..HeaderLimit::UNLIMITED
+        };
+        let header = open_sevenz_header(
+            &mut Cursor::new(writer.finish().unwrap().into_inner()),
+            limit,
+            &credentials_for("pw"),
+        )
+        .unwrap();
         let decoded = header.decode_archive();
         let blocks: Vec<_> = header.block_indices().collect();
         assert_eq!(blocks.len(), 2);
@@ -1059,7 +930,7 @@ mod tests {
             decoded.block_password(block).unwrap();
         }
 
-        assert!(header.header_encrypted());
+        assert!(header.header_key().is_some());
         assert_eq!(header.files().len(), 2);
         assert_eq!(derivations(), before + 1);
     }
@@ -1072,8 +943,9 @@ mod tests {
         start_flipped[10] ^= 1;
         let mut record_flipped = good;
         record_flipped[28] ^= 1;
-        let start_crc = crc32(&record_flipped[12..32]);
-        record_flipped[8..12].copy_from_slice(&start_crc.to_le_bytes());
+        let start_crc = crc32(&record_flipped[start_header::COVERED]);
+        record_flipped[start_header::START_CRC..start_header::NEXT_OFFSET]
+            .copy_from_slice(&start_crc.to_le_bytes());
 
         for bytes in [start_flipped, record_flipped] {
             let before = derivations();
@@ -1096,21 +968,24 @@ mod tests {
     #[test]
     fn an_encrypted_header_power_between_the_cap_and_raw_key_is_a_cost_refusal() {
         let mut bytes = archive_of(aes_methods(5, 6), true, &["a"]);
-        let record_at =
-            32 + usize::try_from(u64::from_le_bytes(bytes[12..20].try_into().unwrap())).unwrap();
-        let record_len =
-            usize::try_from(u64::from_le_bytes(bytes[20..28].try_into().unwrap())).unwrap();
+        let field = |at: usize| {
+            usize::try_from(u64::from_le_bytes(*bytes[at..at + 8].as_array().unwrap())).unwrap()
+        };
+        let record_at = SIGNATURE_HEADER_LEN + field(start_header::NEXT_OFFSET);
+        let record_len = field(start_header::NEXT_SIZE);
         let id_at = bytes[record_at..]
-            .windows(4)
-            .position(|window| window == [0x06, 0xF1, 0x07, 0x01])
+            .windows(METHOD_AES.len())
+            .position(|window| window == METHOD_AES)
             .unwrap()
             + record_at;
         let power_at = id_at + 5;
         bytes[power_at] = (bytes[power_at] & 0xC0) | 0x1E;
         let record_crc = crc32(&bytes[record_at..record_at + record_len]);
-        bytes[28..32].copy_from_slice(&record_crc.to_le_bytes());
-        let start_crc = crc32(&bytes[12..32]);
-        bytes[8..12].copy_from_slice(&start_crc.to_le_bytes());
+        bytes[start_header::NEXT_CRC..SIGNATURE_HEADER_LEN]
+            .copy_from_slice(&record_crc.to_le_bytes());
+        let start_crc = crc32(&bytes[start_header::COVERED]);
+        bytes[start_header::START_CRC..start_header::NEXT_OFFSET]
+            .copy_from_slice(&start_crc.to_le_bytes());
         let before = derivations();
 
         let refused = open_with_pw(bytes).unwrap_err();
@@ -1128,65 +1003,14 @@ mod tests {
         assert_eq!(derivations(), before);
     }
 
+    /// Admission of AES blocks: one charge per distinct pair, in listed order.
     #[cfg(feature = "encryption")]
-    #[test]
-    fn a_block_the_chain_does_not_cover_is_a_graph_charged_in_full() {
-        use sevenz_rust2::ArchiveEntry;
-        use sevenz_rust2::ArchiveWriter;
-        use sevenz_rust2::EncoderMethod;
-        use sevenz_rust2::encoder_options::AesEncoderOptions;
-
-        let mut options = AesEncoderOptions::new(sevenz_rust2::Password::new("pw"));
-        options.salt = [7; 16];
-        options.num_cycles_power = 10;
-        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
-        writer.set_encrypt_header(false);
-        writer.set_content_methods(vec![options.into(), EncoderMethod::COPY.into()]);
-        let mut entry = ArchiveEntry::new_file("a");
-        entry.has_stream = true;
-        entry.size = 4;
-        writer
-            .push_archive_entry(entry, Some(Cursor::new(b"data".to_vec())))
-            .unwrap();
-        let bytes = writer.finish().unwrap().into_inner();
-        let parsed = read_sevenz_header(&mut Cursor::new(bytes), HeaderLimit::UNLIMITED).unwrap();
-        let chain = parsed.block(BlockIndex::first());
-        let aes = chain
-            .coders
-            .iter()
-            .find(|coder| {
-                coder.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256
-            })
-            .cloned()
-            .unwrap();
-
-        // The writer's block is a plain chain; more than one pack stream is
-        // not.
-        assert!(!walks_coder_graph(chain, 1));
-        assert!(walks_coder_graph(chain, 2));
-        assert!(walks_coder_graph(chain, 0));
-
-        // A block with no pack stream: its coders are on no chain, which is
-        // what a multi-input coder kept off the main path looks like here.
-        let mut off_chain = Block::default();
-        off_chain.coders.push(aes);
-        assert!(walks_coder_graph(&off_chain, 1));
-        assert!(reached_aes_coders(&off_chain).is_empty());
-        assert_eq!(aes_coders_in_decode_order(&off_chain, true).len(), 1);
-
-        let mut archive = Archive::default();
-        archive.blocks = vec![off_chain];
-        let header = SevenZHeader::assume_checked(archive);
-        assert!(header.block_walks_graph(BlockIndex::first()));
-    }
-
-    /// The wiring that decides when a block is charged and recorded as a coder
-    /// graph: admission, the admitted-work replay and the slot mirror.
-    #[cfg(feature = "encryption")]
-    mod graph_wiring {
+    mod admission {
         use super::*;
+        use crate::encryption::kdf::KdfBudget;
         use crate::encryption::kdf::KdfRuns;
         use crate::formats::sevenz::admit::admit_aes_coders;
+        use crate::formats::sevenz::admit::iter_sevenz_refusals;
         use sevenz_rust2::ArchiveEntry;
         use sevenz_rust2::ArchiveWriter;
         use sevenz_rust2::Coder;
@@ -1195,12 +1019,8 @@ mod tests {
         use std::sync::Arc;
 
         const POWER: u8 = 10;
-        const BCJ2: &[u8] = include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/bcj2.7z"
-        ));
 
-        fn writer_block(salt: u8) -> Vec<Coder> {
+        fn aes(salt: u8) -> Coder {
             let mut options = AesEncoderOptions::new(sevenz_rust2::Password::new("pw"));
             options.salt = [salt; 16];
             options.num_cycles_power = POWER;
@@ -1216,13 +1036,11 @@ mod tests {
             let bytes = writer.finish().unwrap().into_inner();
             let header =
                 read_sevenz_header(&mut Cursor::new(bytes), HeaderLimit::UNLIMITED).unwrap();
-            header.block(BlockIndex::first()).coders.clone()
-        }
-
-        fn coder_with(id: &[u8], coders: &[Coder]) -> Coder {
-            coders
+            header
+                .block(BlockIndex::first())
+                .coders
                 .iter()
-                .find(|coder| coder.encoder_method_id() == id)
+                .find(|coder| coder.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)
                 .cloned()
                 .unwrap()
         }
@@ -1233,26 +1051,6 @@ mod tests {
 
         fn second_salt() -> u8 {
             !first_salt()
-        }
-
-        fn aes(salt: u8) -> Coder {
-            coder_with(EncoderMethod::ID_AES256_SHA256, &writer_block(salt))
-        }
-
-        fn bcj2() -> Coder {
-            let header =
-                read_sevenz_header(&mut Cursor::new(BCJ2), HeaderLimit::UNLIMITED).unwrap();
-            let coders: Vec<Coder> = header
-                .archive()
-                .blocks
-                .iter()
-                .flat_map(|block| block.coders.iter().cloned())
-                .collect();
-            coder_with(EncoderMethod::ID_BCJ2, &coders)
-        }
-
-        fn copy() -> Coder {
-            coder_with(EncoderMethod::ID_COPY, &writer_block(1))
         }
 
         fn block_of(coders: Vec<Coder>) -> Block {
@@ -1267,119 +1065,112 @@ mod tests {
             )))
         }
 
-        fn spent_by(block: &Block, graph: bool, runs: &mut KdfRuns) {
-            charge_block_keys(block, graph, |source| runs.admit_source(source)).unwrap();
+        fn runs(rounds: u64) -> KdfRuns {
+            KdfRuns::new(KdfBudget::plain(NonZeroU64::new(rounds).unwrap()))
         }
 
         #[test]
         fn a_block_whose_aes_coders_declare_different_keys_is_refused_at_admission() {
-            let mut runs = KdfRuns::new(NonZeroU64::MAX, false);
+            let mut runs = runs(u64::MAX);
             let mixed = block_of(vec![aes(first_salt()), aes(second_salt())]);
-            let refused = admit_aes_coders(&mixed, &credentials(), &mut runs, false).unwrap_err();
+            let refused = admit_aes_coders(&mixed, &credentials(), &mut runs).unwrap_err();
             assert_matches!(
                 refused.error,
                 ArchiveError::InvalidArchive(Malformation::SevenZUnsupportedCoder)
             );
             let same = block_of(vec![aes(first_salt()), aes(first_salt())]);
-            admit_aes_coders(&same, &credentials(), &mut runs, false).unwrap();
+            admit_aes_coders(&same, &credentials(), &mut runs).unwrap();
         }
 
         #[test]
-        fn admission_charges_a_chain_per_change_and_a_graph_every_coder() {
-            let block = block_of(vec![
-                aes(first_salt()),
-                aes(first_salt()),
-                aes(second_salt()),
-            ]);
+        fn coders_and_blocks_that_share_a_pair_charge_it_once() {
+            let mut runs = runs(u64::MAX);
+            let shared = block_of(vec![aes(first_salt()), aes(first_salt())]);
+            admit_aes_coders(&shared, &credentials(), &mut runs).unwrap();
+            admit_aes_coders(&shared, &credentials(), &mut runs).unwrap();
+            assert_eq!(runs.spent(), 1 << POWER);
+        }
 
-            for graph in [false, true] {
-                let mut visited = 0;
-                charge_block_keys(&block, graph, |source| {
-                    assert_eq!(matches!(source, KeySource::Uncached(_)), graph);
-                    visited += 1;
-                    Ok::<(), !>(())
-                })
-                .unwrap();
-                assert_eq!(visited, 3);
+        #[test]
+        fn alternating_pairs_cost_one_derivation_each() {
+            let mut runs = runs(2 << POWER);
+            let a = block_of(vec![aes(first_salt())]);
+            let b = block_of(vec![aes(second_salt())]);
+            for block in [&a, &b, &a] {
+                admit_aes_coders(block, &credentials(), &mut runs).unwrap();
             }
+            assert_eq!(runs.spent(), 2 << POWER);
+        }
 
-            let mut chain = KdfRuns::new(NonZeroU64::MAX, false);
-            spent_by(&block, false, &mut chain);
-            assert_eq!(chain.spent(), 2 << POWER, "a repeated key is charged once");
+        fn two_coders_one_pair(salt: u8) -> Vec<sevenz_rust2::EncoderConfiguration> {
+            let mut methods = aes_methods(salt, POWER);
+            methods.splice(0..0, aes_methods(salt, POWER).into_iter().take(1));
+            methods
+        }
 
-            let mut graph = KdfRuns::new(NonZeroU64::MAX, false);
-            spent_by(&block, true, &mut graph);
-            assert_eq!(graph.spent(), 3 << POWER, "a graph charges every coder");
+        fn open_under(bytes: Vec<u8>, kdf_work: u64) -> SevenZHeader {
+            let limit = HeaderLimit {
+                kdf_work: NonZeroU64::new(kdf_work).unwrap(),
+                ..HeaderLimit::UNLIMITED
+            };
+            open_sevenz_header(&mut Cursor::new(bytes), limit, &credentials_for("pw")).unwrap()
         }
 
         #[test]
-        fn the_walk_stops_at_the_first_refusal() {
-            let block = block_of(vec![aes(first_salt()), aes(second_salt())]);
-            let mut visited = 0;
-            let result = charge_block_keys(&block, false, |_| {
-                visited += 1;
-                Err("refused")
-            });
-            assert_eq!(result, Err("refused"));
-            assert_eq!(visited, 1);
-        }
+        fn decoding_never_charges_more_than_admission_for_multi_coder_blocks() {
+            let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+            writer.set_encrypt_header(false);
+            for (salt, name) in [(1, "a"), (2, "b"), (1, "c")] {
+                writer.set_content_methods(two_coders_one_pair(salt));
+                push_file(&mut writer, name);
+            }
+            let header = open_under(writer.finish().unwrap().into_inner(), 2 << POWER);
+            let config = crate::SecurityConfig::default();
 
-        /// A multi-input coder, in the shapes the wiring must treat as a graph:
-        /// BCJ2 on one pack stream, and an ordinary coder in a block no chain
-        /// covers.
-        fn graph_blocks() -> Vec<Block> {
-            vec![
-                block_of(vec![bcj2(), aes(first_salt()), aes(first_salt())]),
-                block_of(vec![copy(), aes(first_salt()), aes(first_salt())]),
-            ]
+            assert_eq!(iter_sevenz_refusals(&header, &config).count(), 0);
+            let decoded = header.decode_archive();
+            for block in header.block_indices() {
+                assert!(decoded.block_password(block).is_ok());
+            }
         }
 
         #[test]
-        fn real_blocks_are_classed_by_their_pack_streams() {
-            let bcj2_header =
-                read_sevenz_header(&mut Cursor::new(BCJ2), HeaderLimit::UNLIMITED).unwrap();
-            assert!(bcj2_header.block_walks_graph(BlockIndex::first()));
-            let chain = read_sevenz_header(
-                &mut Cursor::new(include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/tests/fixtures/simple.7z"
-                ))),
-                HeaderLimit::UNLIMITED,
+        fn the_budget_of_a_header_is_plain_or_carries_its_pair() {
+            let limit = NonZeroU64::new(1 << 30).unwrap();
+            let plain = open_under(archive_of(aes_methods(3, POWER), false, &["a"]), 1 << 30);
+            assert!(plain.header_key().is_none());
+            assert_eq!(plain.kdf_budget(), KdfBudget::plain(limit));
+
+            let encrypted = open_under(archive_of(aes_methods(3, POWER), true, &["a"]), 1 << 30);
+            let pair = encrypted.header_key().unwrap().params;
+            assert_eq!(
+                encrypted.kdf_budget(),
+                KdfBudget::encrypted_header(limit, Some(pair))
+            );
+        }
+
+        #[test]
+        fn admission_is_held_to_the_limit_the_header_was_opened_under() {
+            let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+            writer.set_encrypt_header(false);
+            for (salt, name) in [(1, "a"), (2, "b")] {
+                writer.set_content_methods(aes_methods(salt, POWER));
+                push_file(&mut writer, name);
+            }
+            let limit = HeaderLimit {
+                kdf_work: NonZeroU64::new(1 << POWER).unwrap(),
+                ..HeaderLimit::UNLIMITED
+            };
+            let header = open_sevenz_header(
+                &mut Cursor::new(writer.finish().unwrap().into_inner()),
+                limit,
+                &credentials_for("pw"),
             )
             .unwrap();
-            assert!(!chain.block_walks_graph(BlockIndex::first()));
-        }
+            let looser = crate::SecurityConfig::default()
+                .with_max_kdf_work(NonZeroU64::new(1 << 20).unwrap());
 
-        #[test]
-        fn a_graph_block_is_recognised_and_lists_its_aes_coders_in_listed_order() {
-            for block in graph_blocks() {
-                assert!(walks_coder_graph(&block, 1));
-            }
-            let ordered = block_of(vec![bcj2(), aes(first_salt()), aes(second_salt())]);
-            let salts: Vec<u8> = aes_coders_in_decode_order(&ordered, true)
-                .iter()
-                .map(|coder| coder.properties()[2])
-                .collect();
-            assert_eq!(salts, [first_salt(), second_salt()]);
-        }
-
-        #[test]
-        fn admission_charges_every_coder_of_a_graph_block_and_the_next_block_as_a_miss() {
-            for block in graph_blocks() {
-                let mut graph = KdfRuns::new(NonZeroU64::MAX, false);
-                spent_by(&block, true, &mut graph);
-                assert_eq!(graph.spent(), 2 << POWER);
-                spent_by(&block_of(vec![aes(first_salt())]), false, &mut graph);
-                assert_eq!(graph.spent(), 3 << POWER);
-
-                let mut chain = KdfRuns::new(NonZeroU64::MAX, false);
-                spent_by(&block, false, &mut chain);
-                assert_eq!(
-                    chain.spent(),
-                    1 << POWER,
-                    "the flag is what changes the charge"
-                );
-            }
+            assert_eq!(iter_sevenz_refusals(&header, &looser).count(), 1);
         }
     }
 
@@ -1500,16 +1291,6 @@ mod tests {
         Archive::read(&mut Cursor::new(bytes), &Password::empty()).unwrap()
     }
 
-    fn crc32(data: &[u8]) -> u32 {
-        !data.iter().fold(!0u32, |mut crc, &byte| {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
-            }
-            crc
-        })
-    }
-
     /// A plain header that lists one pack stream and no blocks or files.
     fn archive_with_pack_stream_and_no_blocks() -> Vec<u8> {
         let header = [0x01, 0x04, 0x06, 0x00, 0x01, 0x09, 0x01, 0x00, 0x00, 0x00];
@@ -1517,7 +1298,7 @@ mod tests {
         start.extend_from_slice(&0u64.to_le_bytes());
         start.extend_from_slice(&(header.len() as u64).to_le_bytes());
         start.extend_from_slice(&crc32(&header).to_le_bytes());
-        let mut bytes = SEVENZ_MAGIC.to_vec();
+        let mut bytes = MAGIC.to_vec();
         bytes.extend_from_slice(&[0, 4]);
         bytes.extend_from_slice(&crc32(&start).to_le_bytes());
         bytes.extend_from_slice(&start);
@@ -1606,7 +1387,13 @@ mod tests {
 
     #[test]
     fn check_accepts_a_valid_archive() {
-        let header = SevenZHeader::check(parsed(SIMPLE)).unwrap();
+        let header = SevenZHeader::check(
+            parsed(SIMPLE),
+            Credentials::default(),
+            None,
+            NonZeroU64::MAX,
+        )
+        .unwrap();
         assert!(header.block_indices().count() > 0);
         assert!(
             header
@@ -1619,12 +1406,26 @@ mod tests {
 
     #[test]
     fn check_accepts_an_archive_without_blocks() {
-        assert!(SevenZHeader::check(Archive::default()).is_ok());
+        assert!(
+            SevenZHeader::check(
+                Archive::default(),
+                Credentials::default(),
+                None,
+                NonZeroU64::MAX
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn file_block_ignores_an_index_past_the_files() {
-        let header = SevenZHeader::check(parsed(SIMPLE)).unwrap();
+        let header = SevenZHeader::check(
+            parsed(SIMPLE),
+            Credentials::default(),
+            None,
+            NonZeroU64::MAX,
+        )
+        .unwrap();
         assert_eq!(header.file_block(usize::MAX), None);
     }
 

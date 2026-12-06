@@ -21,10 +21,6 @@
 //! single `#[test]` function rather than relying on nextest's usual
 //! process-per-test isolation.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "test sizes are far below the target type's limit"
-)]
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
@@ -32,6 +28,7 @@
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 #[path = "../src/testkit/mod.rs"]
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod testkit;
 
 use exarch_core::ExtractRequest;

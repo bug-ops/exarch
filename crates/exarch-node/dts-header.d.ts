@@ -157,6 +157,7 @@ export interface ExarchNativeError extends Error {
   code: string
   relaxableBy?: undefined
   subCode?: undefined
+  tarRefusal?: undefined
   setting?: undefined
   ioKind?: undefined
   nonUtf8EntryPath?: undefined
@@ -185,6 +186,8 @@ export interface ExarchNativeError extends Error {
 export interface ExarchInvalidArchiveDetail {
   code: 'INVALID_ARCHIVE'
   subCode?: InvalidArchiveSubCode
+  /** On `subCode === 'TAR_AMBIGUITY'` only: why the TAR header was refused. */
+  tarRefusal?: TarRefusal
   /**
    * The path of an `'ENTRY_NAME'` refusal for an entry name that is not valid
    * UTF-8, written injectively: a backslash is `\x5C` and each invalid byte
@@ -211,6 +214,7 @@ export interface ExarchInvalidArchiveDetail {
 export interface ExarchSecurityViolationDetail {
   code: 'SECURITY_VIOLATION'
   subCode: SecurityViolationSubCode
+  tarRefusal?: undefined
   /** On `subCode === 'ENCRYPTED'` only: why the encrypted archive or entry was refused (`'password_required'`, `'wrong_password'`, `'authentication_failed'`, `'wrong_password_or_corrupt'`, `'unusable_password'`, `'weak_encryption_refused'`, `'kdf_cost_exceeded'`); a token newer than this binding reads as a plain string. */
   reason?: 'password_required' | 'wrong_password' | 'authentication_failed' | 'wrong_password_or_corrupt' | 'unusable_password' | 'weak_encryption_refused' | 'kdf_cost_exceeded' | (string & {})
   relaxableBy?: PolicySetting
@@ -236,6 +240,7 @@ export interface ExarchInvalidConfigurationDetail {
   code: 'INVALID_CONFIGURATION'
   setting?: ConfigSetting
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   ioKind?: undefined
   nonUtf8EntryPath?: undefined
@@ -260,6 +265,7 @@ export interface ExarchIoDetail {
   code: 'IO_ERROR'
   ioKind: IoKind
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   nonUtf8EntryPath?: undefined
@@ -284,6 +290,7 @@ export interface ExarchIoDetail {
 export interface ExarchQuotaDetail {
   code: 'QUOTA_EXCEEDED'
   subCode: QuotaSubCode
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined
@@ -305,6 +312,7 @@ export interface ExarchQuotaDetail {
 export interface ExarchZipBombDetail {
   code: 'ZIP_BOMB'
   subCode: ZipBombSubCode
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined
@@ -333,6 +341,7 @@ export interface ExarchSourceNotAccessibleDetail {
   strerror: string
   path: string
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined
@@ -356,6 +365,7 @@ export interface ExarchSourceNotAccessibleDetail {
 export interface ExarchOutputExistsDetail {
   code: 'OUTPUT_EXISTS'
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined
@@ -381,6 +391,7 @@ export interface ExarchSourceNotFoundDetail {
   code: 'SOURCE_NOT_FOUND'
   path: string
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined
@@ -402,6 +413,7 @@ export interface ExarchSourceChangedDetail {
   code: 'SOURCE_CHANGED'
   path: string
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined
@@ -434,6 +446,7 @@ export interface ExarchPlainCodeDetail {
     | 'SOURCE_CHANGED'
   >
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined
@@ -596,6 +609,7 @@ export type ArchiveEntry =
 export interface HeuristicIssueDetail {
   code?: undefined
   subCode?: undefined
+  tarRefusal?: undefined
   relaxableBy?: undefined
   setting?: undefined
   ioKind?: undefined

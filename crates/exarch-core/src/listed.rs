@@ -1215,7 +1215,9 @@ mod tests {
             .with_password(password)
             .for_extraction(&archive, DecodeReuse::default())
             .unwrap();
-        assert!(matches!(listed.kept, Kept::SevenZ(..)));
+        let Kept::SevenZ(..) = &listed.kept else {
+            panic!("listing an encrypted-header 7z must keep the opened archive");
+        };
         extract_into(listed, &dir).unwrap();
 
         assert_eq!(derived() - before, 1);

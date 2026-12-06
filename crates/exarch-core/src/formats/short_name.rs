@@ -707,11 +707,14 @@ mod windows_tests {
             &mut NoopProgress,
         );
 
+        let ArchiveError::PartialExtraction(partial) = result.unwrap_err() else {
+            panic!("the earlier entries were written, so the refusal is a partial extraction");
+        };
         std::assert_matches!(
-            result,
-            Err(ArchiveError::SecurityViolation {
+            partial.cause(),
+            ArchiveError::SecurityViolation {
                 kind: Violation::ShortNameAlias { .. }
-            })
+            }
         );
         assert!(
             temp.path().join("longdirectoryname").join("f").is_file(),

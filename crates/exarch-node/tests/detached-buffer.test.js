@@ -13,12 +13,17 @@ const { tarArchive, tarEntry } = require('./helpers/archives.js');
 
 const ARCHIVE = tarArchive([tarEntry({ name: 'a.txt', data: Buffer.from('alpha') })]);
 
+/** Detaches `buffer` (`ArrayBuffer.prototype.transfer` needs a newer Node than 20). */
+const detach = (buffer) => {
+  structuredClone(buffer, { transfer: [buffer] });
+};
+
 const TRIGGERS = [
   [
     'a getter',
     (buffer) => ({
       get password() {
-        buffer.transfer(ARCHIVE.length);
+        detach(buffer);
         return undefined;
       },
     }),
@@ -30,7 +35,7 @@ const TRIGGERS = [
         {},
         {
           ownKeys() {
-            buffer.transfer(ARCHIVE.length);
+            detach(buffer);
             return [];
           },
         }
@@ -65,7 +70,7 @@ describe('data is read after args is converted', () => {
           () => call(view, makeArgs(buffer)),
           (error) => typeof error.code === 'string'
         );
-        assert.strictEqual(buffer.detached, true);
+        assert.strictEqual(buffer.byteLength, 0);
         assert.strictEqual(view.length, 0);
       });
     }

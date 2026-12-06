@@ -4,6 +4,7 @@
 
 #![cfg(feature = "encryption")]
 
+use std::assert_matches;
 use std::io::Cursor;
 use std::io::Read;
 use std::io::Seek;
@@ -101,17 +102,15 @@ fn rebind_to_a_smaller_kdf_limit_is_refused_in_every_build_profile() {
         panic!("a handle opened under a looser KDF limit was rebound to a stricter one");
     };
 
-    assert!(
-        matches!(
-            error,
-            ArchiveError::SecurityViolation {
-                kind: Violation::Encrypted {
-                    reason: EncryptionRefusal::KdfCostExceeded,
-                    ..
-                },
+    assert_matches!(
+        error,
+        ArchiveError::SecurityViolation {
+            kind: Violation::Encrypted {
+                reason: EncryptionRefusal::KdfCostExceeded,
                 ..
-            }
-        ),
+            },
+            ..
+        },
         "{error:?}"
     );
 }

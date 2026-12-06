@@ -19,7 +19,7 @@ Extended attributes, ACLs and alternate data streams stored in an archive are ne
 
 ## Sparse TAR expansion
 
-`--tar-sparse expand` is the one opt-in that lets an entry be larger than the bytes stored for it. It is bounded by `--max-file-size` and `--max-total-size` only: there is no compression-ratio check on the expansion, and `extract` writes the holes (disk use equals the real size). Listing, verifying and skipping read only the stored bytes. Keep the size limits when the archive is not trusted; raising them raises the disk an extraction may fill.
+`--tar-sparse expand` is the one opt-in that lets an entry be larger than the bytes stored for it. It is bounded by `--max-file-size` and `--max-total-size` only: there is no compression-ratio check on the expansion, and the extracted file may take its full real size on disk (on Linux it is sparse where the file system supports holes). Listing, verifying and skipping read only the stored bytes. Keep the size limits when the archive is not trusted; raising them raises the disk an extraction may fill.
 
 ## Decoder memory (no CLI flag)
 

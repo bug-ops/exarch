@@ -123,6 +123,8 @@ with open("bcj2-small.bin", "wb") as f:
     f.write(b"0123456789abcdef" * 8)
 PY
 7z a -t7z -mf=BCJ2 -ms=off -mhc=off "$FIXTURES_DIR/bcj2.7z" bcj2.bin > /dev/null
+7z a -t7z -mf=BCJ2 -ms=off -mhc=off -pexarch -mhe=off "$FIXTURES_DIR/bcj2-aes.7z" bcj2.bin > /dev/null
+7z a -t7z -mf=BCJ2 -ms=off -mhc=off -pexarch -mhe=on "$FIXTURES_DIR/bcj2-aes-header.7z" bcj2.bin > /dev/null
 7z a -t7z -m0=Copy -ms=off -mhc=off "$TEMP_DIR/copy.7z" bcj2-small.bin > /dev/null
 python3 - "$FIXTURES_DIR/bcj2.7z" "$TEMP_DIR/copy.7z" "$FIXTURES_DIR" <<'PY'
 import struct, sys, zlib
@@ -169,7 +171,7 @@ src, copy, out = sys.argv[1:4]
 patched(src, add_spare_pack_stream, f"{out}/bcj2-spare-pack.7z")
 patched(copy, declare_bcj2_on_a_simple_coder, f"{out}/bcj2-simple-coder.7z")
 PY
-echo "✓ Created bcj2.7z, bcj2-spare-pack.7z and bcj2-simple-coder.7z"
+echo "✓ Created bcj2.7z, bcj2-aes.7z, bcj2-aes-header.7z, bcj2-spare-pack.7z and bcj2-simple-coder.7z"
 
 # 11. lzma2-mt.7z - LZMA2 written by 4 threads with 64 KiB independent runs,
 # the shape the parallel decoder splits. Seeds the 7z fuzz target too.

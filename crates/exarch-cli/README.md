@@ -151,7 +151,7 @@ exarch extract --atomic --force archive.tar.gz /var/www/current
 | `--allow-hardlinks` | false | Allow hardlinks (within extraction directory) |
 | `--allow-solid-archives` | false | Allow solid 7z archives (multiple files compressed as one block) |
 | `--zip-consistency` | enforce | `enforce` rejects ZIP archives whose local and central headers disagree, that repeat a name, overlap entries or hide records; `ignore` keeps the central directory interpretation (also accepted by `list` and `verify`) |
-| `--tar-sparse` | refuse | `refuse` rejects old GNU sparse TAR entries; `expand` reads one as a regular file of its real size, holes written as zeros (the file takes its full size on disk), when `bsdtar`, Python `tarfile` and the `tar` crate read its map the same way. The real size counts against `--max-file-size` and `--max-total-size` and against nothing else, because a TAR entry has no compressed size to take a ratio against. Other maps, a PAX `size` record on a sparse entry and PAX sparse forms stay refused. Also accepted by `list` and `verify` |
+| `--tar-sparse` | refuse | `refuse` rejects old GNU sparse TAR entries; `expand` reads one as a regular file of its real size, holes read as zeros (the file is sparse on Linux where the file system supports holes, and takes its full real size on disk elsewhere), when `bsdtar`, Python `tarfile` and the `tar` crate read its map the same way. The real size counts against `--max-file-size` and `--max-total-size` and against nothing else, because a TAR entry has no compressed size to take a ratio against. Other maps, a PAX `size` record on a sparse entry and PAX sparse forms stay refused. Also accepted by `list` and `verify` |
 | `--parallel-decode-memory` | 128M | Memory for decoding independent LZMA2 runs of a 7z block ahead on worker threads (K/M/G/T suffixes), or `off` to decode on one thread (also accepted by `verify`). A stock 7-Zip archive has 64 MiB runs and needs about 100 MiB per extra concurrent run; archives with small runs need far less |
 | `--decode-reuse` | memory | Where ZIP structure-check output is kept so compressed entries are not decoded twice: `off`, `memory` (up to 256 MiB) or `temp-file` (up to 256 MiB in an unnamed temporary file). No effect with `--zip-consistency ignore` |
 | `--allow-world-writable` | false | Allow world-writable files in extracted archives; the umask (022 by default) removes the bit again unless `--preserve-permissions` is set |
@@ -425,6 +425,8 @@ A failed operation prints an error envelope. For a `SecurityViolation` that a `S
   }
 }
 ```
+
+When an error has `sub_code` `TAR_AMBIGUITY` (a TAR header that tools read differently), `error.tar_refusal` says why the header was refused: `MALFORMED`, `AMBIGUOUS`, `UNSUPPORTED`, `METADATA_LIMIT` or `SPARSE_OPT_IN`. The field is absent for every other error, and the Python and Node bindings report the same values. A `verify` issue that is a refusal carries it next to `sub_code`.
 
 > [!TIP]
 > Use JSON output with `jq` for scripting: `exarch extract --json archive.tar.gz | jq '.data.files_extracted'`

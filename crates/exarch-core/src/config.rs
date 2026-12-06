@@ -446,10 +446,10 @@ closed_enum! {
     /// Under `Expand` the real size counts against `max_file_size` and
     /// `max_total_size`, and against nothing else: a TAR entry carries no
     /// compressed size, so there is no compression-ratio check on the
-    /// expansion. Extraction writes the zero-filled holes, so the file takes
-    /// its full real size on disk. Listing, verifying and skipping an entry
-    /// read only its archived bytes, so their cost follows the archive and not
-    /// the holes.
+    /// expansion. The file is sparse on Linux where the file system supports
+    /// holes and takes its full real size on disk elsewhere. Listing,
+    /// verifying and skipping an entry read only its archived bytes, so their
+    /// cost follows the archive and not the holes.
     ///
     /// # Examples
     ///

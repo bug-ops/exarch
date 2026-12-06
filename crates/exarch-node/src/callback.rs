@@ -27,6 +27,9 @@ use tokio::runtime::Handle;
 use crate::CoreResult;
 use crate::abort::AbortBinding;
 use crate::abort::Aborted;
+use crate::call_args::Deferred;
+use crate::call_args::NoArg;
+use crate::call_args::StrictArgs;
 use crate::config::SecurityConfig;
 use crate::config::SinkOptions;
 use crate::error::Failure;
@@ -272,21 +275,28 @@ pub struct CallbackSyncCallArgs {
 ///   if (entry.kind === 'file') sizes.set(entry.path, entry.data.length);
 /// });
 /// ```
-#[napi]
+#[napi(
+    ts_args_type = "data: Uint8Array | AsyncIterable<Uint8Array>, onEntry: (entry: MemoryEntry) => void | Promise<void>, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, args?: CallbackCallArgs | undefined | null"
+)]
 pub fn extract_archive_to_callback<'env>(
     env: &'env Env,
-    #[napi(ts_arg_type = "Uint8Array | AsyncIterable<Uint8Array>")] data: ArchiveSource,
-    #[napi(ts_arg_type = "(entry: MemoryEntry) => void | Promise<void>")] on_entry: EntryCallback,
+    data: ArchiveSource,
+    on_entry: EntryCallback,
     config: Option<&SecurityConfig>,
     options: Option<&SinkOptions>,
-    args: Option<CallbackCallArgs>,
+    args: StrictArgs<'env, CallbackCallArgs>,
+    _extra1: NoArg,
+    _extra2: NoArg,
+    _extra3: NoArg,
+    _extra4: NoArg,
+    _extra5: NoArg,
 ) -> Result<PromiseRaw<'env, ExtractionReport>> {
     let CallbackCallArgs {
         path_model,
         format,
         signal,
         password,
-    } = args.unwrap_or_default();
+    } = args.convert()?.unwrap_or_default();
     let password = password_of(password)?;
     let job = CallbackJob::new(config, options, path_model, format, password);
     let EntryCallback(tsfn) = on_entry;
@@ -341,34 +351,39 @@ pub fn extract_archive_to_callback<'env>(
 /// const names = [];
 /// extractArchiveToCallbackSync(fs.readFileSync('a.zip'), (entry) => names.push(entry.path));
 /// ```
-#[napi]
+#[napi(
+    ts_args_type = "data: Uint8Array, onEntry: (entry: MemoryEntry) => void, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, args?: CallbackSyncCallArgs | undefined | null"
+)]
 pub fn extract_archive_to_callback_sync<'env>(
     env: Env,
-    data: Uint8Array,
-    #[napi(ts_arg_type = "(entry: MemoryEntry) => void")] on_entry: Function<
-        'env,
-        MemoryEntry,
-        Unknown<'env>,
-    >,
+    data: Deferred<'env, Uint8Array>,
+    on_entry: Function<'env, MemoryEntry, Unknown<'env>>,
     config: Option<&SecurityConfig>,
     options: Option<&SinkOptions>,
-    args: Option<CallbackSyncCallArgs>,
+    args: StrictArgs<'env, CallbackSyncCallArgs>,
+    _extra1: NoArg,
+    _extra2: NoArg,
+    _extra3: NoArg,
+    _extra4: NoArg,
+    _extra5: NoArg,
 ) -> Result<ExtractionReport> {
     let CallbackSyncCallArgs {
         path_model,
         format,
         password,
-    } = args.unwrap_or_default();
+    } = args.convert()?.unwrap_or_default();
     let password = password_of(password)?;
     let job = CallbackJob::new(config, options, path_model, format, password);
     let factory: Function<'_, Unknown<'_>, Function<'_, MemoryEntry, Unknown<'_>>> =
         env.run_script(WRAP_ENTRY_CALLBACK_SYNC_JS)?;
     let wrapped = factory.call(on_entry.to_unknown())?;
 
+    // Copied: `onEntry` runs JS while the archive is parsed. Converted after
+    // `args`, so the copy reflects the buffer once that conversion finished.
+    let data = data.resolve()?.to_vec();
+
     run_sync(env, "archive extraction to a callback", || {
-        // Copied: `onEntry` runs JS while the archive is parsed, and JS can
-        // mutate or detach the caller's buffer under a borrowed slice.
-        job.run(data.to_vec(), |entry| {
+        job.run(data, |entry| {
             let outcome = wrapped
                 .call(entry)
                 .map_err(|source| ProgressCallbackError::EntryCallback { source })?;

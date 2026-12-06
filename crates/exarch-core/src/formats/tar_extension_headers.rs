@@ -19,6 +19,9 @@
 mod sparse;
 mod window;
 
+pub(crate) use sparse::Segment;
+pub(crate) use sparse::SparseMap;
+
 use window::WindowWalk;
 
 use std::collections::HashSet;
@@ -113,7 +116,7 @@ pub(crate) enum SkipPlan {
 }
 
 /// What [`check_entry_headers`] learned about an entry besides refusing it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CheckedHeaders {
     /// The kind of this entry, to pass as `preceding` for the next one.
     pub(crate) preceding: PrecedingEntry,
@@ -122,6 +125,8 @@ pub(crate) struct CheckedHeaders {
     pub(crate) mtime: Option<SystemTime>,
     /// How to pass the entry's data when nobody reads it.
     pub(crate) skip: SkipPlan,
+    /// The layout of an accepted GNU sparse entry.
+    pub(crate) sparse: Option<SparseMap>,
 }
 
 /// Reads a PAX `mtime` value, `-?digits(.digits)?`, as a time. The fraction is
@@ -542,7 +547,12 @@ pub(crate) fn check_entry_headers<R: Read>(
         sparse,
     );
     let mtime = check_parsed_headers(entry, metadata_limit, sparse, &walk)?;
-    walk.outcome?;
+    let WindowWalk {
+        outcome,
+        sparse_map,
+        ..
+    } = walk;
+    outcome?;
     let preceding = if entry.header().entry_type() == EntryType::XGlobalHeader {
         PrecedingEntry::GlobalPax
     } else {
@@ -553,6 +563,7 @@ pub(crate) fn check_entry_headers<R: Read>(
         preceding,
         mtime,
         skip,
+        sparse: sparse_map,
     })
 }
 

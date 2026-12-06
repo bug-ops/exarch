@@ -54,8 +54,8 @@ pub fn write_tar(path: &Path, members: &[Member<'_>]) {
     builder.finish().expect("finish archive");
 }
 
-/// Runs `exarch <command> --json <flags> <archive> <out>` and returns the
-/// parsed stdout, asserting the exit code.
+/// Runs `exarch <command> --json <flags> <archive> [<out>]` and returns the
+/// parsed stdout, asserting the exit code. Only `extract` takes `out`.
 pub fn run_json(
     command: &str,
     archive: &Path,
@@ -63,16 +63,12 @@ pub fn run_json(
     flags: &[&str],
     code: i32,
 ) -> serde_json::Value {
-    let stdout = cargo_bin_cmd!("exarch")
-        .args([command, "--json"])
-        .args(flags)
-        .arg(archive)
-        .arg(out)
-        .assert()
-        .code(code)
-        .get_output()
-        .stdout
-        .clone();
+    let mut cmd = cargo_bin_cmd!("exarch");
+    cmd.args([command, "--json"]).args(flags).arg(archive);
+    if command == "extract" {
+        cmd.arg(out);
+    }
+    let stdout = cmd.assert().code(code).get_output().stdout.clone();
     serde_json::from_slice(&stdout).expect("valid JSON")
 }
 

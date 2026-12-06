@@ -124,13 +124,14 @@ mirror_from_core!(
 ///
 /// `refuse` (the default, also for `SecurityConfig.permissive()`) rejects every
 /// GNU sparse entry. `expand` reads one as a regular file of its real size,
-/// holes written as zeros, when `bsdtar`, Python `tarfile` and the `tar` crate
+/// holes read as zeros, when `bsdtar`, Python `tarfile` and the `tar` crate
 /// read its map the same way; other maps, a PAX `size` record on a sparse
 /// entry and the PAX sparse forms stay refused. The real size counts against
 /// `maxFileSize` and `maxTotalSize` and against nothing else, because a TAR
-/// entry has no compressed size to take a ratio against, and the file takes
-/// its full size on disk. Listing, verifying and skipping an entry read only
-/// its archived bytes.
+/// entry has no compressed size to take a ratio against. The file is sparse
+/// on Linux where the file system supports holes and takes its full real size
+/// on disk elsewhere. Listing, verifying and skipping an entry read only its
+/// archived bytes.
 // Values must equal `exarch_core::TarSparsePolicy::as_str`.
 #[napi(string_enum)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

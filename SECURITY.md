@@ -62,7 +62,7 @@ Extraction applies the permission policy in every format (TAR, ZIP and 7z):
 
 ### Format-Specific Refusals
 
-- **TAR sparse entries**: old GNU sparse entries are refused by default. `--tar-sparse expand` (`tar_sparse` in the Python and Node options, `TarSparsePolicy` in Rust) extracts one as a regular file of its real size, holes written as zeros, and counts the real size against the size limits. A sparse map that TAR readers parse differently stays refused, and PAX sparse records (`GNU.sparse.*`, `SUN.holesdata`) are always refused
+- **TAR sparse entries**: old GNU sparse entries are refused by default. `--tar-sparse expand` (`tar_sparse` in the Python and Node options, `TarSparsePolicy` in Rust) extracts one as a regular file of its real size (sparse on Linux where the file system supports holes, full size on disk elsewhere), and counts the real size against the size limits. A sparse map that TAR readers parse differently stays refused, and PAX sparse records (`GNU.sparse.*`, `SUN.holesdata`) are always refused
 - **Encrypted ZIP and 7z**: key derivations are charged against a work budget per operation, and a refusal stays in force for the rest of the operation. Each operation derives its own keys, so concurrent operations neither share nor evict keys
 - **7z AES coders**: a block whose AES coders declare different key parameters, and an encrypted header with several AES coders, are refused; 7-Zip does not write either
 

@@ -171,6 +171,7 @@ use super::bounded_read::read_prefix;
 use super::source_fault::TapSource;
 use super::tar_extension_headers::PrecedingEntry;
 use super::tar_extension_headers::SkipPlan;
+use super::tar_extension_headers::SparseMap;
 use super::tar_extension_headers::check_entry_headers;
 use super::tar_extension_headers::check_trailing_headers;
 use crate::Limit;
@@ -855,6 +856,8 @@ pub(crate) struct TarEntryGuard<'a, 's, R: Read> {
     skip_marked: bool,
     /// How the entry's data is passed when nobody reads it; set by `check`.
     skip: SkipPlan,
+    /// The layout of an accepted sparse entry; set by `check`.
+    sparse: Option<SparseMap>,
     _borrow: PhantomData<&'s mut ()>,
 }
 
@@ -980,6 +983,7 @@ impl<'a, 's, R: Read> TarEntryGuard<'a, 's, R> {
             Ok(headers) => {
                 self.budget.set_preceding(headers.preceding);
                 self.skip = headers.skip;
+                self.sparse = headers.sparse;
                 Ok(CheckedTarEntry(self, headers.mtime))
             }
             Err(e) => {
@@ -987,6 +991,18 @@ impl<'a, 's, R: Read> TarEntryGuard<'a, 's, R> {
                 Err(self.budget.prefer_fault(e))
             }
         }
+    }
+}
+
+/// A view of how many archive bytes have been read so far, for a reader of
+/// entry data to check that its reads consumed what it expected.
+#[derive(Clone)]
+pub(crate) struct ReadMeter(TarReadBudget);
+
+impl ReadMeter {
+    /// Total bytes read from the underlying reader so far.
+    pub(crate) fn total(&self) -> u64 {
+        self.0.total_read()
     }
 }
 
@@ -1072,6 +1088,14 @@ impl<R: Read> CheckedTarEntry<'_, '_, R> {
     /// How the entry's data is passed when nobody reads it.
     pub(crate) fn skip_plan(&self) -> SkipPlan {
         self.0.skip
+    }
+
+    /// Takes the layout of an accepted sparse entry, with the meter of the
+    /// archive bytes its reads consume. `None` for any other entry, and after
+    /// the first call.
+    pub(crate) fn take_sparse(&mut self) -> Option<(SparseMap, ReadMeter)> {
+        let map = self.0.sparse.take()?;
+        Some((map, ReadMeter(self.0.budget.clone())))
     }
 
     /// Suppresses the bounded drain on drop; see [`TarEntryGuard::abandon`].
@@ -1334,6 +1358,7 @@ impl<'a, R: Read> BudgetedEntries<'a, R> {
                 abandoned: false,
                 skip_marked: false,
                 skip: SkipPlan::Drain,
+                sparse: None,
                 _borrow: PhantomData,
             })),
         }

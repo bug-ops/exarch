@@ -59,6 +59,8 @@ use super::output_root::OutputRoot;
 use super::pinned_dir::PinnedRoot;
 use super::pinned_dir::TempFileGuard;
 use super::source_fault::ReadFaults;
+use super::tar::sparse_expand::SparseExpand;
+use super::tar::sparse_expand::WRITES_SPARSE;
 
 /// The per-run counters a target updates while it writes.
 pub(crate) struct Tally<'a> {
@@ -229,6 +231,20 @@ pub(crate) trait ExtractTarget {
         admitted: Self::AdmittedFile,
         tally: &mut Tally<'_>,
     ) -> Result<()>;
+
+    /// Streams an admitted sparse TAR entry, whose map the header check
+    /// accepted. The default reads it dense, every hole as zeros through
+    /// [`Self::file`]; a target that can leave the holes unwritten overrides
+    /// it.
+    fn file_sparse<R: Read>(
+        &mut self,
+        expand: SparseExpand<'_, R>,
+        faults: ReadFaults<'_>,
+        admitted: Self::AdmittedFile,
+        tally: &mut Tally<'_>,
+    ) -> Result<()> {
+        self.file(expand.into_dense(), faults, admitted, tally)
+    }
 
     /// Writes an admitted file from output the ZIP census kept, which was
     /// checked against the entry's length and CRC-32. The default streams it
@@ -512,22 +528,23 @@ impl ExtractTarget for HostTarget<'_> {
         admitted: ValidatedFile<HostParent>,
         tally: &mut Tally<'_>,
     ) -> Result<()> {
-        let (path, permit, mode) = admitted.into_parts();
-        common::extract_file_with_permit(
-            reader,
-            faults,
-            &path,
-            &self.root,
-            tally.report,
-            self.dirs,
-            tally.options,
-            common::FileWrite {
-                copy_buffer: &mut self.copy_buffer,
-                permit,
-                mode,
-                progress: tally.progress,
-            },
-        )
+        self.write_file(reader, faults, admitted, tally)
+    }
+
+    /// Writes only the segments of the entry where [`WRITES_SPARSE`] says
+    /// holes stay holes; elsewhere it reads the entry dense.
+    fn file_sparse<R: Read>(
+        &mut self,
+        expand: SparseExpand<'_, R>,
+        faults: ReadFaults<'_>,
+        admitted: ValidatedFile<HostParent>,
+        tally: &mut Tally<'_>,
+    ) -> Result<()> {
+        if WRITES_SPARSE {
+            self.write_file(expand, faults, admitted, tally)
+        } else {
+            self.write_file(expand.into_dense(), faults, admitted, tally)
+        }
     }
 
     fn symlink(&mut self, symlink: &SafeSymlink<HostParent>, tally: &mut Tally<'_>) -> Result<()> {
@@ -676,6 +693,32 @@ impl ExtractTarget for HostTarget<'_> {
 }
 
 impl HostTarget<'_> {
+    /// Creates the admitted file and fills it from `source`.
+    fn write_file<C: common::CopyStep>(
+        &mut self,
+        source: C,
+        faults: ReadFaults<'_>,
+        admitted: ValidatedFile<HostParent>,
+        tally: &mut Tally<'_>,
+    ) -> Result<()> {
+        let (path, permit, mode) = admitted.into_parts();
+        common::extract_file_with_permit(
+            source,
+            faults,
+            &path,
+            &self.root,
+            tally.report,
+            self.dirs,
+            tally.options,
+            common::FileWrite {
+                copy_buffer: &mut self.copy_buffer,
+                permit,
+                mode,
+                progress: tally.progress,
+            },
+        )
+    }
+
     /// Opens the content source of a hardlink and returns it with its `fstat`
     /// size and permission bits.
     fn open_hardlink_target(

@@ -354,13 +354,15 @@ class SecurityConfig:
         Sets how old GNU sparse (``S``) TAR entries are handled.
 
         ``"refuse"`` (the default, also for ``permissive()``) rejects every GNU sparse
-        entry. ``"expand"`` reads one as a regular file of its real size, holes written
+        entry. ``"expand"`` reads one as a regular file of its real size, holes read
         as zeros, when ``bsdtar``, Python ``tarfile`` and the ``tar`` crate read its map
         the same way; other maps, a PAX ``size`` record on a sparse entry and the PAX
         sparse forms stay refused. The real size counts against ``max_file_size`` and
         ``max_total_size`` and against nothing else, because a TAR entry has no
-        compressed size to take a ratio against, and the file takes its full size on
-        disk. Listing, verifying and skipping an entry read only its archived bytes.
+        compressed size to take a ratio against. The file is sparse on Linux where
+        the file system supports holes and takes its full real size on disk
+        elsewhere. Listing, verifying and skipping an entry read only its archived
+        bytes.
         Raises ``ValueError`` for any other string.
         """
         ...

@@ -63,6 +63,7 @@ use crate::formats::pinned_dir::TempLeaf;
 use crate::formats::pinned_dir::VettedDir;
 use crate::formats::short_name;
 use crate::formats::source_fault::ReadFaults;
+use crate::formats::tar::sparse_expand::SparseExpand;
 use crate::mark::MarkRun;
 #[cfg(unix)]
 use crate::security::fs_view::LinkKind;
@@ -357,11 +358,12 @@ pub(crate) fn check_entry_name_limits(
 ///
 /// # Type Parameters
 ///
-/// - `R`: Reader type that implements `Read`
+/// - `C`: The [`CopyStep`] that moves the entry's bytes into the file: a `&mut`
+///   reader to stream it, or a sparse entry to write its segments
 ///
 /// # Arguments
 ///
-/// * `reader` - Source data stream
+/// * `source` - Source of the entry's bytes
 /// * `safe_path` - Validated destination-relative path
 /// * `root` - Destination directory, pinned by an open handle
 /// * `report` - Extraction statistics (updated)
@@ -387,8 +389,8 @@ pub(crate) fn check_entry_name_limits(
     reason = "the write context is bundled in FileWrite; the rest is the entry's location and run state"
 )]
 #[inline]
-pub(crate) fn extract_file_with_permit<R: Read, P: ParentCheck>(
-    reader: &mut R,
+pub(crate) fn extract_file_with_permit<C: CopyStep, P: ParentCheck>(
+    source: C,
     faults: ReadFaults<'_>,
     safe_path: &SafePath<P>,
     root: &PinnedRoot,
@@ -438,7 +440,7 @@ pub(crate) fn extract_file_with_permit<R: Read, P: ParentCheck>(
     // Removes the partial file when the copy aborts (forged `expected_size`);
     // `written_at` never holds a pre-existing entry, so nothing else is lost.
     let guard = written_at.guard(&parent, leaf);
-    let bytes_written = copy_and_finish_file(reader, output_file, faults, copy)?;
+    let bytes_written = source.copy_and_finish(output_file, faults, copy)?;
     let replaced = matches!(written_at, WrittenAt::Temp(..));
     commit_output(&parent, written_at, leaf, safe_path.as_path())?;
     if replaced {
@@ -604,6 +606,47 @@ pub(crate) fn seal_output(
 /// write syscalls.
 const FILE_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 
+/// The one step of [`extract_file_with_permit`] that depends on where the
+/// entry's bytes come from: moving them into the created file and sealing it.
+///
+/// A `&mut` reader streams its bytes ([`copy_and_finish_file`]). Everything
+/// around the step (the open, the cleanup guard, the commit and the
+/// bookkeeping) is shared, so the same size, mode and replacement rules hold
+/// whatever the source.
+pub(crate) trait CopyStep {
+    /// Writes the entry into `file` under the quota permit of `copy`, seals
+    /// the file and closes it, and returns the bytes written.
+    ///
+    /// # Errors
+    ///
+    /// The classified error of the read, the write, the size enforcement, a
+    /// cancellation or the seal.
+    fn copy_and_finish(self, file: File, faults: ReadFaults<'_>, copy: FileCopy<'_>)
+    -> Result<u64>;
+}
+
+impl<R: Read + ?Sized> CopyStep for &mut R {
+    fn copy_and_finish(
+        self,
+        file: File,
+        faults: ReadFaults<'_>,
+        copy: FileCopy<'_>,
+    ) -> Result<u64> {
+        copy_and_finish_file(self, file, faults, copy)
+    }
+}
+
+impl<R: Read> CopyStep for SparseExpand<'_, R> {
+    fn copy_and_finish(
+        self,
+        file: File,
+        faults: ReadFaults<'_>,
+        copy: FileCopy<'_>,
+    ) -> Result<u64> {
+        copy_sparse_and_finish_file(self, file, faults, copy)
+    }
+}
+
 /// Streams `reader` into `file` through a [`FILE_WRITE_BUFFER_BYTES`]-byte
 /// buffer, enforces the permit's size, classifies read faults, flushes, seals
 /// the file (download-origin mark then pending mode), and closes `file` before
@@ -649,6 +692,49 @@ pub(crate) fn copy_and_finish_file<R: Read + ?Sized>(
     writer.flush()?;
     drop(finish_written(writer, pending, marking)?);
     Ok(bytes_written)
+}
+
+/// Writes the segments of a sparse entry at their offsets into `file`, so a
+/// file system that keeps holes stores only the archived bytes, then seals and
+/// closes it.
+///
+/// The expanded size must equal the size the quota permit reserved, as for a
+/// streamed entry; the permit's size is the entry's real size, so a mismatch is
+/// a forged or inconsistent header and is refused before any byte is written.
+///
+/// # Errors
+///
+/// As [`copy_and_finish_file`]; a mismatch with the permit's size is
+/// classified like a stream that overruns or falls short of it.
+fn copy_sparse_and_finish_file<R: Read>(
+    expand: SparseExpand<'_, R>,
+    mut file: File,
+    faults: ReadFaults<'_>,
+    copy: FileCopy<'_>,
+) -> Result<u64> {
+    let FileCopy {
+        copy_buffer,
+        permit,
+        pending,
+        marking,
+        progress,
+    } = copy;
+    let declared = permit.into_admitted().get();
+    let real = expand.real_size();
+    match real.cmp(&declared) {
+        std::cmp::Ordering::Greater => return Err(faults.classify(CopyError::Overrun { declared })),
+        std::cmp::Ordering::Less => {
+            return Err(faults.classify(CopyError::Short {
+                declared,
+                actual: real,
+            }));
+        }
+        std::cmp::Ordering::Equal => {}
+    }
+    let written = expand.expand_into(&mut file, copy_buffer.as_mut_slice(), progress, faults)?;
+    seal_output(&file, pending, marking)?;
+    drop(file);
+    Ok(written)
 }
 
 /// What a file write consumes besides the entry's bytes and location: the

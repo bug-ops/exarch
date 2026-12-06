@@ -448,7 +448,7 @@ fn extract_kept(
             return extract_reopened(zip, &source, archive, output_dir, config, options, progress);
         }
         Kept::SevenZ(sevenz, source) => {
-            let sevenz = (*sevenz).rebind(config);
+            let sevenz = (*sevenz).rebind(config, credentials)?;
             return extract_reopened(
                 sevenz, &source, archive, output_dir, config, options, progress,
             );

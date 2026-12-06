@@ -137,6 +137,11 @@ jobs:
           set -euo pipefail
           git ls-files -z '*.rs' | xargs -0 perl -0777 -ne 'while (/(?<![A-Za-z_])assert!\(\s*matches!\(/g) { print "$ARGV\n"; $f = 1 } END { exit($f ? 1 : 0) }'
 
+      - name: Reject allow attributes in favour of expect with a reason
+        run: |
+          set -euo pipefail
+          git ls-files -z 'crates/*.rs' 'fuzz/*.rs' | xargs -0 perl -0777 -ne 'while (/#!?\[[^\]]*?(?<![A-Za-z_])allow\s*\(/g) { $l = 1 + substr($_, 0, $-[0]) =~ tr/\n//; print "$ARGV:$l: allow attribute (use expect with reason)\n"; $f = 1 } END { exit($f ? 1 : 0) }'
+
   clippy:
     name: Clippy (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

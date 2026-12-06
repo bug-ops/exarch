@@ -606,7 +606,7 @@ impl ZipPolicyArgs {
 #[derive(clap::Args, Clone, Copy)]
 pub struct TarSparseArgs {
     /// How to treat old GNU sparse TAR entries. `expand` reads one as a
-    /// regular file of its real size, holes written as zeros, when every TAR
+    /// regular file of its real size, holes read as zeros, when every TAR
     /// reader reads its map the same way; the real size counts against the
     /// size limits and nothing else
     #[arg(long, value_enum, default_value_t = TarSparseArg::Refuse)]

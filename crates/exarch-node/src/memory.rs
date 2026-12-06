@@ -25,6 +25,9 @@ use crate::ProgressArgs;
 use crate::ProgressCallback;
 use crate::ProgressDispatch;
 use crate::abort::AbortBinding;
+use crate::call_args::Deferred;
+use crate::call_args::NoArg;
+use crate::call_args::StrictArgs;
 use crate::config::CreationConfig;
 use crate::config::SecurityConfig;
 use crate::config::SinkOptions;
@@ -441,13 +444,20 @@ pub struct MemoryProgressSyncCallArgs {
 ///   { progress: (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`) },
 /// );
 /// ```
-#[napi]
+#[napi(
+    ts_args_type = "data: Uint8Array | AsyncIterable<Uint8Array>, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, args?: MemoryProgressCallArgs | undefined | null"
+)]
 pub fn extract_archive_to_memory_with_progress<'env>(
     env: &'env Env,
-    #[napi(ts_arg_type = "Uint8Array | AsyncIterable<Uint8Array>")] data: ArchiveSource,
+    data: ArchiveSource,
     config: Option<&SecurityConfig>,
     options: Option<&SinkOptions>,
-    args: Option<MemoryProgressCallArgs>,
+    args: StrictArgs<'env, MemoryProgressCallArgs>,
+    _extra1: NoArg,
+    _extra2: NoArg,
+    _extra3: NoArg,
+    _extra4: NoArg,
+    _extra5: NoArg,
 ) -> Result<PromiseRaw<'env, MemoryExtraction>> {
     let MemoryProgressCallArgs {
         max_bytes,
@@ -456,7 +466,7 @@ pub fn extract_archive_to_memory_with_progress<'env>(
         progress,
         signal,
         password,
-    } = args.unwrap_or_default();
+    } = args.convert()?.unwrap_or_default();
     let password = password_of(password)?;
     let (data, detach) = AbortableSource::bind(data, signal);
     let job = MemoryJob::new(
@@ -622,13 +632,20 @@ pub fn create_archive_to_bytes_sync(
 /// ```javascript
 /// const { entries } = await extractArchiveToMemory(fs.readFileSync('a.tar.gz'));
 /// ```
-#[napi]
+#[napi(
+    ts_args_type = "data: Uint8Array | AsyncIterable<Uint8Array>, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, args?: MemoryCallArgs | undefined | null"
+)]
 pub fn extract_archive_to_memory<'env>(
     env: &'env Env,
-    #[napi(ts_arg_type = "Uint8Array | AsyncIterable<Uint8Array>")] data: ArchiveSource,
+    data: ArchiveSource,
     config: Option<&SecurityConfig>,
     options: Option<&SinkOptions>,
-    args: Option<MemoryCallArgs>,
+    args: StrictArgs<'env, MemoryCallArgs>,
+    _extra1: NoArg,
+    _extra2: NoArg,
+    _extra3: NoArg,
+    _extra4: NoArg,
+    _extra5: NoArg,
 ) -> Result<PromiseRaw<'env, MemoryExtraction>> {
     let MemoryCallArgs {
         max_bytes,
@@ -636,7 +653,7 @@ pub fn extract_archive_to_memory<'env>(
         format,
         signal,
         password,
-    } = args.unwrap_or_default();
+    } = args.convert()?.unwrap_or_default();
     let password = password_of(password)?;
     let (data, detach) = AbortableSource::bind(data, signal);
     let job = MemoryJob::new(
@@ -677,21 +694,29 @@ pub fn extract_archive_to_memory<'env>(
 /// ```javascript
 /// const { entries } = extractArchiveToMemorySync(fs.readFileSync('a.zip'));
 /// ```
-#[napi]
+#[napi(
+    ts_args_type = "data: Uint8Array, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, args?: MemorySyncCallArgs | undefined | null"
+)]
 pub fn extract_archive_to_memory_sync(
     env: Env,
-    data: Uint8Array,
+    data: Deferred<'_, Uint8Array>,
     config: Option<&SecurityConfig>,
     options: Option<&SinkOptions>,
-    args: Option<MemorySyncCallArgs>,
+    args: StrictArgs<'_, MemorySyncCallArgs>,
+    _extra1: NoArg,
+    _extra2: NoArg,
+    _extra3: NoArg,
+    _extra4: NoArg,
+    _extra5: NoArg,
 ) -> Result<MemoryExtraction> {
     let MemorySyncCallArgs {
         max_bytes,
         path_model,
         format,
         password,
-    } = args.unwrap_or_default();
+    } = args.convert()?.unwrap_or_default();
     let password = password_of(password)?;
+    let data = data.resolve()?;
     let job = MemoryJob::new(
         &*data, config, options, max_bytes, path_model, format, password,
     );
@@ -733,13 +758,20 @@ pub fn extract_archive_to_memory_sync(
 ///   { progress: (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`) },
 /// );
 /// ```
-#[napi]
+#[napi(
+    ts_args_type = "data: Uint8Array, config?: SecurityConfig | undefined | null, options?: SinkOptions | undefined | null, args?: MemoryProgressSyncCallArgs | undefined | null"
+)]
 pub fn extract_archive_to_memory_with_progress_sync(
     env: Env,
-    data: Uint8Array,
+    data: Deferred<'_, Uint8Array>,
     config: Option<&SecurityConfig>,
     options: Option<&SinkOptions>,
-    args: Option<MemoryProgressSyncCallArgs>,
+    args: StrictArgs<'_, MemoryProgressSyncCallArgs>,
+    _extra1: NoArg,
+    _extra2: NoArg,
+    _extra3: NoArg,
+    _extra4: NoArg,
+    _extra5: NoArg,
 ) -> Result<MemoryExtraction> {
     let MemoryProgressSyncCallArgs {
         max_bytes,
@@ -747,8 +779,9 @@ pub fn extract_archive_to_memory_with_progress_sync(
         format,
         progress,
         password,
-    } = args.unwrap_or_default();
+    } = args.convert()?.unwrap_or_default();
     let password = password_of(password)?;
+    let data = data.resolve()?;
     let job = MemoryJob::new(
         &*data, config, options, max_bytes, path_model, format, password,
     );

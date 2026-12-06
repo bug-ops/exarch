@@ -13,6 +13,8 @@ use crate::ProgressArgs;
 use crate::ProgressCallback;
 use crate::ProgressDispatch;
 use crate::abort::AbortBinding;
+use crate::call_args::NoArg;
+use crate::call_args::StrictArgs;
 use crate::config::ListOptions;
 use crate::config::SecurityConfig;
 use crate::config::VerificationOptions;
@@ -403,20 +405,27 @@ pub fn verify_archive_bytes_sync(
 ///   { progress: (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`) },
 /// );
 /// ```
-#[napi]
+#[napi(
+    ts_args_type = "data: Uint8Array | AsyncIterable<Uint8Array>, config?: SecurityConfig | undefined | null, options?: ListOptions | undefined | null, args?: ProgressCallArgs | undefined | null"
+)]
 pub fn list_archive_bytes_with_progress<'env>(
     env: &'env Env,
-    #[napi(ts_arg_type = "Uint8Array | AsyncIterable<Uint8Array>")] data: ArchiveSource,
+    data: ArchiveSource,
     config: Option<&SecurityConfig>,
     options: Option<&ListOptions>,
-    args: Option<ProgressCallArgs>,
+    args: StrictArgs<'env, ProgressCallArgs>,
+    _extra1: NoArg,
+    _extra2: NoArg,
+    _extra3: NoArg,
+    _extra4: NoArg,
+    _extra5: NoArg,
 ) -> Result<PromiseRaw<'env, ArchiveManifest>> {
     let ProgressCallArgs {
         format,
         progress,
         signal,
         password,
-    } = args.unwrap_or_default();
+    } = args.convert()?.unwrap_or_default();
     let config_owned: exarch_core::SecurityConfig = config.map_or_default(|c| c.as_core().clone());
     let options = options.map_or_default(ListOptions::to_core);
     let password = password_of(password)?;
@@ -486,20 +495,27 @@ pub fn list_archive_bytes_with_progress<'env>(
 ///   { progress: (err, [path, total, current]) => console.log(`${current}/${total}: ${path}`) },
 /// );
 /// ```
-#[napi]
+#[napi(
+    ts_args_type = "data: Uint8Array | AsyncIterable<Uint8Array>, config?: SecurityConfig | undefined | null, options?: VerificationOptions | undefined | null, args?: ProgressCallArgs | undefined | null"
+)]
 pub fn verify_archive_bytes_with_progress<'env>(
     env: &'env Env,
-    #[napi(ts_arg_type = "Uint8Array | AsyncIterable<Uint8Array>")] data: ArchiveSource,
+    data: ArchiveSource,
     config: Option<&SecurityConfig>,
     options: Option<&VerificationOptions>,
-    args: Option<ProgressCallArgs>,
+    args: StrictArgs<'env, ProgressCallArgs>,
+    _extra1: NoArg,
+    _extra2: NoArg,
+    _extra3: NoArg,
+    _extra4: NoArg,
+    _extra5: NoArg,
 ) -> Result<PromiseRaw<'env, VerificationReport>> {
     let ProgressCallArgs {
         format,
         progress,
         signal,
         password,
-    } = args.unwrap_or_default();
+    } = args.convert()?.unwrap_or_default();
     let config_owned: exarch_core::SecurityConfig = config.map_or_default(|c| c.as_core().clone());
     let options_owned: exarch_core::VerificationOptions = options.map_or_default(|o| *o.as_core());
     let password = password_of(password)?;

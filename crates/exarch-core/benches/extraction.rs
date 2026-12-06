@@ -32,6 +32,7 @@ use exarch_core::ExtractRequest;
 use exarch_core::ExtractionOptions;
 use exarch_core::ListRequest;
 use exarch_core::SecurityConfig;
+use exarch_core::TarSparsePolicy;
 use exarch_core::VerifyRequest;
 use std::io::Cursor;
 use std::io::Write;
@@ -42,6 +43,10 @@ use std::time::Instant;
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 use zip::write::ZipWriter;
+
+#[path = "../src/testkit/mod.rs"]
+#[expect(dead_code, reason = "helpers are used by only some binaries")]
+mod testkit;
 
 /// Returns path to benchmark fixtures directory.
 fn fixtures_dir() -> PathBuf {
@@ -536,6 +541,57 @@ fn benchmark_large_files(c: &mut Criterion) {
     group.finish();
 }
 
+fn plain_tar(name: &str, content: &[u8]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(content.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder.append_data(&mut header, name, content).unwrap();
+    builder.into_inner().unwrap()
+}
+
+/// Extraction of a 40 MiB file as a GNU sparse entry with 2 MiB archived, as
+/// one dense sparse entry (no holes) and as a plain TAR member (#1381).
+fn benchmark_tar_sparse(c: &mut Criterion) {
+    use testkit::sparse::sparse_archive;
+
+    const REAL: u64 = 40 * 1024 * 1024;
+    const SEGMENTS: u64 = 32;
+    let spread: Vec<(u64, Vec<u8>)> = (0..SEGMENTS)
+        .map(|i| (i * REAL / SEGMENTS, vec![0xAB; 64 * 1024]))
+        .collect();
+    let dense = vec![(0, vec![0xCD; usize::try_from(REAL).unwrap()])];
+    let fixtures = [
+        (
+            "sparse_40mib_2mib_archived",
+            sparse_archive("f.bin", &spread, REAL),
+        ),
+        (
+            "sparse_entry_without_holes",
+            sparse_archive("f.bin", &dense, REAL),
+        ),
+        ("plain_member", plain_tar("f.bin", &dense[0].1)),
+    ];
+
+    let mut group = c.benchmark_group("tar_sparse");
+    group.throughput(Throughput::Bytes(REAL));
+    let config = SecurityConfig::default()
+        .with_tar_sparse(TarSparsePolicy::Expand)
+        .with_max_file_size(exarch_core::non_zero!(200 * 1024 * 1024))
+        .with_max_total_size(exarch_core::non_zero!(500 * 1024 * 1024));
+    for (name, data) in &fixtures {
+        let archive = write_archive("archive.tar", data);
+        group.bench_function(*name, |b| {
+            b.iter(|| {
+                let temp = TempDir::new().unwrap();
+                archive.extract(&config, &ExtractionOptions::default(), temp.path());
+            });
+        });
+    }
+    group.finish();
+}
+
 fn benchmark_nested_directories(c: &mut Criterion) {
     let mut group = c.benchmark_group("nested_directories");
 
@@ -975,6 +1031,7 @@ criterion_group!(
     benchmark_check_destination,
     benchmark_zip_inspection,
     benchmark_large_files,
+    benchmark_tar_sparse,
     benchmark_nested_directories,
     benchmark_compression_methods,
     benchmark_sevenz_simple,

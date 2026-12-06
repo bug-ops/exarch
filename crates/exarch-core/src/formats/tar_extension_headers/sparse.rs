@@ -12,11 +12,15 @@
 //! Both are checked on the bytes of the metadata window, so the map seen here
 //! is the one the `tar` crate parsed.
 
+use std::num::NonZeroU64;
+
 use super::BLOCK;
+use super::SIZE_FIELD;
 use super::is_plain_base256;
 use super::is_plain_octal;
 use super::numeric_value;
 use crate::ArchiveError;
+use crate::Malformation;
 use crate::Result;
 use crate::SparseMapDefect;
 use crate::TarAmbiguity;
@@ -160,6 +164,120 @@ pub(super) fn check_map(header: &[u8; BLOCK], chain: &[u8]) -> Result<usize> {
     Ok(blocks)
 }
 
+/// One run of archived bytes of a sparse entry and where it sits in the
+/// expanded file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Segment {
+    offset: u64,
+    len: NonZeroU64,
+}
+
+impl Segment {
+    /// Offset of the first byte of the segment in the expanded file.
+    pub(crate) const fn offset(self) -> u64 {
+        self.offset
+    }
+
+    /// Number of archived bytes of the segment, which is never zero.
+    pub(crate) const fn len(self) -> NonZeroU64 {
+        self.len
+    }
+}
+
+/// The layout of an accepted sparse entry: its data segments in file order and
+/// the expanded size.
+///
+/// Built only by [`SparseMap::read`], after [`check_map`] accepted the same
+/// bytes, so the segments are ordered and do not overlap, their lengths add up
+/// to the archived size of the header, and the last one ends at or before the
+/// expanded size. The bytes between segments, and after the last one, are holes
+/// that read as zeros.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SparseMap {
+    segments: Vec<Segment>,
+    real_size: u64,
+}
+
+fn unreadable(detail: &str) -> ArchiveError {
+    ArchiveError::InvalidArchive(Malformation::TarEntriesUnreadable {
+        detail: detail.into(),
+    })
+}
+
+impl SparseMap {
+    /// The data segments, in the order of their offsets.
+    pub(crate) fn segments(&self) -> &[Segment] {
+        &self.segments
+    }
+
+    /// Size of the expanded file.
+    pub(crate) const fn real_size(&self) -> u64 {
+        self.real_size
+    }
+
+    /// Reads the map of a sparse entry whose slots [`check_map`] accepted.
+    ///
+    /// `header` is the final header block and `chain` the extension blocks
+    /// after it.
+    ///
+    /// # Errors
+    ///
+    /// [`Malformation::TarEntriesUnreadable`] when the slots are not in
+    /// order, overlap, do not end at the real size or do not add up to the
+    /// archived size. The `tar` crate refuses every such map before it yields
+    /// the entry, so none reaches this function.
+    pub(super) fn read(header: &[u8; BLOCK], chain: &[u8]) -> Result<Self> {
+        let real_size = numeric_value(&header[REAL_SIZE])
+            .ok_or_else(|| unreadable("the real size of a sparse entry is not a number"))?;
+        let archived = numeric_value(&header[SIZE_FIELD])
+            .ok_or_else(|| unreadable("the size of a sparse entry is not a number"))?;
+        let header_slots = &header[HEADER_SLOTS_AT..HEADER_SLOTS_AT + HEADER_SLOTS * SLOT_BYTES];
+        let chain_slots = chain
+            .as_chunks::<BLOCK>()
+            .0
+            .iter()
+            .map(|block| &block[..CHAIN_SLOTS * SLOT_BYTES]);
+        let slots = std::iter::once(header_slots)
+            .chain(chain_slots)
+            .flat_map(|run| run.as_chunks::<SLOT_BYTES>().0);
+
+        let mut segments = Vec::new();
+        let mut end = 0u64;
+        let mut stored = 0u64;
+        for slot in slots {
+            let (offset, length) = slot.split_at(FIELD_BYTES);
+            if offset.first() == Some(&0) && length.first() == Some(&0) {
+                break;
+            }
+            let offset = numeric_value(offset)
+                .ok_or_else(|| unreadable("a sparse offset is not a number"))?;
+            let length = numeric_value(length)
+                .ok_or_else(|| unreadable("a sparse length is not a number"))?;
+            if offset < end {
+                return Err(unreadable("sparse segments are out of order or overlap"));
+            }
+            end = offset
+                .checked_add(length)
+                .ok_or_else(|| unreadable("a sparse segment ends past the largest offset"))?;
+            if let Some(len) = NonZeroU64::new(length) {
+                // Ordered, non-overlapping segments sum to at most `end`,
+                // which was just checked, so this cannot saturate.
+                stored = stored.saturating_add(length);
+                segments.push(Segment { offset, len });
+            }
+        }
+        if end != real_size || stored != archived {
+            return Err(unreadable(
+                "the sparse segments do not match the sizes of the header",
+            ));
+        }
+        Ok(Self {
+            segments,
+            real_size,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
@@ -211,6 +329,128 @@ mod tests {
     fn a_map_that_fits_the_header_has_no_extension_blocks() {
         let block = header(&[slot(0, 512), slot(1024, 512)], 0);
         assert_eq!(check_map(&block, &[]).unwrap(), 0);
+    }
+
+    fn slot_of(offset: [u8; FIELD_BYTES], length: [u8; FIELD_BYTES]) -> [u8; SLOT_BYTES] {
+        let mut slot = [0u8; SLOT_BYTES];
+        slot[..FIELD_BYTES].copy_from_slice(&offset);
+        slot[FIELD_BYTES..].copy_from_slice(&length);
+        slot
+    }
+
+    fn sized(mut block: [u8; BLOCK], archived: u64) -> [u8; BLOCK] {
+        block[SIZE_FIELD].copy_from_slice(&octal(archived));
+        block
+    }
+
+    fn map_of(block: &[u8; BLOCK], chain: &[u8]) -> Result<SparseMap> {
+        SparseMap::read(block, chain)
+    }
+
+    fn segments(map: &SparseMap) -> Vec<(u64, u64)> {
+        map.segments()
+            .iter()
+            .map(|segment| (segment.offset(), segment.len().get()))
+            .collect()
+    }
+
+    #[test]
+    fn the_map_lists_the_data_segments_and_skips_a_trailing_hole_marker() {
+        let block = sized(
+            header(&[slot(0, 512), slot(1024, 100), slot(4096, 0)], 0),
+            612,
+        );
+        let map = map_of(&block, &[]).unwrap();
+        assert_eq!(segments(&map), [(0, 512), (1024, 100)]);
+        assert_eq!(map.real_size(), 4096);
+    }
+
+    #[test]
+    fn a_map_with_only_the_trailing_marker_is_one_hole_of_the_real_size() {
+        let block = sized(header(&[slot(4096, 0)], 0), 0);
+        let map = map_of(&block, &[]).unwrap();
+        assert_eq!(segments(&map), []);
+        assert_eq!(map.real_size(), 4096);
+    }
+
+    #[test]
+    fn the_map_continues_into_the_extension_blocks() {
+        let mut block = sized(
+            header(
+                &[
+                    slot(0, 512),
+                    slot(512, 512),
+                    slot(1024, 512),
+                    slot(1536, 512),
+                ],
+                1,
+            ),
+            4 * 512 + 100,
+        );
+        block[REAL_SIZE].copy_from_slice(&octal(2148));
+        let chain = extension(&[slot(2048, 100)], 0);
+        let map = map_of(&block, &chain).unwrap();
+        assert_eq!(
+            segments(&map),
+            [(0, 512), (512, 512), (1024, 512), (1536, 512), (2048, 100)]
+        );
+        assert_eq!(map.real_size(), 2148);
+    }
+
+    #[test]
+    fn segments_out_of_order_or_overlapping_are_unreadable() {
+        for slots in [
+            [slot(1024, 512), slot(0, 512)],
+            [slot(0, 1024), slot(512, 512)],
+        ] {
+            let block = sized(header(&slots, 0), 1024);
+            assert_matches!(
+                map_of(&block, &[]),
+                Err(ArchiveError::InvalidArchive(
+                    Malformation::TarEntriesUnreadable { .. }
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn a_segment_that_ends_past_the_largest_offset_is_unreadable() {
+        let base256 = |value: u64| {
+            let mut field = [0u8; FIELD_BYTES];
+            field[0] = 0x80;
+            field[4..].copy_from_slice(&value.to_be_bytes());
+            field
+        };
+        let forged = slot_of(base256(u64::MAX - 10), octal(100));
+        let block = sized(header(&[forged], 0), 100);
+        assert_matches!(
+            map_of(&block, &[]),
+            Err(ArchiveError::InvalidArchive(
+                Malformation::TarEntriesUnreadable { .. }
+            ))
+        );
+    }
+
+    #[test]
+    fn a_map_that_does_not_end_at_the_real_size_is_unreadable() {
+        let block = sized(header(&[slot(0, 512), slot(1024, 512)], 0), 1024);
+        assert_matches!(
+            map_of(&block, &[]),
+            Err(ArchiveError::InvalidArchive(
+                Malformation::TarEntriesUnreadable { .. }
+            ))
+        );
+    }
+
+    #[test]
+    fn segments_that_do_not_add_up_to_the_archived_size_are_unreadable() {
+        let block = sized(header(&[slot(0, 512), slot(4096, 0)], 0), 1024);
+        assert_matches!(
+            map_of(&block, &[]),
+            Err(ArchiveError::InvalidArchive(
+                Malformation::TarEntriesUnreadable { .. }
+            ))
+        );
     }
 
     #[test]

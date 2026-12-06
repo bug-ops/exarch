@@ -25,6 +25,7 @@ use super::is_plain_octal;
 use super::numeric_value;
 use super::octal_value;
 use super::sparse;
+use super::sparse::SparseMap;
 use crate::Result;
 use crate::TarAmbiguity;
 use crate::TarExtensionKind;
@@ -114,6 +115,9 @@ pub(super) struct WindowWalk<'w> {
     /// How many sparse extension blocks follow the final header in the window;
     /// zero unless the entry is a sparse one that `Expand` accepts.
     pub(super) chain_blocks: usize,
+    /// The layout of the sparse entry the final header describes, when `Expand`
+    /// accepts it.
+    pub(super) sparse_map: Option<SparseMap>,
 }
 
 /// Verifies the bytes `tar` read to reach an entry.
@@ -149,6 +153,7 @@ pub(super) fn walk_window<'w>(
         extensions: Vec::new(),
         outcome: Ok(()),
         chain_blocks: 0,
+        sparse_map: None,
     };
     walk.outcome = walk_blocks(window, preceding, header_pos, file_pos, sparse, &mut walk);
     walk
@@ -177,8 +182,10 @@ fn walk_blocks<'w>(
             if pax_has_size && has_long {
                 return Err(TarAmbiguity::StackedSizeRecord.into());
             }
-            walk.chain_blocks =
+            let (chain_blocks, sparse_map) =
                 check_final_header(window, block, offset, header_pos, file_pos, sparse)?;
+            walk.chain_blocks = chain_blocks;
+            walk.sparse_map = sparse_map;
             return Ok(());
         };
         if walk.extensions.contains(&kind) {
@@ -240,7 +247,7 @@ fn check_long_record(kind: TarExtensionKind, body: &[u8]) -> Result<()> {
 
 /// Checks that the window ends where the `tar` crate says the entry's data
 /// begins, and returns how many sparse extension blocks sit between the final
-/// header and that point.
+/// header and that point, with the map they describe.
 fn check_final_header(
     window: &MetadataWindow<'_>,
     block: &[u8; BLOCK],
@@ -248,18 +255,20 @@ fn check_final_header(
     header_pos: u64,
     file_pos: u64,
     sparse: TarSparsePolicy,
-) -> Result<usize> {
+) -> Result<(usize, Option<SparseMap>)> {
     let after_header = offset
         .checked_add(BLOCK)
         .ok_or(TarAmbiguity::WindowMismatch)?;
-    let chain_blocks = if sparse == TarSparsePolicy::Expand && block[TYPEFLAG_OFFSET] == b'S' {
+    let (chain_blocks, map) = if sparse == TarSparsePolicy::Expand && block[TYPEFLAG_OFFSET] == b'S'
+    {
         let chain = window
             .bytes()
             .get(after_header..)
             .ok_or(TarAmbiguity::WindowMismatch)?;
-        sparse::check_map(block, chain)?
+        let blocks = sparse::check_map(block, chain)?;
+        (blocks, Some(SparseMap::read(block, chain)?))
     } else {
-        0
+        (0, None)
     };
     let chain_bytes = chain_blocks
         .checked_mul(BLOCK)
@@ -271,7 +280,7 @@ fn check_final_header(
         return Err(TarAmbiguity::WindowMismatch.into());
     }
     check_header_block(block, block[MAGIC_FIELD] == *USTAR_MAGIC)?;
-    Ok(chain_blocks)
+    Ok((chain_blocks, map))
 }
 
 #[cfg(test)]
@@ -472,7 +481,7 @@ mod tests {
             bytes[at + 12..at + 24].copy_from_slice(&octal_field(512));
         }
         bytes[482] = u8::from(extended);
-        bytes[483..495].copy_from_slice(&octal_field(4096));
+        bytes[483..495].copy_from_slice(&octal_field(3584));
         bytes[CHECKSUM_FIELD].fill(b' ');
         let sum: u32 = bytes.iter().map(|&b| u32::from(b)).sum();
         bytes[CHECKSUM_FIELD].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());

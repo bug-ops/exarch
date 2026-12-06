@@ -218,6 +218,11 @@ Eight functions take everything after `options` as one optional `args`
 object, so you set only the fields you need: `listArchiveBytesWithProgress`,
 `verifyArchiveBytesWithProgress`, `extractArchiveToCallback[Sync]`,
 `extractArchiveToMemory[Sync]` and `extractArchiveToMemoryWithProgress[Sync]`.
+
+These functions check the call shape: an `args` object with a field they do
+not know, a non-object `args`, or an extra positional argument after `args`
+throws `InvalidArg` before any work starts (and, for the async forms, before an
+abort listener is attached).
 The fields are `maxBytes`, `pathModel`, `format`, `progress`, `signal` and
 `password`; each function accepts the ones that apply to it (the `Sync` forms
 have no `signal`, only the callback functions lack `maxBytes`, and only the

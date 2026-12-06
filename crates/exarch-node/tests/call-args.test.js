@@ -16,7 +16,9 @@ const {
   extractArchiveToMemorySync,
   extractArchiveToMemoryWithProgress,
   extractArchiveToMemoryWithProgressSync,
+  listArchiveBytes,
   listArchiveBytesWithProgress,
+  verifyArchiveBytes,
   verifyArchiveBytesWithProgress,
 } = require('../index.js');
 const { tarArchive, tarEntry } = require('./helpers/archives.js');
@@ -295,6 +297,93 @@ describe('a refused call attaches no abort listener', () => {
 
       assert.strictEqual(getEventListeners(controller.signal, 'abort').length, before);
       controller.abort();
+    });
+  }
+});
+
+describe('exotic args objects', () => {
+  for (const fn of FUNCTIONS) {
+    it(`${fn.name}: a throwing getter of a known key propagates its error`, () => {
+      const args = {
+        get format() {
+          throw new RangeError('getter boom');
+        },
+      };
+      assert.throws(() => fn.call(args), /getter boom/);
+    });
+
+    it(`${fn.name}: an unknown accessor key is refused without running the getter`, () => {
+      let ran = false;
+      const args = {
+        get bogus() {
+          ran = true;
+          return 1;
+        },
+      };
+      assert.throws(() => fn.call(args), invalidArg(/bogus/));
+      assert.strictEqual(ran, false);
+    });
+
+    it(`${fn.name}: a Proxy with an unknown own key is refused`, () => {
+      assert.throws(() => fn.call(new Proxy({ bogus: 1 }, {})), invalidArg(/bogus/));
+    });
+
+    it(`${fn.name}: a Proxy whose ownKeys trap throws propagates its error`, () => {
+      const args = new Proxy(
+        {},
+        {
+          ownKeys() {
+            throw new RangeError('trap boom');
+          },
+        }
+      );
+      assert.throws(() => fn.call(args), /trap boom/);
+    });
+
+    it(`${fn.name}: a Proxy over a plain object with known keys is accepted or refused cleanly`, async () => {
+      try {
+        await settle(fn, new Proxy({ format: 'Tar' }, {}));
+      } catch (error) {
+        assert.strictEqual(error.code, 'InvalidArg', String(error));
+      }
+    });
+  }
+});
+
+describe('the positional tail of listArchiveBytes and verifyArchiveBytes', () => {
+  const functions = [
+    ['listArchiveBytes', listArchiveBytes],
+    ['verifyArchiveBytes', verifyArchiveBytes],
+  ];
+
+  for (const [name, fn] of functions) {
+    it(`${name} takes format, signal and password positionally`, async () => {
+      const controller = new AbortController();
+      const result = await fn(DATA, null, null, 'Tar', controller.signal, undefined);
+      assert.ok(result);
+    });
+
+    it(`${name} rejects with ABORT_ERR for an aborted positional signal`, async () => {
+      const controller = new AbortController();
+      controller.abort();
+      await assert.rejects(
+        async () => fn(DATA, null, null, 'Tar', controller.signal),
+        (error) => error.code === 'ABORT_ERR'
+      );
+    });
+
+    it(`${name} refuses a signal that is not an AbortSignal`, async () => {
+      await assert.rejects(
+        async () => fn(DATA, null, null, 'Tar', { aborted: false }),
+        (error) => error instanceof Error
+      );
+    });
+
+    it(`${name} attaches no abort listener that outlives a finished call`, async () => {
+      const controller = new AbortController();
+      const before = getEventListeners(controller.signal, 'abort').length;
+      await fn(DATA, null, null, 'Tar', controller.signal);
+      assert.strictEqual(getEventListeners(controller.signal, 'abort').length, before);
     });
   }
 });

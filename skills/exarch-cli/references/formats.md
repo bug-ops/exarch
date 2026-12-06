@@ -36,7 +36,7 @@ Only the sparse hints suggest extracting with another trusted tool; for the ambi
 
 ### GNU sparse entries (`--tar-sparse`)
 
-Default `refuse`: an old GNU sparse (`S`) entry fails `InvalidArchive`, `sub_code` `TAR_AMBIGUITY`, in `list`, `verify` and `extract`. `--tar-sparse expand` (also accepted by `list` and `verify`) reads it as a regular file of its real size with the holes written as zeros, only when `bsdtar`, Python `tarfile` and the `tar` crate read the map the same way. Anything else stays refused with `TAR_AMBIGUITY` (the message names the map defect) and no option relaxes it:
+Default `refuse`: an old GNU sparse (`S`) entry fails `InvalidArchive`, `sub_code` `TAR_AMBIGUITY`, in `list`, `verify` and `extract`. `--tar-sparse expand` (also accepted by `list` and `verify`) reads it as a regular file of its real size with the holes read as zeros, only when `bsdtar`, Python `tarfile` and the `tar` crate read the map the same way. Anything else stays refused with `TAR_AMBIGUITY` (the message names the map defect) and no option relaxes it:
 
 - a slot with only one empty field, a used slot after an unused one, a zero offset in an extension block, or a zero length before the last used slot;
 - an extended flag other than 0 or 1, or extension blocks that do not match the flags;
@@ -44,7 +44,7 @@ Default `refuse`: an old GNU sparse (`S`) entry fails `InvalidArchive`, `sub_cod
 - a PAX `size` record on the sparse entry (`PAX record "size" is not supported`), and every PAX sparse record, also under `expand`;
 - a sparse entry named like a directory (ending in `/`) that has a payload.
 
-Cost and limits under `expand`: the real size counts against `--max-file-size` and `--max-total-size` (`QuotaExceeded` in `extract` and `list`, a `HIGH` issue in `verify`) and against nothing else, because a TAR entry has no compressed size to take a ratio against. `extract` writes the holes, so the file takes its full real size on disk. `list`, `verify` and an entry that `extract` skips (`--allowed-extensions`, `--include`, `--exclude`) read only the archived bytes: a 4 TiB hole costs the same as its stored data. A skipped sparse payload is still held to the compression-ratio bound (`ZipBomb`, `sub_code` `SKIPPED_ENTRIES`, when its decoded bytes dwarf the compressed input that produced them).
+Cost and limits under `expand`: the real size counts against `--max-file-size` and `--max-total-size` (`QuotaExceeded` in `extract` and `list`, a `HIGH` issue in `verify`) and against nothing else, because a TAR entry has no compressed size to take a ratio against. On Linux `extract` leaves the holes unwritten, so a file system that supports holes stores only the archived bytes; elsewhere it writes them and the file takes its full real size on disk. `list`, `verify` and an entry that `extract` skips (`--allowed-extensions`, `--include`, `--exclude`) read only the archived bytes: a 4 TiB hole costs the same as its stored data. A skipped sparse payload is still held to the compression-ratio bound (`ZipBomb`, `sub_code` `SKIPPED_ENTRIES`, when its decoded bytes dwarf the compressed input that produced them).
 
 `list`, `verify` and `extract` all refuse the same maps (exit `1`, nothing written for the refused entry).
 

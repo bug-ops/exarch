@@ -285,16 +285,24 @@ impl<R: Read + Seek> SevenZArchive<R> {
 
     /// Makes the handle enforce `config` from now on.
     ///
-    /// Only for a handle that [`serves`](Self::serves) `config`: the header was
-    /// parsed under the limits `config` sets, so the parse is the one a fresh
-    /// open would give. Debug builds assert it.
-    pub(crate) fn rebind(mut self, config: &SecurityConfig) -> Self {
-        debug_assert!(
-            self.serves(config),
-            "the parsed header must serve the config it is rebound to"
-        );
-        self.config = Arc::new(config.clone());
-        self
+    /// A handle that [`serves`](Self::serves) `config` keeps its parsed header,
+    /// which a fresh open would reproduce. Any other handle is opened again
+    /// from its source under `config`, in every build profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal a fresh [`open`](Self::open) under `config` gives,
+    /// such as a key derivation over its `max_kdf_work`.
+    pub(crate) fn rebind(
+        mut self,
+        config: &SecurityConfig,
+        credentials: &Credentials,
+    ) -> Result<Self> {
+        if self.serves(config) {
+            self.config = Arc::new(config.clone());
+            return Ok(self);
+        }
+        Self::open(self.source, config, credentials)
     }
 
     /// Whether opening the archive again under `config` would parse the same
@@ -488,5 +496,7 @@ mod verify;
 pub(crate) mod wire;
 mod write;
 
+#[cfg(test)]
+mod rebind_tests;
 #[cfg(test)]
 mod tests;

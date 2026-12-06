@@ -29,7 +29,7 @@
 - `--json` prints exactly one JSON document, also on `FAIL`.
 - Declared compressed sizes exceeding the archive length is an `InvalidArchive` error (`status: "error"`, no `data`, exit `1`), not an issue.
 - `--max-file-size` is the exception to "`QuotaExceeded` aborts": an oversized entry is recorded as a `HIGH` `Quota Exceeded` issue and `data.status` becomes `FAIL`.
-- Issue fields: `category`, severity, `entry_path` (null when archive-level). A refusal `extract` would also raise carries `code`, `sub_code`, and where relaxable `relaxable_by` and `setting`. An executable or invalid-permissions finding carries numeric `mode`.
+- Issue fields: `category`, severity, `entry_path` (null when archive-level). A refusal `extract` would also raise carries `code`, `sub_code`, and where relaxable `relaxable_by`, `setting` and, for a TAR ambiguity (`sub_code` `TAR_AMBIGUITY`), `tar_refusal` (values in [json-output.md](json-output.md)). An executable or invalid-permissions finding carries numeric `mode`.
 
 ### Issue categories
 

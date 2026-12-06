@@ -20,12 +20,13 @@
     "relaxable_by": "symlinks",     // some SecurityViolation errors
     "sub_code": "PATH_NAME",        // every SecurityViolation; some InvalidArchive/QuotaExceeded/ZipBomb
     "setting": "max_file_count",    // InvalidConfiguration naming a setting
+    "tar_refusal": "AMBIGUOUS",     // sub_code TAR_AMBIGUITY only
     "partial_report": { }           // extract after partial writes
   }
 }
 ```
 
-`data` is absent on error, `error` on success. `message` is free text, not stable: branch on `kind`, `sub_code`, `relaxable_by`, `setting`, and `io_kind`. Exception: `verify` on an unsafe archive prints `status: "success"` with `data.status` `FAIL` (see [verify.md](verify.md)).
+`data` is absent on error, `error` on success. `message` is free text, not stable: branch on `kind`, `sub_code`, `relaxable_by`, `setting`, `tar_refusal`, and `io_kind`. Exception: `verify` on an unsafe archive prints `status: "success"` with `data.status` `FAIL` (see [verify.md](verify.md)).
 
 ## `error.kind`
 
@@ -41,6 +42,7 @@
 - `leftover_path`: path to clean up after a rolled-back run whose staging directory could not be removed, a failed `--atomic --force` swap, or a staged `create` whose reservation file remains.
 - `reason`: on an `ENCRYPTED` refusal, one of `password_required`, `wrong_password`, `authentication_failed`, `wrong_password_or_corrupt`, `unusable_password`, `weak_encryption_refused`, `kdf_cost_exceeded`.
 - `sandbox` (top level, beside `data`/`error`): present only when `--sandbox` was given; see [extract.md](extract.md#--sandbox-offbest-effortrequire).
+- `tar_refusal`: present only on `sub_code` `TAR_AMBIGUITY`, one of `MALFORMED` (not valid TAR; nothing relaxes it), `AMBIGUOUS` (readers disagree; nothing relaxes it), `UNSUPPORTED` (a construct exarch does not read), `METADATA_LIMIT` (global PAX header over `max_tar_metadata_bytes`, Rust API only), `SPARSE_OPT_IN` (GNU sparse entry; `--tar-sparse expand` reads it when its map is unambiguous). Same values as Python `tar_refusal` and Node `tarRefusal`; absent for `TAR_TRAILER`, `TAR_READER` and every other error, and on `verify` issue refusals it appears next to `sub_code`.
 - `relaxable_by`: present only when a setting relaxes the refusal: `symlinks`, `hardlinks`, `solid_archives`, `banned_components`, `max_path_depth`, `windows_reserved_names`, `max_tar_metadata_bytes`, `repeated_paths`. `max_tar_metadata_bytes` and `windows_reserved_names` have no CLI flag (hint says "Rust API only"). Relaxing one refusal can expose a later check (a symlink that escapes fails `SymlinkEscape` even with `--allow-symlinks`; escape refusals say no flag relaxes them).
 - `setting`: stable snake_case id of the refused setting (`max_file_size`, `max_total_size`, `max_file_count`, `max_path_depth`, `max_compression_ratio`, `decompression_budget`, `allowed_extension`, `banned_path_component`, `output_path`, `source_paths`, `creation_format`, `entry_include`, `entry_exclude`, `strip_components`, `entry_selection`, `exclude_pattern`, ...). clap checks only syntax, so every library-refused value (zero limits, bad ratios, empty `--allowed-extensions ,`) exits `1` with this envelope; only unparsable values (`--max-files abc`) are exit `2` plain-text usage errors.
 - `partial_report`: `files_extracted`, `directories_created`, `symlinks_created`, `bytes_written`, `files_skipped`, `skipped_by_kind`, `skipped_sample`, `mark_propagation`, `warnings`, `writes`. `writes` is `"kept"` or `"rolled_back"` (`--atomic`, `--atomic --force`, or a TAR into a new destination; counts then describe the discarded run, and after a failed `--atomic --force` swap `"rolled_back"` does not mean the destination is intact: `error.kind` is the swap failure and its message says whether the original was restored or is left at a backup path). The same progress also appears as free text in `message`; prefer the structured field.

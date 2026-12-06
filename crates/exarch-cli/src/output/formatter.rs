@@ -26,6 +26,7 @@ use exarch_core::SecurityConfig;
 use exarch_core::SkipKind;
 use exarch_core::Skips;
 use exarch_core::SubCode;
+use exarch_core::TarRefusalKind;
 use exarch_core::VerificationReport;
 use exarch_core::VolumeIdentity;
 use exarch_core::path_text;
@@ -164,6 +165,7 @@ mod sealed {
     impl Sealed for exarch_core::OccupiedBy {}
     impl Sealed for exarch_core::PathOccupant {}
     impl Sealed for exarch_core::DestinationStep {}
+    impl Sealed for exarch_core::TarRefusalKind {}
 }
 
 /// A closed core enum whose `Display` is its stable identifier (`as_str`).
@@ -179,6 +181,7 @@ impl StableId for exarch_core::IoKind {}
 impl StableId for exarch_core::OccupiedBy {}
 impl StableId for exarch_core::PathOccupant {}
 impl StableId for exarch_core::DestinationStep {}
+impl StableId for exarch_core::TarRefusalKind {}
 
 /// Serializes a closed core enum as its stable identifier.
 #[derive(Debug, Clone, Copy)]
@@ -258,6 +261,10 @@ pub struct JsonDiscriminants {
     /// bindings report as `io_kind`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub io_kind: Option<JsonId<IoKind>>,
+    /// Why a TAR ambiguity was refused, the token the Python and Node
+    /// bindings report as `tar_refusal` / `tarRefusal`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tar_refusal: Option<JsonId<TarRefusalKind>>,
 }
 
 impl From<&FfiKind> for JsonDiscriminants {
@@ -270,6 +277,7 @@ impl From<&FfiKind> for JsonDiscriminants {
                 FfiKind::Io(kind) => Some(JsonId(IoKind::from(*kind))),
                 _ => None,
             },
+            tar_refusal: kind.tar_refusal().map(JsonId),
         }
     }
 }

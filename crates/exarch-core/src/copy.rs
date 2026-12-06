@@ -99,6 +99,11 @@ impl CopyBuffer {
         }
     }
 
+    /// The buffer's bytes, for a copy loop that fills it itself.
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+
     /// Returns the buffer size in bytes.
     #[inline]
     #[must_use]

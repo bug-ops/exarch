@@ -28,7 +28,9 @@
 //! and `max_total_size` and to nothing else, because a TAR entry has no
 //! compressed size to take a ratio against. An entry that nobody reads (listed,
 //! verified, or skipped by a filter) is passed by its archived bytes, so its
-//! holes cost nothing.
+//! holes cost nothing. On Linux a host extraction writes only the data
+//! segments of the entry, at their offsets, so a file system that supports
+//! holes stores just the archived bytes; elsewhere the holes are written.
 //!
 //! # Format Detection
 //!
@@ -131,7 +133,9 @@ use super::source_fault::SourceRead;
 use super::source_fault::SourceTap;
 use super::source_fault::TapSource;
 use super::source_fault::prefer_fault;
+use super::tar_extension_headers::SparseMap;
 use super::tar_metadata_limit::CheckedTarEntry;
+use super::tar_metadata_limit::ReadMeter;
 use super::tar_metadata_limit::SkipLimits;
 use super::tar_metadata_limit::budgeted_reader_with;
 use super::tar_metadata_limit::budgeted_tar_entries;
@@ -147,6 +151,9 @@ use crate::formats::occupant::OccupantPolicy;
 use crate::formats::output_root::OutputRoot;
 use crate::reader::TarStream;
 use crate::reader::decode_tar_stream;
+use sparse_expand::SparseExpand;
+
+pub(crate) mod sparse_expand;
 
 /// TAR archive handler with streaming extraction.
 ///
@@ -250,6 +257,7 @@ impl<R: Read> TarArchive<R> {
     /// Processes a single TAR entry.
     fn process_entry<ER: Read, T: ExtractTarget>(
         entry: &mut tar::Entry<'_, ER>,
+        sparse: Option<(SparseMap, ReadMeter)>,
         faults: ReadFaults<'_>,
         target: &mut T,
         tally: &mut Tally<'_>,
@@ -284,7 +292,15 @@ impl<R: Read> TarArchive<R> {
                 };
                 match target.validate_file(request, tally)? {
                     Admission::Admit(admitted) => {
-                        target.file(entry, faults, admitted, tally)?;
+                        match sparse {
+                            Some((map, meter)) => target.file_sparse(
+                                SparseExpand::new(entry, map, meter),
+                                faults,
+                                admitted,
+                                tally,
+                            )?,
+                            None => target.file(entry, faults, admitted, tally)?,
+                        }
                         Ok(EntryOutcome::Done)
                     }
                     Admission::Skipped(_) => Ok(EntryOutcome::Skipped),
@@ -334,7 +350,8 @@ impl<R: Read> TarArchive<R> {
         if entry.is_skippable_metadata() {
             return Ok(EntryOutcome::Done);
         }
-        let outcome = Self::process_entry(entry, faults, target, tally)?;
+        let sparse = entry.take_sparse();
+        let outcome = Self::process_entry(entry, sparse, faults, target, tally)?;
         if matches!(outcome, EntryOutcome::Skipped) {
             entry.drain_skipped(skip_limits)?;
         }

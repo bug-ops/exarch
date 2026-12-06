@@ -1139,8 +1139,8 @@ fn tar_ambiguity_hint(op: Operation, ambiguity: &TarAmbiguity) -> String {
         TarRefusalKind::SparseOptIn => {
             let opt_in = op.accepts(Flag::TarSparse).then(|| {
                 format!(
-                    " Use {} {} to read it as a regular file of its real size (holes are \
-                     written as zeros and count against the size limits); a map that tools \
+                    " Use {} {} to read it as a regular file of its real size (holes read as \
+                     zeros and count against the size limits); a map that tools \
                      read differently stays refused.",
                     Flag::TarSparse.long(),
                     TarSparseArg::Expand.value_name()

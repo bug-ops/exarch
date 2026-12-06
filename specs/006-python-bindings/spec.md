@@ -216,6 +216,7 @@ THEN extraction respects those settings
 | FR-124 | An entry below an existing escaping symlink SHALL raise `SymlinkEscapeError` in every format; `test_destination_errors.py` asserts that kind only (#1230). Parallelism stays unexposed in the Python binding (#1027) | must |
 | FR-125 | `SecurityConfig` SHALL expose the `tar_sparse` property (string `"refuse"` or `"expand"`, default `"refuse"`; any other value raises `ValueError`) and `with_tar_sparse(policy)`, typed in `exarch.pyi` and mapped to `SecurityConfig::with_tar_sparse` ([[002-format-handlers/spec]] FR-081); the binding does type mapping only (#1349) | must |
 | FR-126 | `InvalidArchiveError` SHALL carry a `tar_refusal` attribute (`None` unless `sub_code` is `TAR_AMBIGUITY`, otherwise one of `MALFORMED`, `AMBIGUOUS`, `UNSUPPORTED`, `METADATA_LIMIT`, `SPARSE_OPT_IN`; typed as the `_TarRefusal` literal in `exarch.pyi`), from `FfiKind::tar_refusal()` of [[002-format-handlers/spec]] FR-085; a drift test pins the literal against core (#1388) | must |
+| FR-127 | THE Python functions of [[020-reader-sink-and-in-memory-api/spec]] SHALL keep their optional tail positional or keyword and SHALL raise `TypeError` for an unknown keyword and for a surplus positional argument, unlike Node, which groups the same tail into one `args` object ([[007-node-bindings/spec]] FR-138, FR-140): Python signatures name and check every parameter natively, so no grouping object is needed. This asymmetry is intended and no code change follows from it (#1393) | must |
 
 ## 4. Non-Functional Requirements
 

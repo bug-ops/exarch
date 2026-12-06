@@ -4,9 +4,8 @@
 //! cancellation inside holes as well as inside segments.
 //!
 //! The differential and error tests pin today's behaviour on every platform.
-//! The polling tests describe the map-guided write, which only the platforms
-//! of `enabled_platforms` use (the outcome of the D0 measurement); elsewhere
-//! the streaming path keeps its 8 MiB polling interval.
+//! The tests of `enabled_platforms` describe the map-guided write, which only
+//! Linux uses; elsewhere the streaming path keeps its 8 MiB polling interval.
 
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
@@ -16,12 +15,9 @@ mod tar_sparse_support;
 
 use std::assert_matches;
 use std::num::NonZeroU64;
-use std::path::Path;
 use std::path::PathBuf;
 
 use exarch_core::ArchiveError;
-use exarch_core::ExtractRequest;
-use exarch_core::ProgressCallback;
 use exarch_core::SecurityConfig;
 use exarch_core::TarSparsePolicy;
 use exarch_core::extract_archive;
@@ -163,56 +159,65 @@ fn extract_with_expand_refuses_a_segment_cut_short_as_an_invalid_archive() {
     assert!(!out.join("sparse.bin").exists(), "no partial file");
 }
 
-/// Counts the cancellation polls after the first entry starts and says yes
-/// from the `cancel_at`-th one on.
-struct PollCounter {
-    started: bool,
-    polls: usize,
-    cancel_at: Option<usize>,
-}
-
-impl PollCounter {
-    const fn counting() -> Self {
-        Self {
-            started: false,
-            polls: 0,
-            cancel_at: None,
-        }
-    }
-
-    const fn cancelling_at(poll: usize) -> Self {
-        Self {
-            started: false,
-            polls: 0,
-            cancel_at: Some(poll),
-        }
-    }
-}
-
-impl ProgressCallback for PollCounter {
-    fn on_entry_start(&mut self, _path: &Path, _position: exarch_core::EntryPosition) {
-        self.started = true;
-    }
-
-    fn on_bytes_written(&mut self, _bytes: u64) {}
-
-    fn on_entry_complete(&mut self, _path: &Path) {}
-
-    fn on_complete(&mut self) {}
-
-    fn is_cancelled(&mut self) -> bool {
-        if !self.started {
-            return false;
-        }
-        self.polls += 1;
-        self.cancel_at.is_some_and(|at| self.polls >= at)
-    }
-}
-
-/// Edit the `cfg` of this module to the platforms the D0 measurement enabled.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Linux only: the D0 measurement showed no hole preservation on APFS, so the
+/// map-guided writer is gated by `WRITES_SPARSE = cfg!(target_os = "linux")`.
+#[cfg(target_os = "linux")]
 mod enabled_platforms {
+    use std::path::Path;
+
+    use exarch_core::ExistingFiles;
+    use exarch_core::ExtractRequest;
+    use exarch_core::ExtractionOptions;
+    use exarch_core::ProgressCallback;
+    use exarch_core::Staging;
+
     use super::*;
+
+    /// Counts the cancellation polls after the first entry starts and says yes
+    /// from the `cancel_at`-th one on.
+    struct PollCounter {
+        started: bool,
+        polls: usize,
+        cancel_at: Option<usize>,
+    }
+
+    impl PollCounter {
+        const fn counting() -> Self {
+            Self {
+                started: false,
+                polls: 0,
+                cancel_at: None,
+            }
+        }
+
+        const fn cancelling_at(poll: usize) -> Self {
+            Self {
+                started: false,
+                polls: 0,
+                cancel_at: Some(poll),
+            }
+        }
+    }
+
+    impl ProgressCallback for PollCounter {
+        fn on_entry_start(&mut self, _path: &Path, _position: exarch_core::EntryPosition) {
+            self.started = true;
+        }
+
+        fn on_bytes_written(&mut self, _bytes: u64) {}
+
+        fn on_entry_complete(&mut self, _path: &Path) {}
+
+        fn on_complete(&mut self) {}
+
+        fn is_cancelled(&mut self) -> bool {
+            if !self.started {
+                return false;
+            }
+            self.polls += 1;
+            self.cancel_at.is_some_and(|at| self.polls >= at)
+        }
+    }
 
     /// A 4 MiB file whose only archived bytes are 512 at the start.
     const HOLE: u64 = 4 * 1024 * 1024;
@@ -261,6 +266,122 @@ mod enabled_platforms {
         assert!(
             !out.join("sparse.bin").exists(),
             "a cancelled entry leaves no file"
+        );
+    }
+
+    const REAL: u64 = 2 * 1024 * 1024;
+
+    fn two_segments() -> Vec<Region> {
+        vec![(0, filled(b'A', 512)), (REAL - 512 - 5, filled(b'B', 5))]
+    }
+
+    fn archive_with_two_segments(dir: &TempDir) -> PathBuf {
+        write_archive(dir, &archive_of(&two_segments(), REAL))
+    }
+
+    fn options(staging: Staging, existing: ExistingFiles) -> ExtractionOptions {
+        ExtractionOptions::default()
+            .with_staging(staging)
+            .with_existing_files(existing)
+    }
+
+    #[test]
+    // Assumes a file system that keeps holes (ext4, overlayfs, tmpfs).
+    fn extract_with_expand_allocates_only_the_archived_blocks() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = TempDir::new().unwrap();
+        let archive = archive_with_two_segments(&dir);
+        let out = dir.path().join("out");
+
+        extract_archive(&archive, &out, &expand()).unwrap();
+
+        let meta = std::fs::metadata(out.join("sparse.bin")).unwrap();
+        assert_eq!(meta.len(), REAL);
+        assert!(
+            meta.blocks() * 512 <= REAL / 2,
+            "{} bytes allocated for {REAL} real bytes",
+            meta.blocks() * 512
+        );
+    }
+
+    #[test]
+    fn extract_with_expand_writes_the_dense_bytes_under_every_staging() {
+        for staging in [Staging::InPlace, Staging::Atomic, Staging::AtomicReplace] {
+            let dir = TempDir::new().unwrap();
+            let archive = archive_with_two_segments(&dir);
+            let out = dir.path().join("out");
+
+            let report = ExtractRequest::new(&expand())
+                .with_options(options(staging, ExistingFiles::default()))
+                .extract(&archive, &out)
+                .unwrap();
+
+            assert_eq!(
+                std::fs::read(out.join("sparse.bin")).unwrap(),
+                expanded(&two_segments(), REAL),
+                "{staging:?}"
+            );
+            assert_eq!(report.bytes_written, REAL + 4, "{staging:?}");
+        }
+    }
+
+    #[test]
+    fn extract_with_expand_overwrite_replaces_a_larger_dense_file_without_stale_bytes() {
+        for staging in [Staging::InPlace, Staging::AtomicReplace] {
+            let dir = TempDir::new().unwrap();
+            let archive = archive_with_two_segments(&dir);
+            let out = dir.path().join("out");
+            std::fs::create_dir(&out).unwrap();
+            std::fs::write(out.join("sparse.bin"), vec![b'X'; 2 * REAL as usize]).unwrap();
+
+            ExtractRequest::new(&expand())
+                .with_options(options(staging, ExistingFiles::Overwrite))
+                .extract(&archive, &out)
+                .unwrap();
+
+            assert_eq!(
+                std::fs::read(out.join("sparse.bin")).unwrap(),
+                expanded(&two_segments(), REAL),
+                "{staging:?}: holes must read as zeros, not as the old content"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_with_expand_skip_and_refuse_keep_the_existing_file() {
+        for (policy, refused) in [(ExistingFiles::Skip, false), (ExistingFiles::Refuse, true)] {
+            let dir = TempDir::new().unwrap();
+            let archive = archive_with_two_segments(&dir);
+            let out = dir.path().join("out");
+            std::fs::create_dir(&out).unwrap();
+            std::fs::write(out.join("sparse.bin"), b"kept").unwrap();
+
+            let result = ExtractRequest::new(&expand())
+                .with_options(options(Staging::InPlace, policy))
+                .extract(&archive, &out);
+
+            assert_eq!(result.is_err(), refused, "{policy:?}");
+            assert_eq!(std::fs::read(out.join("sparse.bin")).unwrap(), b"kept");
+        }
+    }
+
+    #[test]
+    fn extract_with_expand_cancelled_under_atomic_staging_leaves_no_destination() {
+        let (dir, archive) = mostly_hole();
+        let out = dir.path().join("out");
+        let mut progress = PollCounter::cancelling_at(10);
+
+        let error = ExtractRequest::new(&expand())
+            .with_options(options(Staging::Atomic, ExistingFiles::default()))
+            .with_progress(&mut progress)
+            .extract(&archive, &out)
+            .unwrap_err();
+
+        assert!(error.is_cancelled(), "{error:?}");
+        assert!(
+            !out.exists(),
+            "an atomic extraction that is cancelled publishes nothing"
         );
     }
 }

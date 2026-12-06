@@ -85,10 +85,23 @@ mod abort;
     test,
     expect(dead_code, reason = "napi registers its functions outside test builds")
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "NoArg slots refuse the former positional tail (#1397); verified: an expect on the fn, above or below #[napi], is reported unfulfilled with napi-derive 3.7.1, so the module carries it"
+)]
 mod buffer;
 #[cfg_attr(
     test,
     expect(dead_code, reason = "napi registers its functions outside test builds")
+)]
+mod call_args;
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "napi registers its functions outside test builds")
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "NoArg slots refuse the former positional tail (#1397); verified: an expect on the fn, above or below #[napi], is reported unfulfilled with napi-derive 3.7.1, so the module carries it"
 )]
 mod callback;
 mod config;
@@ -96,6 +109,10 @@ mod error;
 #[cfg_attr(
     test,
     expect(dead_code, reason = "napi registers its functions outside test builds")
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "NoArg slots refuse the former positional tail (#1397); verified: an expect on the fn, above or below #[napi], is reported unfulfilled with napi-derive 3.7.1, so the module carries it"
 )]
 mod memory;
 mod mirror;

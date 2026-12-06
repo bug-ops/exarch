@@ -354,7 +354,7 @@ fn a_census_that_decoded_the_window_serves_a_looser_config() {
     let looser = config_with_memory(ZipConsistencyPolicy::Enforce, 4 * MIB);
     let opened_default = open_bytes(built.bytes, &SecurityConfig::default());
     assert!(opened_default.serves(&looser));
-    extract_with(opened_default.rebind(&looser)).unwrap();
+    extract_with(opened_default.rebind(&looser).unwrap()).unwrap();
 }
 
 #[test]

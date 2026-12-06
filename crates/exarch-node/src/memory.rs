@@ -344,11 +344,12 @@ pub struct MemoryCallArgs {
     pub path_model: Option<PathModel>,
     /// The archive format; detected from the leading bytes if omitted.
     pub format: Option<ArchiveType>,
+    /// The password of an encrypted ZIP or 7z archive, as a `Uint8Array`.
+    pub password: Option<Uint8Array>,
+    // Keep last: a later conversion that throws would lose its exception.
     /// An `AbortSignal` that rejects the call with `ABORT_ERR`.
     #[napi(ts_type = "AbortSignalLike")]
     pub signal: Option<AbortBinding>,
-    /// The password of an encrypted ZIP or 7z archive, as a `Uint8Array`.
-    pub password: Option<Uint8Array>,
 }
 
 /// The trailing arguments of `extractArchiveToMemorySync`.
@@ -379,11 +380,12 @@ pub struct MemoryProgressCallArgs {
     /// bytesWritten])`.
     #[napi(ts_type = "(err: Error | null, arg: ProgressArgs) => any")]
     pub progress: Option<ProgressCallback>,
+    /// The password of an encrypted ZIP or 7z archive, as a `Uint8Array`.
+    pub password: Option<Uint8Array>,
+    // Keep last: a later conversion that throws would lose its exception.
     /// An `AbortSignal` that rejects the call with `ABORT_ERR`.
     #[napi(ts_type = "AbortSignalLike")]
     pub signal: Option<AbortBinding>,
-    /// The password of an encrypted ZIP or 7z archive, as a `Uint8Array`.
-    pub password: Option<Uint8Array>,
 }
 
 /// The trailing arguments of `extractArchiveToMemoryWithProgressSync`.

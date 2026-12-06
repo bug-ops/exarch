@@ -1525,10 +1525,10 @@ export interface CallbackCallArgs {
   pathModel?: PathModel
   /** The archive format; detected from the leading bytes if omitted. */
   format?: ArchiveType
-  /** An `AbortSignal` that rejects the call with `ABORT_ERR`. */
-  signal?: AbortSignalLike
   /** The password of an encrypted ZIP or 7z archive, as a `Uint8Array`. */
   password?: Uint8Array
+  /** An `AbortSignal` that rejects the call with `ABORT_ERR`. */
+  signal?: AbortSignalLike
 }
 
 /** The trailing arguments of `extractArchiveToCallbackSync`. */
@@ -2924,10 +2924,10 @@ export interface MemoryCallArgs {
   pathModel?: PathModel
   /** The archive format; detected from the leading bytes if omitted. */
   format?: ArchiveType
-  /** An `AbortSignal` that rejects the call with `ABORT_ERR`. */
-  signal?: AbortSignalLike
   /** The password of an encrypted ZIP or 7z archive, as a `Uint8Array`. */
   password?: Uint8Array
+  /** An `AbortSignal` that rejects the call with `ABORT_ERR`. */
+  signal?: AbortSignalLike
 }
 
 /** A directory the archive names explicitly. */
@@ -2993,10 +2993,10 @@ export interface MemoryProgressCallArgs {
    * bytesWritten])`.
    */
   progress?: (err: Error | null, arg: ProgressArgs) => any
-  /** An `AbortSignal` that rejects the call with `ABORT_ERR`. */
-  signal?: AbortSignalLike
   /** The password of an encrypted ZIP or 7z archive, as a `Uint8Array`. */
   password?: Uint8Array
+  /** An `AbortSignal` that rejects the call with `ABORT_ERR`. */
+  signal?: AbortSignalLike
 }
 
 /** The trailing arguments of `extractArchiveToMemoryWithProgressSync`. */
@@ -3116,10 +3116,10 @@ export interface ProgressCallArgs {
    * bytesWritten])`.
    */
   progress?: (err: Error | null, arg: ProgressArgs) => any
-  /** An `AbortSignal` that rejects the call with `ABORT_ERR`. */
-  signal?: AbortSignalLike
   /** The password of an encrypted ZIP or 7z archive, as a `Uint8Array`. */
   password?: Uint8Array
+  /** An `AbortSignal` that rejects the call with `ABORT_ERR`. */
+  signal?: AbortSignalLike
 }
 
 /**

@@ -333,7 +333,11 @@ mod enabled_platforms {
             let archive = archive_with_two_segments(&dir);
             let out = dir.path().join("out");
             std::fs::create_dir(&out).unwrap();
-            std::fs::write(out.join("sparse.bin"), vec![b'X'; 2 * REAL as usize]).unwrap();
+            std::fs::write(
+                out.join("sparse.bin"),
+                vec![b'X'; 2 * usize::try_from(REAL).unwrap()],
+            )
+            .unwrap();
 
             ExtractRequest::new(&expand())
                 .with_options(options(staging, ExistingFiles::Overwrite))

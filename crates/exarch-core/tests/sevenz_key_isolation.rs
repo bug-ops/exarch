@@ -30,11 +30,13 @@ use std::time::Duration;
 
 use exarch_core::ArchiveError;
 use exarch_core::ArchiveReader;
+use exarch_core::CallbackEntry;
 use exarch_core::CallbackError;
 use exarch_core::EncryptionRefusal;
 use exarch_core::ExtractRequest;
 use exarch_core::ListRequest;
 use exarch_core::Malformation;
+use exarch_core::MemoryEntry;
 use exarch_core::MemoryExtractRequest;
 use exarch_core::NoopProgress;
 use exarch_core::Password;
@@ -565,4 +567,83 @@ fn extract_blocks_with_a_pair_other_than_the_headers_pay_for_it() -> TestResult 
     let refused = extract(bytes, HEADER_RESERVE, b"alpha").unwrap_err();
     assert!(is_kdf_refusal(&refused), "{refused:?}");
     Ok(())
+}
+
+/// 7-Zip 26.06 folders that combine a BCJ2 coder with four AES coders
+/// (`BCJ2 LZMA2 LZMA LZMA 7zAES x4`), made by `generate_7z_fixtures.sh` from
+/// the `bcj2.7z` payload; the password is `exarch`. The header of the second
+/// is encrypted as well.
+fn bcj2_fixture(name: &str) -> Vec<u8> {
+    std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name),
+    )
+    .unwrap_or_else(|error| panic!("fixture {name}: {error}"))
+}
+
+/// The bytes of the only file of a 7z, extracted under `budget`.
+fn only_file(bytes: Vec<u8>, budget: u64, secret: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    let mut files = Vec::new();
+    extract_reader_to_callback(
+        ArchiveReader::seekable(Cursor::new(bytes), SeekableFormat::SevenZ),
+        &request(budget, secret),
+        |_, entry| {
+            if let CallbackEntry::Stored(MemoryEntry::File { data, .. }) = entry {
+                files.push(data);
+            }
+            Ok::<(), std::io::Error>(())
+        },
+        &mut NoopProgress,
+    )
+    .map_err(|error| match error {
+        CallbackError::Archive(error) => error,
+        CallbackError::Callback(error) => ArchiveError::Io(error),
+    })?;
+    assert_eq!(files.len(), 1);
+    Ok(files.remove(0))
+}
+
+#[test]
+fn extract_bcj2_block_with_aes_coders_derives_once_and_decodes() -> TestResult {
+    let plain = only_file(bcj2_fixture("bcj2.7z"), 1 << POWER, b"unused")?;
+    let one_derivation = 1u64 << 19;
+
+    let decoded = only_file(bcj2_fixture("bcj2-aes.7z"), one_derivation, b"exarch")?;
+    assert_eq!(decoded, plain);
+
+    let refused =
+        only_file(bcj2_fixture("bcj2-aes.7z"), one_derivation - 1, b"exarch").unwrap_err();
+    assert!(is_kdf_refusal(&refused), "{refused:?}");
+    Ok(())
+}
+
+#[test]
+fn extract_bcj2_block_under_an_encrypted_header_pays_the_header_reservation_only() -> TestResult {
+    let plain = only_file(bcj2_fixture("bcj2.7z"), 1 << POWER, b"unused")?;
+
+    let decoded = only_file(
+        bcj2_fixture("bcj2-aes-header.7z"),
+        HEADER_RESERVE,
+        b"exarch",
+    )?;
+    assert_eq!(decoded, plain);
+
+    let refused = only_file(
+        bcj2_fixture("bcj2-aes-header.7z"),
+        HEADER_RESERVE - 1,
+        b"exarch",
+    )
+    .unwrap_err();
+    assert!(is_kdf_refusal(&refused), "{refused:?}");
+    Ok(())
+}
+
+#[test]
+fn extract_bcj2_block_with_aes_coders_under_a_wrong_password_is_refused_not_decoded() {
+    let error = only_file(bcj2_fixture("bcj2-aes.7z"), 1 << 24, b"wrong").unwrap_err();
+    assert!(
+        !matches!(cause(&error), ArchiveError::Io(_)),
+        "a wrong password must be a typed refusal: {error:?}"
+    );
 }

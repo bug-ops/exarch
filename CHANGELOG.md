@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
-- Node: eight functions (`listArchiveBytesWithProgress`, `verifyArchiveBytesWithProgress`, `extractArchiveToCallback[Sync]`, `extractArchiveToMemory[Sync]`, `extractArchiveToMemoryWithProgress[Sync]`) take their trailing arguments as one `args` object; `null` in a field now throws, and an old positional tail is refused (#1398, #PR).
-- Node: the eight in-memory functions throw `InvalidArg` synchronously for an unknown `args` field, a non-object `args` or an extra positional argument (#PR).
+- Node: eight functions (`listArchiveBytesWithProgress`, `verifyArchiveBytesWithProgress`, `extractArchiveToCallback[Sync]`, `extractArchiveToMemory[Sync]`, `extractArchiveToMemoryWithProgress[Sync]`) take their trailing arguments as one `args` object; `null` in a field now throws, and an old positional tail is refused (#1398, #1403).
+- Node: the eight in-memory functions throw `InvalidArg` synchronously for an unknown `args` field, a non-object `args` or an extra positional argument (#1403).
 - Core: a TAR ambiguity error is now `FfiKind::TarAmbiguity { refusal }` carrying the new `TarRefusalKind`, not `InvalidArchive` with a sub-code; Python exposes `tar_refusal`, Node `tarRefusal` (#1398).
 - Core: a hardlink target that cannot be resolved (out of descriptors or memory, name too long, destination not openable) now reports `IO_ERROR` instead of `HARDLINK_ESCAPE` (#1398).
 
@@ -25,12 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CLI: `extract` of an encrypted-header 7z derives the header key once, reusing the archive opened for the pre-listing (#1380).
 - Dependencies: the `zstd` manifest floor is 0.14.5, so a downstream build cannot resolve the vulnerable 0.14.4 (#1380).
 - TAR: PAX sparse records stay refused under `tar_sparse`; the decision is documented and covered by a regression test (#1380).
-- CLI: the `--json` error object carries `tar_refusal` for TAR ambiguity refusals (#PR).
-- Core: 7z `rebind` returns `Result` and re-opens the archive under a config its header does not serve, in every build profile (#PR).
-- Core: tar `expand` extraction of an old GNU sparse entry writes only the data segments on Linux, so writes and disk use follow the archived bytes (#PR).
-- Tests: a BCJ2 + AES 7z block fixture covers the per-pair key derivation bound (#PR).
-- CI: a lint step rejects any `allow` attribute under `crates/` and `fuzz/` (#PR).
-- Dependencies: `pin-project-lite` 0.2.19 in both lockfiles, replacing the yanked 0.2.17 (#PR).
+- CLI: the `--json` error object carries `tar_refusal` for TAR ambiguity refusals (#1403).
+- Core: 7z `rebind` returns `Result` and re-opens the archive under a config its header does not serve, in every build profile (#1403).
+- Core: tar `expand` extraction of an old GNU sparse entry writes only the data segments on Linux, so writes and disk use follow the archived bytes (#1403).
+- Tests: a BCJ2 + AES 7z block fixture covers the per-pair key derivation bound (#1403).
+- CI: a lint step rejects any `allow` attribute under `crates/` and `fuzz/` (#1403).
+- Dependencies: `pin-project-lite` 0.2.19 in both lockfiles, replacing the yanked 0.2.17 (#1403).
 
 ### Fixed
 

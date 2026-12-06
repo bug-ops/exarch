@@ -6,7 +6,7 @@ tags:
 created: 2026-11-23
 status: merged
 related:
-  - "[[spec]]"
+  - "[[013-quota-permit-capability-token/spec]]"
   - "[[001-security-pipeline/spec]]"
 ---
 

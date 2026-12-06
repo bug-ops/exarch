@@ -43,6 +43,5 @@ fixtures live in `tests/fixtures/` and are generated via
 
 ## TODO
 
-- [ ] Integrate with CI pipeline
 - [ ] Add more comprehensive test cases
 - [ ] Add property-based tests with Hypothesis

@@ -169,9 +169,11 @@ CI also runs `pip-audit` over the locked Python dependencies
 
 - `unwrap_used` and `expect_used` are warnings in library and binary code and
   are allowed in tests (`clippy.toml`); use `?` outside tests.
-- Every `#[allow(...)]` carries a `reason = "..."`
-  (`clippy::allow_attributes_without_reason`). Prefer `#[expect(..., reason = "...")]`
-  so the attribute fails when it becomes unnecessary.
+- `#[allow(...)]` and `#![allow(...)]` are banned. Suppress a lint with
+  `#[expect(..., reason = "...")]` on the narrowest item, so the attribute fails
+  when it becomes unnecessary. Clippy (`allow_attributes`,
+  `allow_attributes_without_reason`) and a CI step over `crates/` and `fuzz/`
+  enforce this.
 - `exarch-cli` lints path-based filesystem mutators (`std::fs::write`,
   `File::create`, `rename`, and similar) through `disallowed-methods`: write
   through a directory handle, or add an `#[expect]` with a reason for a
@@ -347,6 +349,9 @@ A version requirement in a manifest must not be newer than the cooldown, or
 `cargo update` and `cargo semver-checks` fail for everyone. The weekly
 `floor-vs-cooldown` job in `.github/workflows/zip-drift.yml` runs
 `cargo update --dry-run` for the workspace and the fuzz crate to catch this.
+
+`cargo deny check` rejects yanked crates in `Cargo.lock` (`deny.toml`); move off
+a yanked version rather than ignoring it.
 
 ## Pull Request Process
 

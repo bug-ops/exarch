@@ -1135,15 +1135,12 @@ pub struct SecurityConfig {
     ///
     /// Each 7z operation derives its AES keys itself and keeps them only for
     /// that operation, so concurrent operations neither share keys nor wait on
-    /// each other. Admission charges one derivation for every change of key
-    /// parameters in archive order, and the derivations an operation performs
-    /// never exceed that charge. A block whose AES coders declare different key
-    /// parameters is refused as an unsupported coder, and an encrypted header
-    /// with more than one AES coder as unreadable.
-    ///
-    /// Blocks that combine several coders in a layout that is not a plain chain
-    /// (such as BCJ2 with several AES coders) are charged for every AES coder,
-    /// so the budget is reached sooner for such archives.
+    /// each other. Admission charges one derivation for each distinct key (salt
+    /// and cycle count), however many coders and blocks use it, and the key of
+    /// an encrypted header is not charged twice; the derivations an operation
+    /// performs never exceed that charge. A block whose AES coders declare
+    /// different key parameters is refused as an unsupported coder, and an
+    /// encrypted header with more than one AES coder as unreadable.
     ///
     /// Default: 2^27 (134,217,728 rounds), including for
     /// [`SecurityConfig::permissive`]. Exposed by both bindings, not by the

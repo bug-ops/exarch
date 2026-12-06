@@ -6,7 +6,7 @@ tags:
 created: 2026-11-23
 status: merged
 related:
-  - "[[spec]]"
+  - "[[002-format-handlers/spec]]"
 ---
 
 # Delta: zip-drift workflow also checks manifest floors against the publish-age cooldown (#1342)

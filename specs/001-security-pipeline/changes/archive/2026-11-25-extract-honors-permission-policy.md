@@ -6,7 +6,7 @@ tags:
 created: 2026-11-22
 status: merged
 related:
-  - "[[spec]]"
+  - "[[001-security-pipeline/spec]]"
   - "[[003-config-api/spec]]"
 ---
 
@@ -15,7 +15,7 @@ related:
 > [!info] Merged into `spec.md` at spec sync of the v0.11.0..main sync (#1308, #1312). Renumbered at sync: FR-059 is FR-060 in `spec.md`, because FR-059 holds the banned-component rule of #1348.
 
 > [!info] Scope
-> Capability: `001-security-pipeline`. Decided by the user. Related deltas: `sanitizer-clears-sticky-bit` (same directory), `specs/003-config-api/changes/extract-honors-permission-policy.md`. Requirement ids continue the table of [[spec]] (last id FR-058; FR-060 is in the sticky-bit delta).
+> Capability: `001-security-pipeline`. Decided by the user. Related deltas: `sanitizer-clears-sticky-bit` (same directory), `specs/003-config-api/changes/extract-honors-permission-policy.md`. Requirement ids continue the table of [[001-security-pipeline/spec]] (last id FR-058; FR-060 is in the sticky-bit delta).
 
 ## ADDED
 

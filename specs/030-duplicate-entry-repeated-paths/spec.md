@@ -30,7 +30,7 @@ related:
 > **Issue**: #1201 (batch PR #1230 branch `feat/1230-batch-11-issues`)
 > **Origin**: tar-minefield parity run (research finding, P2). Suite commit e3060bda2a54631c37d088914a24dddac34e7360.
 > **Decision**: direction A, an opt-in reject mode (user decision, 2026-11-15). The default stays first-wins.
-> **Status**: implemented in the batch PR #1230, unreleased. Deviations are listed in section 9.
+> **Status**: implemented in the batch PR #1230, released in 0.11.0. Deviations are listed in section 9.
 
 > [!abstract]
 > When an archive names one path more than once, exarch keeps the first entry and exits 0, while the reference implementations of the minefield matrix keep the last. A checker that reads the archive with another tool can see different content from what exarch installs. This spec adds `RepeatedPaths::Refuse`, an opt-in policy on `SecurityConfig` under which such an archive is refused with a typed `Violation::RepeatedPath`. Last-wins and a status-quo signal were considered and not chosen.

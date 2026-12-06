@@ -102,7 +102,7 @@ WHEN any exarch function is called with that path
 THEN SecurityViolationError is raised immediately
 ```
 
-> [!note] Unreleased (v0.6.0): boundary validation hoisted to `exarch-core`, exception type changed (#406)
+> [!note] v0.6.0: boundary validation hoisted to `exarch-core`, exception type changed (#406)
 > Both bindings previously hand-rolled null-byte/length checks independently (and had drifted:
 > a full-scan fold vs. a short-circuiting check, inconsistent order). Both now call
 > `exarch_core::validate_raw_path_str()` (checks length before scanning for a null byte, O(1)

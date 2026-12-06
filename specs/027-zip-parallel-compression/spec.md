@@ -23,7 +23,7 @@ related:
 > [!info] Metadata
 > **Issue**: #1027 (batch PR #1230 branch `feat/1230-batch-11-issues`)
 > **Decision**: implement (user decision, 2026-11-15): byte identity between sequential and parallel output, CLI `--threads`.
-> **Status**: implemented in the batch PR #1230, unreleased. Measured on a loaded host with 2000 files of 128 KiB (deflate): `Sequential` +1% against the base, `Threads(4)` median 3.5x (worst round 2.7x). Deviations are listed in section 9.
+> **Status**: implemented in the batch PR #1230, released in 0.11.0. Measured on a loaded host with 2000 files of 128 KiB (deflate): `Sequential` +1% against the base, `Threads(4)` median 3.5x (worst round 2.7x). Deviations are listed in section 9.
 
 > [!abstract]
 > `create_archive` compresses ZIP entries one at a time. This spec adds `Parallelism::{Sequential, Threads(NonZeroUsize)}` on `CreationConfig` and `create --threads <N>`. Both modes route regular files through the same prepared-entry path, so the output depends on the tree and the configuration only, never on the thread count. Sequential output bytes change once relative to 0.10 (documented breaking note).
@@ -32,7 +32,7 @@ related:
 
 ### Problem Statement
 
-For a large many-file DEFLATE or zstd ZIP, compression dominates and entries are independent. The `zip` crate (workspace `~9.4`, stable API in 9.4.1) provides `ZipFileBuilder` and `add_prepared_file`. exarch must keep deterministic output, exact quota and file-count accounting, the staged-create durability model, bounded memory, ordered progress and cancellation, and the read-through-pinned-parent source rule (spec 021 FR-048 to FR-052).
+For a large many-file DEFLATE or zstd ZIP, compression dominates and entries are independent. The `zip` crate (workspace `~9.9`; the API is stable since 9.4.1) provides `ZipFileBuilder` and `add_prepared_file`. exarch must keep deterministic output, exact quota and file-count accounting, the staged-create durability model, bounded memory, ordered progress and cancellation, and the read-through-pinned-parent source rule (spec 021 FR-048 to FR-052).
 
 ### Goal
 

@@ -54,9 +54,9 @@ criterion requires a message that names the alias and the override.
 **Spec reference**: [[spec#FR-025]], [[spec#US-003]]
 **GitHub issue**: #231
 **Acceptance criteria**:
-- [ ] The `InvalidArchive` error message includes the detected alias extension (e.g. `.apk`)
-- [ ] The message explains that the extension is a ZIP-family alias and creation is blocked by default
-- [ ] The message references the `CreationConfig::format` override as the escape hatch
+- [x] The `InvalidArchive` error message includes the detected alias extension (e.g. `.apk`)
+- [x] The message explains that the extension is a ZIP-family alias and creation is blocked by default
+- [x] The message references the `CreationConfig::format` override as the escape hatch
 - [ ] Existing unit test `test_create_archive_zip_family_not_supported` is updated to assert the improved message content
 - [ ] Existing test `test_create_archive_zip_family_override_bypasses_guard` continues to pass
 - [ ] No behaviour change — only the error message text changes

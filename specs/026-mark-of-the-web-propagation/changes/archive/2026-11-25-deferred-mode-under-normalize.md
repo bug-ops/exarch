@@ -6,7 +6,7 @@ tags:
 created: 2026-11-22
 status: merged
 related:
-  - "[[spec]]"
+  - "[[026-mark-of-the-web-propagation/spec]]"
   - "[[001-security-pipeline/spec]]"
 ---
 

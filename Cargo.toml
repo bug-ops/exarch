@@ -13,7 +13,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 authors = ["bug-ops"]
 edition = "2024"
 rust-version = "1.100"
@@ -23,7 +23,7 @@ keywords = ["archive", "extraction", "security", "tar", "zip"]
 categories = ["compression", "filesystem"]
 
 [workspace.dependencies]
-exarch-core = { path = "crates/exarch-core", version = "0.12.0" }
+exarch-core = { path = "crates/exarch-core", version = "0.13.0" }
 exarch-testkit = { path = "crates/exarch-testkit" }
 anyhow = "1.0"
 assert_cmd = "2.2"
@@ -35,14 +35,14 @@ ctrlc = "3.5"
 criterion = "0.8"
 dhat = "0.3"
 flate2 = "1.1"
-globset = { version = "0.4.21", default-features = false }
+globset = { version = "0.4.22", default-features = false }
 indicatif = "0.18"
-landlock = "0.4.7"
+landlock = "0.4.8"
 libc = "0.2"
 liblzma = { version = "0.4.9", features = ["static"] }
 lzma-rust2 = { version = "0.26", default-features = false, features = ["std"] }
 napi = "3.16"
-napi-build = "2.6"
+napi-build = "2.7"
 napi-derive = "3.7"
 predicates = "3.1"
 proptest = "1.12"
@@ -66,7 +66,7 @@ typed-path = { version = "0.13", default-features = false }
 unicode-normalization = "0.1.26"
 walkdir = "2.5"
 windows-sys = "0.61"
-zeroize = "1.9.1"
+zeroize = "1.9.2"
 zip = { version = "~9.9", default-features = false }
 zstd = { version = "0.14.5", default-features = false }
 

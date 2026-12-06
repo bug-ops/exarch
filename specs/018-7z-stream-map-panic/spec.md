@@ -32,7 +32,7 @@ related:
 > **MSRV**: Rust 1.100
 > **Origin**: continuous-improvement finding at HEAD `c95a85b` ; issue #746, fixed by #752 (0.7.0)
 > **Type / priority**: bug (panic / denial of service on untrusted input), P1
-> **Dependency**: `sevenz-rust2` 0.24.1 when implemented (#752); 0.24.2 minimum since v0.8.0 (#770), which rejects the header itself at open; 0.25.0 minimum since #1024
+> **Dependency**: `sevenz-rust2` 0.24.1 when implemented (#752); 0.24.2 minimum since v0.8.0 (#770), which rejects the header itself at open; 0.25.0 minimum since #1024; 0.27.0 since #1398
 > **Status**: implemented in #752, narrowed in v0.8.0 (#751, #770: see FR-002, FR-003 and FR-011 below); the wrapper is `SevenZHeader`, obtained only from `read_sevenz_header` (`formats/sevenz/header.rs`); see the resolutions in section 9
 
 ## 1. Overview
@@ -155,7 +155,7 @@ THEN every such index goes through the validated wrapper
 | FR-009 | THE SYSTEM SHALL keep a regression test that opens the 66-byte upstream vector through `extract_archive`, `verify_archive` and `list_archive` (and the CLI) and asserts `ArchiveError::InvalidArchive` for each | must |
 | FR-010 | THE SYSTEM SHALL ship the vector as a committed fixture that the fuzz seed assembly (`fuzz/seed-corpus.sh`) places into the `sevenz` corpus (location: section 9) | must |
 | FR-011 | WHEN `sevenz-rust2` releases a version that rejects this header at open THE PROJECT SHOULD re-evaluate the open-time check for that case and record the outcome (keep the wrapper, drop only the redundant branch); the check is not blocked on that release. Done for 0.24.2 in #751 and #770 (FR-012) | should |
-| FR-012 | WITH `sevenz-rust2` 0.24.2 as the minimum version (v0.8.0, #770), THE SYSTEM SHALL rely on upstream, which rejects a header with streams info and no files info at open (`no files info`) and builds every table sized to the blocks and files, so `SevenZHeader::check` SHALL retain only the pack-stream-offsets check (the offsets length must equal the pack stream count, which upstream leaves empty for a header that lists pack streams but no blocks); FR-002 and FR-003 are no longer checked by exarch for the block, file and span tables, and the 66-byte vector still yields `InvalidArchive` with the `failed to open 7z archive:` prefix through `list`, `verify` and `extract`; the minimum is 0.25.0 since #1024 (see [[002-format-handlers/spec]] FR-070) | must |
+| FR-012 | WITH `sevenz-rust2` 0.24.2 as the minimum version (v0.8.0, #770), THE SYSTEM SHALL rely on upstream, which rejects a header with streams info and no files info at open (`no files info`) and builds every table sized to the blocks and files, so `SevenZHeader::check` SHALL retain only the pack-stream-offsets check (the offsets length must equal the pack stream count, which upstream leaves empty for a header that lists pack streams but no blocks); FR-002 and FR-003 are no longer checked by exarch for the block, file and span tables, and the 66-byte vector still yields `InvalidArchive` with the `failed to open 7z archive:` prefix through `list`, `verify` and `extract`; the minimum was 0.25.0 from #1024 and is 0.27.0 since #1398 (see [[002-format-handlers/spec]] FR-070) | must |
 
 ## 4. Non-Functional Requirements
 

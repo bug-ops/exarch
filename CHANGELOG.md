@@ -7,39 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-06
+
 ### Breaking
 
-- Node: eight functions (`listArchiveBytesWithProgress`, `verifyArchiveBytesWithProgress`, `extractArchiveToCallback[Sync]`, `extractArchiveToMemory[Sync]`, `extractArchiveToMemoryWithProgress[Sync]`) take their trailing arguments as one `args` object; `null` in a field now throws, and an old positional tail is refused (#1398, #1403).
-- Node: the eight in-memory functions throw `InvalidArg` synchronously for an unknown `args` field, a non-object `args` or an extra positional argument (#1403).
-- Core: a TAR ambiguity error is now `FfiKind::TarAmbiguity { refusal }` carrying the new `TarRefusalKind`, not `InvalidArchive` with a sub-code; Python exposes `tar_refusal`, Node `tarRefusal` (#1398).
-- Core: a hardlink target that cannot be resolved (out of descriptors or memory, name too long, destination not openable) now reports `IO_ERROR` instead of `HARDLINK_ESCAPE` (#1398).
+- Node: eight in-memory functions (`extractArchiveToMemory*`, `extractArchiveToCallback*`, `list`/`verifyArchiveBytesWithProgress`) take their trailing arguments as one `args` object and throw `InvalidArg` on a positional tail, unknown field or non-object; a `null` field throws (#1398, #1403).
+- Core: TAR ambiguity errors are `FfiKind::TarAmbiguity { refusal }` with the new `TarRefusalKind` instead of `InvalidArchive`; exposed as `tar_refusal` in Python and `tarRefusal` in Node (#1398).
+- Core: an unresolvable hardlink target (resource limits, long name, unopenable destination) reports `IO_ERROR` instead of `HARDLINK_ESCAPE` (#1398).
 
 ### Changed
 
-- Dependencies: `sevenz-rust2` 0.27, `lzma-rust2` 0.26 and `zip` 9.9; closes the GHSA-98mg repeated files-info property cost in 7z (#1398).
-- Core: 7z key-derivation admission charges each distinct key pair once and takes its limit from the opened header (#1398).
-- Core: 7z wire constants and the CRC helper live in one `sevenz::wire` module (#1398).
-- Core: the TAR sparse exemption is one value in the budget state, and the CLI refusal hint reads `TarRefusalKind` (#1398).
-- Lint: every `#[allow]` is now `#[expect]` with a reason and `clippy::allow_attributes` is enabled (#1398).
-- Core: a link target spelled through an alternate 8.3 name is refused as `ShortNameAlias` instead of a destination escape (#1380).
-- CLI: `extract` of an encrypted-header 7z derives the header key once, reusing the archive opened for the pre-listing (#1380).
-- Dependencies: the `zstd` manifest floor is 0.14.5, so a downstream build cannot resolve the vulnerable 0.14.4 (#1380).
-- TAR: PAX sparse records stay refused under `tar_sparse`; the decision is documented and covered by a regression test (#1380).
 - CLI: the `--json` error object carries `tar_refusal` for TAR ambiguity refusals (#1403).
-- Core: 7z `rebind` returns `Result` and re-opens the archive under a config its header does not serve, in every build profile (#1403).
-- Core: tar `expand` extraction of an old GNU sparse entry writes only the data segments on Linux, so writes and disk use follow the archived bytes (#1403).
-- Tests: a BCJ2 + AES 7z block fixture covers the per-pair key derivation bound (#1403).
-- CI: a lint step rejects any `allow` attribute under `crates/` and `fuzz/` (#1403).
-- Dependencies: `pin-project-lite` 0.2.19 in both lockfiles, replacing the yanked 0.2.17 (#1403).
-- Dependencies: the fuzz lockfile drops the yanked `sha2` 0.11.2 and `cargo deny` now denies yanked crates (#1406).
-- Core: a listed ZIP handle or TAR spool that does not serve the extraction config is dropped and the archive decoded again, in every build profile (#1406).
+- Core: a link target spelled through an alternate 8.3 name is refused as `ShortNameAlias` instead of a destination escape (#1380).
+- Core: 7z key derivation is charged once per distinct key pair, and `extract` derives an encrypted header key once (#1380, #1398).
+- Core: cached 7z, ZIP and TAR listing state that does not serve the extraction config is discarded and the archive reopened, in every build profile (#1403, #1406).
+- Core: on Linux, `expand` extraction of an old GNU sparse TAR entry writes only its data segments (#1403).
+- Dependencies: `sevenz-rust2` 0.27 (closes the GHSA-98mg 7z header cost), `lzma-rust2` 0.26, `zip` 9.9, `zstd` floor 0.14.5, yanked crates replaced and now denied, routine patch updates (#1376, #1377, #1380, #1398, #1403, #1406).
+- Internal: 7z wire module, `#[expect]` replaces every `#[allow]` with a CI check, new regression tests (#1380, #1398, #1403).
 
 ### Fixed
 
-- Node: a refused call no longer leaves an `abort` listener on the `AbortSignal`; in an `args` object a bad `password` is reported before a bad `signal` (#1406).
-- Windows: the run record keys remembered 8.3 spellings by parent identity and name, so long paths no longer exhaust its budget (#1380).
-- Windows: the 7z pre-pass and the directory walker's symlink hop vet alternate 8.3 spellings before any write (#1380).
-- Core: creation on Windows reads a directory's current modification time instead of the possibly stale one from the directory listing (#1378).
+- Node: a refused call no longer leaves an `abort` listener on the `AbortSignal`, and a bad `password` in `args` is reported before a bad `signal` (#1406).
+- Windows: the 7z pre-pass and symlink traversal vet alternate 8.3 spellings before any write, and long paths no longer exhaust the spelling budget (#1380).
+- Windows: creation records a directory's current modification time, not the stale one from the directory listing (#1378).
 
 ## [0.12.0] - 2026-11-25
 
@@ -2461,7 +2451,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 64KB reusable copy buffers
 - LRU cache for symlink target resolution
 
-[Unreleased]: https://github.com/bug-ops/exarch/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/bug-ops/exarch/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/bug-ops/exarch/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/bug-ops/exarch/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/bug-ops/exarch/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/bug-ops/exarch/compare/v0.9.0...v0.10.0

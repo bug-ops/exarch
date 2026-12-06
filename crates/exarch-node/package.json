@@ -1,6 +1,6 @@
 {
   "name": "exarch-rs",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Memory-safe archive extraction library with built-in security validation",
   "main": "index.js",
   "types": "index.d.ts",
@@ -60,7 +60,7 @@
     "check:ci": "biome check ."
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.9",
+    "@biomejs/biome": "^2.6.10",
     "@napi-rs/cli": "^3.11.1",
     "typescript": "^7.0.2"
   },

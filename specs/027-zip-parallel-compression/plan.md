@@ -57,7 +57,7 @@ pub enum Parallelism { Sequential, Threads(NonZeroUsize) }
 
 | System | Direction | Protocol | Notes |
 |--------|-----------|----------|-------|
-| `zip` 9.4 | outbound | `ZipFileBuilder`, `PreparedZipFile`, `add_prepared_file` | stable API, version not pinned exactly |
+| `zip` 9.x | outbound | `ZipFileBuilder`, `PreparedZipFile`, `add_prepared_file` | stable API, version not pinned exactly |
 | Spec 021 staging | inbound | staged file, fsync, rename | unchanged |
 
 ## 6. Security

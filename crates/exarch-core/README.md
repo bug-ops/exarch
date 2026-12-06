@@ -14,7 +14,7 @@ This crate is part of the [exarch](https://github.com/bug-ops/exarch) workspace.
 
 ```toml
 [dependencies]
-exarch-core = "0.12"
+exarch-core = "0.13"
 ```
 
 > [!IMPORTANT]
@@ -237,6 +237,8 @@ match extract_archive("archive.tar.gz", "/output", &SecurityConfig::default()) {
     Err(e) => eprintln!("Extraction failed: {}", e),
 }
 ```
+
+A TAR header that readers resolve differently, or that is not valid TAR, is `ArchiveError::TarAmbiguity`. `ArchiveError::ffi_kind()` reports it as `FfiKind::TarAmbiguity { refusal }`, and `TarAmbiguity::refusal_kind()` gives the same `TarRefusalKind`: `Malformed`, `Ambiguous`, `Unsupported`, `MetadataLimit` or `SparseOptIn` (the last is accepted with `TarSparsePolicy::Expand` when the sparse map is unambiguous).
 
 ## Performance
 

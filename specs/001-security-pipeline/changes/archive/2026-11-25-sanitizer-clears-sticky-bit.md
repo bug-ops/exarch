@@ -6,7 +6,7 @@ tags:
 created: 2026-11-22
 status: merged
 related:
-  - "[[spec]]"
+  - "[[001-security-pipeline/spec]]"
 ---
 
 # Delta: sanitizer clears the sticky bit (#1305) and verify judges special bits in every format (#1307)

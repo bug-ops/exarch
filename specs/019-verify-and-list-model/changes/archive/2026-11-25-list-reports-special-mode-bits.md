@@ -6,7 +6,7 @@ tags:
 created: 2026-11-22
 status: merged
 related:
-  - "[[spec]]"
+  - "[[019-verify-and-list-model/spec]]"
   - "[[001-security-pipeline/spec]]"
 ---
 

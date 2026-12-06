@@ -11,7 +11,7 @@ tags:
   - parity
   - rust
 created: 2026-11-06
-updated: 2026-11-25
+updated: 2026-12-06
 status: implemented
 related:
   - "[[constitution]]"
@@ -32,7 +32,7 @@ related:
 > **Subsystem**: exarch-core / `formats::{zip,sevenz}`, `config`, `request`, `security` (`QuotaTracker`, `validate_compression_ratio`), error classification; surfaces in `exarch-cli`, `exarch-python`, `exarch-node`
 > **MSRV**: Rust 1.100
 > **Origin**: #1001 (competitive parity research, P4). Classification history: closed #83, #96, #171, #658.
-> **Status**: implemented in the batch PR #1230 (branch `feat/1230-batch-11-issues`, issue #1023) and refined in the batch of #1237 to #1246 (branch `feat/1244-batch-10-issues`), unreleased. The three Ask First items of section 9 were decided by the user on 2026-11-15. The deviations that remain are listed in section 9 ("Deviations"); the requirements carry the live behavior.
+> **Status**: implemented in the batch PR #1230 (branch `feat/1230-batch-11-issues`, issue #1023) and refined in the batch of #1237 to #1246 (branch `feat/1244-batch-10-issues`), released in 0.11.0. The three Ask First items of section 9 were decided by the user on 2026-11-15. The deviations that remain are listed in section 9 ("Deviations"); the requirements carry the live behavior.
 > **Decision**: implement (user decision, recorded in plan rev 2; recommendations accepted 2026-11-15), read-only, not `wontfix`. The criteria of the research draft (DC-1 to DC-5) are replaced by the go/no-go criteria of section 7 that the implementation PR must meet.
 
 ## 1. Overview
@@ -72,9 +72,9 @@ A caller who supplies the correct password can extract, list and verify password
 
 | Topic | Decision (plan rev 2 and rev 3) |
 |-------|-------------------------------|
-| Scope v1 | Read only. ZIP WinZip AES (AE-1, AE-2; 128, 192, 256) through zip's `aes-crypto` feature; 7z AES-256/SHA-256 content and header-encrypted 7z through sevenz-rust2 0.25 (`Archive::is_file_encrypted`). ZipCrypto stays refused with a typed reason (weak cipher, 1-in-256 verifier false accepts); opt-in is a later decision. Creating encrypted archives is out of scope |
+| Scope v1 | Read only. ZIP WinZip AES (AE-1, AE-2; 128, 192, 256) through zip's `aes-crypto` feature; 7z AES-256/SHA-256 content and header-encrypted 7z through sevenz-rust2 (`Archive::is_file_encrypted`; 0.27 since #1398). ZipCrypto stays refused with a typed reason (weak cipher, 1-in-256 verifier false accepts); opt-in is a later decision. Creating encrypted archives is out of scope |
 | Solid 7z | Refused independently of encryption |
-| Advisory floor | zip at least 9.0.5; the workspace pins `zip = "~9.4"` (lockfile 9.4.1), which exceeds it. The three GHSA ids above are the record; no researcher step is needed |
+| Advisory floor | zip at least 9.0.5; the workspace pins `zip = "~9.9"` (lockfile 9.9.0), which exceeds it. The three GHSA ids above are the record; no researcher step is needed |
 | Bindings | Python accepts `bytearray` only; Node accepts `Buffer` only. `bytes` and `str` (Python) and strings (Node) are refused: immutable, cannot be wiped |
 
 ### Out of Scope
@@ -206,7 +206,7 @@ THEN the operation fails with KdfCostExceeded before the first content derivatio
 
 | ID | Requirement | Priority |
 |----|------------|----------|
-| FR-030 | Per derivation, THE SYSTEM SHALL inherit sevenz-rust2 0.25's bound: `NumCyclesPower` above 24 (`MAX_AES_CYCLES_POWER`, `encryption/aes.rs`) is rejected upstream, at most 2^24 SHA-256 rounds. For a header-encrypted 7z the key is derived inside `Archive::read`, before exarch sees any coder, so v1 has no per-derivation knob; a test pins the upstream cap | must |
+| FR-030 | Per derivation, THE SYSTEM SHALL inherit sevenz-rust2's bound (unchanged in 0.27): `NumCyclesPower` above 24 (`MAX_AES_CYCLES_POWER`, `encryption/aes.rs`) is rejected upstream, at most 2^24 SHA-256 rounds. For a header-encrypted 7z the key is derived inside `Archive::read`, before exarch sees any coder, so v1 has no per-derivation knob; a test pins the upstream cap | must |
 | FR-031 | Power `0x3F` ("raw key" mode, no KDF) in a content coder SHALL be refused as `WeakEncryptionRefused`, detected from the coder properties during admission. It cannot be refused for an encrypted header before the header is read, because the key is built inside `Archive::read`, and after the read exarch no longer sees the header coder properties, so the check is made by the header probe instead: WHEN the probe models the encoded header, ANY AES coder of it (every coder with the AES method id, not only the first) whose properties select raw-key mode (power `0x3F`) SHALL be refused as `WeakEncryptionRefused` in `list`, `verify` and `extract`, given a UTF-8 password, before `Archive::read`; with no password it stays `PasswordRequired` (FR-020 order). Coder properties that do not parse count as a derived key. WHEN the probe does not model the header (unmodelled or not applicable) behavior is unchanged and no raw-key check is claimed; refusing it there would need an upstream change. Raw-key mode runs no KDF, so it adds no CPU risk; it only means the key is the password bytes themselves | must |
 | FR-032 | `SecurityConfig::max_kdf_work` (a Rust, Python and Node setting; the CLI has no flag for it) (`NonZeroU64`, SHA-256 rounds; default 2^27) SHALL bound the key-derivation work of one operation, and the meaning is per operation: the operation's own derivations are the only ones charged. Accounting (below) is charged at admission, before any content block is decoded; over budget is `KdfCostExceeded`. There is no mid-operation re-charge, because no key slot is shared. A nested operation has its own budget and is not charged to the outer one. Admission SHALL refuse any power above 24 as FR-047 states (power `0x3F` as `WeakEncryptionRefused` per FR-031, powers 25 to `0x3E` as `KdfCostExceeded`) before computing `2^power`, and SHALL sum with saturating addition (#1351, #1352, #1372) | must |
 | FR-033 | ZIP AES uses PBKDF2-HMAC-SHA1 at a fixed 1000 iterations per entry; its cost is bounded by `max_file_count`, stated in the docs and not charged against `max_kdf_work` | must |
@@ -217,12 +217,12 @@ THEN the operation fails with KdfCostExceeded before the first content derivatio
 
 #### Accounting of `max_kdf_work`
 
-The budget bounds the key-derivation work that an operation performs (FR-032). Admission walks the AES content blocks in archive order and charges `2^power` for each derivation; consecutive blocks that declare the same (power, salt) pair request one derivation, and the first content block always counts. For a header-encrypted 7z, `2^24` is reserved up front for the header derivation, which exarch cannot observe. The charge is the derivations the operation performs, each (power, salt) pair once and not re-charged, also when the pair returns after another one (FR-044, FR-049); a header-encrypted 7z reserves `2^24` until the header pair is known, and then the header derivation is the pair's single derivation: an archive whose content blocks reuse the header pair needs only the reservation (FR-045, FR-049).
+The budget bounds the key-derivation work that an operation performs (FR-032). Admission walks the AES content blocks in archive order and charges `2^power` once per distinct (power, salt) pair, also when the pair returns after another one (FR-044, FR-049). For a header-encrypted 7z, `2^24` is reserved up front for the header derivation, and the header pair is prepaid: an archive whose content blocks reuse it needs only the reservation (FR-045, FR-049).
 
 Consequences:
 
 - A default-config encrypted 7z has one block per file (`SolidArchives::Refuse`). A local `7z` run (`7z a -t7z -ms=off -mhc=off -p...`, 4 files) writes one (power, empty salt) pair for every block, so such an archive requests one derivation at any file count; the plaintext-twin test with 300 files pins this.
-- An archive whose blocks declare many distinct pairs is charged for each change and fails with `KdfCostExceeded` before the first content derivation once the budget is spent. A writer that uses a distinct salt per file therefore meets a file-count limit at `max_kdf_work / 2^power` blocks; `max_kdf_work` raises it, and the default is accepted as documented (Q4).
+- An archive whose blocks declare many distinct pairs is charged once for each distinct pair and fails with `KdfCostExceeded` before the first content derivation once the budget is spent. A writer that uses a distinct salt per file therefore meets a file-count limit at `max_kdf_work / 2^power` blocks; `max_kdf_work` raises it, and the default is accepted as documented (Q4).
 - Concurrent operations never affect each other's budget: each derives its own keys (FR-044).
 - A nested operation (an encrypted 7z extracted from a callback or sink of the outer one) is charged to its own budget only; the nested-pipeline boundary of #1348 is removed on purpose.
 - Residual limits: other `sevenz-rust2` users in the process are outside the accounting.
@@ -391,5 +391,5 @@ The implementation PR meets all of these or does not merge:
 - [[020-reader-sink-and-in-memory-api/spec]] — in-memory API and request types
 - [[025-cli-landlock-sandbox/spec]] — the sandbox grant never widens for a password source
 - [zip-rs/zip2](https://github.com/zip-rs/zip2) — advisories GHSA-8hxf-qr8p-62x4, GHSA-c9rm-qm35-rhqf, GHSA-v59p-pxfc-8xvf
-- [sevenz-rust2](https://github.com/hasenbanck/sevenz-rust2) 0.25.0 — `encryption/aes.rs` (`MAX_AES_CYCLES_POWER`)
+- [sevenz-rust2](https://github.com/hasenbanck/sevenz-rust2) 0.27.0 — `encryption/aes.rs` (`MAX_AES_CYCLES_POWER`)
 - Issue #1001; closed classification history #83, #96, #171, #658

@@ -29,7 +29,7 @@ related:
 > **Subsystem**: `exarch-cli` (process setup around extract, list and verify). No change to `exarch-core`, `exarch-python`, `exarch-node` or the library API.
 > **Issues**: #1025 (implementation), #1231 (the forced-exit test whose seam shares the startup order); batch PR #1230 branch `feat/1230-batch-11-issues`. Refined by #1244 (stage a missing destination under the sandbox) and #1245 (stall ready line) in the batch branch `feat/1244-batch-10-issues`.
 > **Decision**: implement (user decision, 2026-11-15), Linux only, opt-in, defense in depth.
-> **Status**: implemented in the batch PR #1230 and refined in the batch of #1237 to #1246, unreleased. The Linux backend is type-checked and linted on macOS; its first real execution is the Ubuntu CI job with `EXARCH_REQUIRE_LANDLOCK=1`. The deviations are in the table of section 9.
+> **Status**: implemented in the batch PR #1230 and refined in the batch of #1237 to #1246, released in 0.11.0. The Linux backend is type-checked and linted on macOS; its first real execution is the Ubuntu CI job with `EXARCH_REQUIRE_LANDLOCK=1`. The deviations are in the table of section 9.
 
 > [!abstract]
 > All containment in exarch is user-space. A kernel-enforced backstop turns a future logic bug that would write outside the destination into a failed syscall (`EACCES`). The CLI gains `--sandbox best-effort|require` on `extract`, `list` and `verify`: after the archive and destination are prepared and before untrusted parsing, the process restricts itself with Landlock to the archive and the destination subtree. The sandbox never replaces a user-space check and its status is reported honestly.

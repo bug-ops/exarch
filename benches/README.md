@@ -35,6 +35,7 @@ Located in `crates/exarch-core/benches/`:
   - TAR (uncompressed, gzip, bzip2, xz, zstd)
   - ZIP (stored, deflate)
   - 7z
+  - GNU sparse TAR expansion against a dense entry and a plain member (`tar_sparse`)
   - Different sizes (1MB, 10MB, 100MB)
   - Different structures (many files, nested dirs)
 
@@ -51,6 +52,8 @@ Located in `crates/exarch-core/benches/`:
   - Entry validator orchestration
 
 - **progress.rs** - Progress callback overhead measurement
+
+- **symlink_resolution.rs** - Extraction dominated by link-target resolution
 
 ### Comparison Benchmarks
 
@@ -244,7 +247,7 @@ Ensure workspace uses consistent criterion version:
 ```toml
 # Cargo.toml
 [workspace.dependencies]
-criterion = "0.5"
+criterion = "0.8"
 ```
 
 ## Files
@@ -264,7 +267,8 @@ crates/exarch-core/benches/
 ├── extraction.rs             # Extraction benchmarks
 ├── creation.rs               # Creation benchmarks
 ├── validation.rs             # Validation benchmarks
-└── progress.rs               # Progress callback benchmarks
+├── progress.rs               # Progress callback benchmarks
+└── symlink_resolution.rs     # Link resolution benchmarks
 ```
 
 ## Benchmark Results (v0.2.1)

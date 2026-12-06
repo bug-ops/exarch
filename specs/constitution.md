@@ -35,9 +35,9 @@ status: permanent
 - Language: Rust, MSRV 1.100
 - Targets: native platforms and `wasm32-wasip1` for `exarch-core` and `exarch-cli` (CI job `wasm`, wasmtime smoke test; v0.8.0); FreeBSD, NetBSD and illumos run in `freebsd.yml` and `netbsd-illumos.yml`, Windows volume cases in `windows-volumes.yml`
 - CLI: `clap` 4.x with derive macros
-- Python bindings: `pyo3` 0.29, `maturin`, GIL released during I/O
+- Python bindings: `pyo3` 0.30, `maturin`, GIL released during I/O
 - Node.js bindings: `napi-rs` 3.x, async Promises via tokio thread pool
-- Compression: `flate2` (gz), `bzip2` (bz2), `liblzma` 0.4.9 (xz, static; replaced `xz2` in v0.8.0), `zstd` 0.14.5 floor (zst; #1361), `zip` 9.x (`Cargo.toml` `~9.4`, locked 9.4.1), `typed-path` 0.13 (ZIP entry-name prefix grammar), `sevenz-rust2` 0.25.0 (7z, minimum version) with `lzma-rust2` 0.25 (#1024), `globset` (entry-selection globs, behind the opaque `ExcludePattern`)
+- Compression: `flate2` (gz), `bzip2` (bz2), `liblzma` 0.4.9 (xz, static; replaced `xz2` in v0.8.0), `zstd` 0.14.5 floor (zst; #1361), `zip` 9.x (`Cargo.toml` `~9.9`, locked 9.9.0; #1398), `typed-path` 0.13 (ZIP entry-name prefix grammar), `sevenz-rust2` 0.27.0 (7z, minimum version) with `lzma-rust2` 0.26 (#1398), `globset` (entry-selection globs, behind the opaque `ExcludePattern`)
 - Testing: `cargo nextest`, `proptest` for property-based tests, `criterion` + `dhat` for benchmarks
 
 ## III. Testing (NON-NEGOTIABLE)
@@ -55,6 +55,8 @@ status: permanent
 - `deny(expect_used)` and `deny(unwrap_used)` — use `?` for error propagation
 - `clippy::pedantic` and `clippy::nursery` — all warnings treated as errors
 - `exarch-core` warns crate-wide (one gate in `lib.rs`) on `clippy::indexing_slicing` and `clippy::arithmetic_side_effects` in non-test builds (denied in CI via `-D warnings`); every `#[expect(...)]` carries a `reason` naming the invariant (#1032, #1070)
+- Lint suppression is `#[expect(..., reason = "...")]` only: `clippy::allow_attributes` and `allow_attributes_without_reason` are on, and a CI step rejects any `allow` attribute under `crates/` and `fuzz/` (#1398, #1403)
+- Yanked dependencies are denied (`deny.toml` `yanked = "deny"`, #1406)
 - All `pub` types, traits, functions, and methods require doc comments explaining what and why
 - Formatting: `cargo +nightly fmt --all`
 

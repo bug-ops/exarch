@@ -6,7 +6,7 @@ tags:
 created: 2026-11-23
 status: merged
 related:
-  - "[[spec]]"
+  - "[[003-config-api/spec]]"
   - "[[015-atomic-force-destination-swap-hardening/spec]]"
 ---
 

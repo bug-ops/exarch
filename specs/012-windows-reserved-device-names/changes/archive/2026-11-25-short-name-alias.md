@@ -9,7 +9,7 @@ tags:
 created: 2026-11-24
 status: merged
 related:
-  - "[[spec]]"
+  - "[[012-windows-reserved-device-names/spec]]"
   - "[[001-security-pipeline/spec]]"
 ---
 

@@ -44,6 +44,7 @@ use crate::formats::pinned_dir::Leaf;
 use crate::formats::pinned_dir::PinnedRoot;
 use crate::formats::pinned_dir::VettedDir;
 use crate::formats::short_name;
+use crate::formats::short_name::AliasedName;
 use crate::formats::short_name::Spelling;
 use crate::security::fs_view::LinkBase;
 use crate::security::fs_view::MAX_SYMLINK_HOPS;
@@ -69,14 +70,17 @@ pub(crate) enum Refusal {
     NameTooLong(io::Error),
     /// The host ran out of descriptors or memory; says nothing about the path.
     Resource(io::Error),
+    /// A component is an alternate 8.3 spelling of another entry.
+    ShortNameAlias(AliasedName),
 }
 
 impl Refusal {
     /// The blocker the directory walker reports for this refusal.
-    pub(crate) const fn blocker(&self) -> ParentBlocker {
+    pub(crate) fn into_blocker(self) -> ParentBlocker {
         match self {
             Self::Escape => ParentBlocker::Escape,
             Self::Unresolvable | Self::NameTooLong(_) | Self::Resource(_) => ParentBlocker::Symlink,
+            Self::ShortNameAlias(alias) => ParentBlocker::ShortNameAlias(alias),
         }
     }
 
@@ -95,10 +99,14 @@ impl Refusal {
 
     /// The error link validation reports for `link`.
     pub(crate) fn into_error(self, link: &Path) -> ArchiveError {
-        self.into_failure()
-            .unwrap_or_else(|_| ArchiveError::SymlinkEscape {
-                path: link.to_path_buf(),
-            })
+        match self {
+            Self::ShortNameAlias(alias) => alias.into_violation().into(),
+            other => other
+                .into_failure()
+                .unwrap_or_else(|_| ArchiveError::SymlinkEscape {
+                    path: link.to_path_buf(),
+                }),
+        }
     }
 
     fn of_probe(error: &io::Error) -> Self {
@@ -414,7 +422,7 @@ impl<'r> LinkCursor<'r> {
             .map_err(|e| Refusal::of_probe(&e))?;
         match spelling {
             Spelling::AsListed => Ok(()),
-            Spelling::Alternate => Err(Refusal::Unresolvable),
+            Spelling::Alternate => Err(Refusal::ShortNameAlias(AliasedName::of(name))),
         }
     }
 
@@ -595,6 +603,7 @@ impl<'r> LinkCursor<'r> {
 #[expect(clippy::unwrap_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
+    use crate::Violation;
     use std::assert_matches;
     use std::ffi::OsStr;
     use std::os::unix::fs::symlink;
@@ -670,6 +679,22 @@ mod tests {
             Refusal::Unresolvable.into_error(Path::new("l")),
             ArchiveError::SymlinkEscape { .. }
         );
+    }
+
+    #[test]
+    fn a_short_name_alias_is_a_verdict_reported_as_itself() {
+        let alias = || Refusal::ShortNameAlias(AliasedName::of(OsStr::new("LONGNA~1")));
+
+        assert_matches!(
+            alias().into_error(Path::new("l")),
+            ArchiveError::SecurityViolation {
+                kind: Violation::ShortNameAlias { .. }
+            }
+        );
+        assert_matches!(alias().into_failure(), Err(Refusal::ShortNameAlias(_)));
+        assert_matches!(alias().into_blocker(), ParentBlocker::ShortNameAlias(_));
+        assert_matches!(Refusal::Escape.into_blocker(), ParentBlocker::Escape);
+        assert_matches!(Refusal::Unresolvable.into_blocker(), ParentBlocker::Symlink);
     }
 
     #[test]

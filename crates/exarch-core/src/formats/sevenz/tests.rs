@@ -2129,6 +2129,97 @@ fn an_existing_file_named_by_an_alternate_8_3_spelling_is_not_overwritten() {
     assert_eq!(std::fs::read(&long).unwrap(), b"old");
 }
 
+#[cfg(windows)]
+#[test]
+fn an_alternate_8_3_spelling_later_in_the_archive_is_refused_before_any_write() {
+    let temp = TempDir::new().unwrap();
+    let long = temp.path().join("exarchlongfilename.txt");
+    std::fs::write(&long, b"old").unwrap();
+    let Some(short) = crate::test_utils::short_spelling(&long) else {
+        eprintln!("skipping: the volume has no 8.3 names");
+        return;
+    };
+    let alias = short.file_name().unwrap().to_string_lossy().into_owned();
+
+    let result = extract_forced(
+        make_sevenz_archive(&[("a.txt", b"first"), (alias.as_str(), b"new")]),
+        temp.path(),
+    );
+
+    std::assert_matches!(
+        result,
+        Err(ArchiveError::SecurityViolation {
+            kind: Violation::ShortNameAlias { .. }
+        })
+    );
+    assert!(!temp.path().join("a.txt").exists(), "nothing was written");
+    assert_eq!(std::fs::read(&long).unwrap(), b"old");
+}
+
+#[cfg(windows)]
+#[test]
+fn an_alternate_8_3_spelling_of_a_parent_is_refused_before_any_write() {
+    let temp = TempDir::new().unwrap();
+    let long = temp.path().join("exarchlongdirectoryname");
+    std::fs::create_dir(&long).unwrap();
+    let Some(short) = crate::test_utils::short_spelling(&long) else {
+        eprintln!("skipping: the volume has no 8.3 names");
+        return;
+    };
+    let alias = short.file_name().unwrap().to_string_lossy().into_owned();
+    let nested = format!("{alias}/inner.txt");
+
+    let result = extract_forced(
+        make_sevenz_archive(&[("a.txt", b"first"), (nested.as_str(), b"new")]),
+        temp.path(),
+    );
+
+    std::assert_matches!(
+        result,
+        Err(ArchiveError::SecurityViolation {
+            kind: Violation::ShortNameAlias { .. }
+        })
+    );
+    assert!(!temp.path().join("a.txt").exists(), "nothing was written");
+}
+
+#[cfg(windows)]
+#[test]
+fn an_alternate_8_3_spelling_of_a_directory_entry_is_refused_before_any_write() {
+    use sevenz_rust2::ArchiveEntry;
+    use sevenz_rust2::ArchiveWriter;
+
+    let temp = TempDir::new().unwrap();
+    let long = temp.path().join("exarchlongdirectoryname");
+    std::fs::create_dir(&long).unwrap();
+    let Some(short) = crate::test_utils::short_spelling(&long) else {
+        eprintln!("skipping: the volume has no 8.3 names");
+        return;
+    };
+    let alias = short.file_name().unwrap().to_string_lossy().into_owned();
+    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    let mut file = ArchiveEntry::new_file("a.txt");
+    file.has_stream = true;
+    file.size = 5;
+    writer
+        .push_archive_entry(file, Some(Cursor::new(b"first".to_vec())))
+        .unwrap();
+    writer
+        .push_archive_entry(ArchiveEntry::new_directory(&alias), None::<Cursor<Vec<u8>>>)
+        .unwrap();
+    let data = writer.finish().unwrap().into_inner();
+
+    let result = extract_forced(data, temp.path());
+
+    std::assert_matches!(
+        result,
+        Err(ArchiveError::SecurityViolation {
+            kind: Violation::ShortNameAlias { .. }
+        })
+    );
+    assert!(!temp.path().join("a.txt").exists(), "nothing was written");
+}
+
 #[test]
 fn top_level_and_nested_files_are_written_through_the_owned_parent() {
     let data = make_sevenz_archive(&[("top.txt", b"top"), ("a/b/deep.txt", b"deep")]);

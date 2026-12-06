@@ -412,6 +412,7 @@ impl<'c> DirWalker<'c> {
         links: Links,
     ) -> Result<Hop<'r>> {
         let LinkSite { parent, leaf, .. } = *site;
+        short_name::vet(root, parent, walked, leaf)?;
         let made_by = || {
             occupied_by(Some(Occupant::Symlink), || {
                 root.created().created_here(parent, leaf, walked)
@@ -509,7 +510,7 @@ impl Followed {
             },
             Err(refusal) => match refusal.into_failure() {
                 Ok(error) => Self::Failed(error),
-                Err(verdict) => Self::Blocked(verdict.blocker()),
+                Err(verdict) => Self::Blocked(verdict.into_blocker()),
             },
         }
     }

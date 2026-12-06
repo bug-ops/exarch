@@ -7,13 +7,21 @@
 
 use std::ffi::OsStr;
 use std::io;
+#[cfg(any(windows, test))]
+use std::path::Component;
 use std::path::Path;
 
+#[cfg(any(windows, test))]
+use crate::ArchiveError;
 use crate::Result;
 use crate::Violation;
 use crate::formats::pinned_dir::Leaf;
 use crate::formats::pinned_dir::PinnedRoot;
 use crate::formats::pinned_dir::VettedDir;
+#[cfg(any(windows, test))]
+use crate::formats::run_record::RunRecord;
+#[cfg(any(windows, test))]
+use crate::formats::run_record::SpellingKey;
 use crate::types::safe_path::escaped_component;
 
 #[cfg(any(windows, test))]
@@ -31,6 +39,11 @@ pub(crate) struct ShortNameShape<'a>(&'a str);
 
 #[cfg(any(windows, test))]
 impl<'a> ShortNameShape<'a> {
+    /// The name this shape was recognized in.
+    pub(crate) const fn as_str(self) -> &'a str {
+        self.0
+    }
+
     /// `name` as a short-name shape, or `None` when it cannot be one.
     pub(crate) fn of(name: &'a OsStr) -> Option<Self> {
         let text = name.to_str()?;
@@ -48,6 +61,14 @@ impl<'a> ShortNameShape<'a> {
         let stem_len = stem.chars().count();
         (has_digits && (1..=MAX_STEM_CHARS).contains(&stem_len)).then_some(Self(text))
     }
+}
+
+/// Whether some component of `rel` has the short-name shape, so a walk of it
+/// is worth vetting.
+#[cfg(any(windows, test))]
+pub(crate) fn has_shaped_component(rel: &Path) -> bool {
+    rel.components()
+        .any(|component| matches!(component, Component::Normal(name) if ShortNameShape::of(name).is_some()))
 }
 
 /// How the spelling of an existing entry relates to its parent's listing.
@@ -77,31 +98,33 @@ pub(crate) fn judge(shape: ShortNameShape<'_>, listing: &[Vec<u16>]) -> Spelling
 }
 
 /// [`judge`] for `name`, listing the parent only when the name has the
-/// short-name shape and `known_own` does not already vouch for this exact
-/// spelling. A listing that finds the name is remembered with `remember`, so a
-/// revisited name costs one listing, not one per visit.
+/// short-name shape and `record` does not already vouch for this exact spelling
+/// under `key`. A listing that finds the name is remembered in `record`, so a
+/// revisited name costs one listing, not one per visit; a refusal is never
+/// remembered.
 #[cfg(any(windows, test))]
 pub(crate) fn judge_lazily(
     name: &OsStr,
-    known_own: impl FnOnce() -> bool,
+    key: impl FnOnce(ShortNameShape<'_>) -> SpellingKey,
+    record: &RunRecord,
     list: impl FnOnce() -> io::Result<Vec<Vec<u16>>>,
-    remember: impl FnOnce(),
 ) -> io::Result<Spelling> {
     let Some(shape) = ShortNameShape::of(name) else {
         return Ok(Spelling::AsListed);
     };
-    if known_own() {
+    let key = key(shape);
+    if record.knows_spelling(&key) {
         return Ok(Spelling::AsListed);
     }
     let spelling = judge(shape, &list()?);
     if spelling == Spelling::AsListed {
-        remember();
+        record.note_spelling(key);
     }
     Ok(spelling)
 }
 
 /// How the existing entry `leaf` of `parent`, at `rel` below the root, is
-/// spelled.
+/// spelled; `rel` ends in `leaf`.
 ///
 /// # Errors
 ///
@@ -115,9 +138,9 @@ pub(crate) fn spelling(
 ) -> io::Result<Spelling> {
     judge_lazily(
         leaf.as_os_str(),
-        || root.created().knows_spelling(rel),
+        |shape| SpellingKey::in_dir(parent, rel, shape),
+        root.created(),
         || parent.names(),
-        || root.created().note_spelling(rel),
     )
 }
 
@@ -136,6 +159,23 @@ pub(crate) const fn spelling(
     Ok(Spelling::AsListed)
 }
 
+/// The escaped alternate spelling of an existing entry, kept until the refusal
+/// that names it is reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AliasedName(Box<str>);
+
+impl AliasedName {
+    /// The alternate spelling `name`.
+    pub(crate) fn of(name: &OsStr) -> Self {
+        Self(escaped_component(name).into())
+    }
+
+    /// The refusal that names this spelling.
+    pub(crate) fn into_violation(self) -> Violation {
+        Violation::ShortNameAlias { component: self.0 }
+    }
+}
+
 impl Spelling {
     /// Refuses an alternate spelling of `name`.
     ///
@@ -145,11 +185,28 @@ impl Spelling {
     pub(crate) fn refuse_alternate(self, name: &OsStr) -> Result<()> {
         match self {
             Self::AsListed => Ok(()),
-            Self::Alternate => Err(Violation::ShortNameAlias {
-                component: escaped_component(name).into(),
-            }
-            .into()),
+            Self::Alternate => Err(AliasedName::of(name).into_violation().into()),
         }
+    }
+}
+
+/// `result` with every failure but an alternate-spelling refusal dropped: `Ok`
+/// carries what the walk found, `None` when it failed for another reason and
+/// the write phase is left to report it.
+///
+/// # Errors
+///
+/// `ShortNameAlias` only.
+#[cfg(any(windows, test))]
+pub(crate) fn only_alias<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(
+            alias @ ArchiveError::SecurityViolation {
+                kind: Violation::ShortNameAlias { .. },
+            },
+        ) => Err(alias),
+        Err(_) => Ok(None),
     }
 }
 
@@ -243,41 +300,68 @@ mod tests {
         assert_eq!(judged("ABC~1", &["ABC~12"]), Spelling::Alternate);
     }
 
-    fn lazily(
-        record: &crate::formats::run_record::RunRecord,
+    fn key_of(rel: &Path, shape: ShortNameShape<'_>) -> SpellingKey {
+        SpellingKey::new(
+            crate::formats::file_identity::FileIdentity::Unknown,
+            rel.parent().unwrap(),
+            shape,
+        )
+    }
+
+    fn note(record: &RunRecord, rel: &str) {
+        let rel = Path::new(rel);
+        record.note_spelling(key_of(
+            rel,
+            ShortNameShape::of(rel.file_name().unwrap()).unwrap(),
+        ));
+    }
+
+    fn lazily_counting(
+        record: &RunRecord,
         rel: &str,
         lists: &std::cell::Cell<u32>,
+        keys: &std::cell::Cell<u32>,
     ) -> Spelling {
-        let rel = std::path::Path::new(rel);
+        let rel = Path::new(rel);
         let name = rel.file_name().unwrap();
         judge_lazily(
             name,
-            || record.knows_spelling(rel),
+            |shape| {
+                keys.set(keys.get() + 1);
+                key_of(rel, shape)
+            },
+            record,
             || {
                 lists.set(lists.get() + 1);
                 Ok(listing(&["longnamedirectory", "ABCDEF~1"]))
             },
-            || record.note_spelling(rel),
         )
         .unwrap()
     }
 
-    fn record() -> crate::formats::run_record::RunRecord {
-        crate::formats::run_record::RunRecord::new(crate::formats::run_record::RecordBudget::Full)
+    fn lazily(record: &RunRecord, rel: &str, lists: &std::cell::Cell<u32>) -> Spelling {
+        lazily_counting(record, rel, lists, &std::cell::Cell::new(0))
+    }
+
+    fn record() -> RunRecord {
+        RunRecord::new(crate::formats::run_record::RecordBudget::Full)
     }
 
     #[test]
-    fn a_plain_name_is_never_listed() {
-        let lists = std::cell::Cell::new(0);
+    fn a_plain_name_is_never_listed_and_derives_no_key() {
+        let (lists, keys) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
 
-        assert_eq!(lazily(&record(), "d/plain", &lists), Spelling::AsListed);
-        assert_eq!(lists.get(), 0);
+        assert_eq!(
+            lazily_counting(&record(), "d/plain", &lists, &keys),
+            Spelling::AsListed
+        );
+        assert_eq!((lists.get(), keys.get()), (0, 0));
     }
 
     #[test]
     fn an_exact_spelling_the_run_created_is_not_listed() {
         let (record, lists) = (record(), std::cell::Cell::new(0));
-        record.note_spelling(std::path::Path::new("d/X~1"));
+        note(&record, "d/X~1");
 
         assert_eq!(lazily(&record, "d/X~1", &lists), Spelling::AsListed);
         assert_eq!(lists.get(), 0);
@@ -286,8 +370,7 @@ mod tests {
     #[test]
     fn another_spelling_of_an_entry_the_run_created_is_listed_and_refused() {
         let (record, lists) = (record(), std::cell::Cell::new(0));
-        record.note_spelling(std::path::Path::new("d/longnamedirectory"));
-        record.note_spelling(std::path::Path::new("d/X~1"));
+        note(&record, "d/X~1");
 
         assert_eq!(lazily(&record, "d/LONGNA~1", &lists), Spelling::Alternate);
         assert_eq!(lists.get(), 1);
@@ -304,6 +387,53 @@ mod tests {
         }
 
         assert_eq!(lists.get(), 1);
+    }
+
+    #[test]
+    fn the_same_name_in_another_directory_is_listed_again() {
+        let (record, lists) = (record(), std::cell::Cell::new(0));
+        note(&record, "d/ABCDEF~1");
+
+        assert_eq!(lazily(&record, "e/ABCDEF~1", &lists), Spelling::AsListed);
+        assert_eq!(lists.get(), 1);
+    }
+
+    #[test]
+    fn a_path_with_a_shaped_component_anywhere_is_worth_vetting() {
+        for rel in [
+            "ABCDEF~1",
+            "d/ABCDEF~1",
+            "ABCDEF~1/d/x.txt",
+            "a/LONGNA~1.TXT",
+        ] {
+            assert!(has_shaped_component(Path::new(rel)), "{rel}");
+        }
+        for rel in ["a.txt", "d/e/f", "d/ABC", ""] {
+            assert!(!has_shaped_component(Path::new(rel)), "{rel}");
+        }
+    }
+
+    #[test]
+    fn only_an_alias_refusal_survives_a_best_effort_walk() {
+        let alias = || {
+            ArchiveError::from(Violation::ShortNameAlias {
+                component: "A~1".into(),
+            })
+        };
+
+        assert_eq!(only_alias(Ok(3)).unwrap(), Some(3));
+        std::assert_matches!(
+            only_alias::<()>(Err(alias())),
+            Err(ArchiveError::SecurityViolation {
+                kind: Violation::ShortNameAlias { .. }
+            })
+        );
+        for other in [
+            ArchiveError::Io(io::Error::from(io::ErrorKind::NotFound)),
+            ArchiveError::SymlinkEscape { path: "x".into() },
+        ] {
+            assert_eq!(only_alias::<()>(Err(other)).unwrap(), None);
+        }
     }
 
     #[test]
@@ -483,9 +613,109 @@ mod windows_tests {
             LinkCursor::for_target(&root, Path::new("link"), LinkBase::LinkDirectory, target)
         };
 
-        std::assert_matches!(resolve(Path::new(&dir_alias)), Err(Refusal::Unresolvable));
-        std::assert_matches!(resolve(Path::new(&file_alias)), Err(Refusal::Unresolvable));
+        std::assert_matches!(
+            resolve(Path::new(&dir_alias)),
+            Err(Refusal::ShortNameAlias(_))
+        );
+        std::assert_matches!(
+            resolve(Path::new(&file_alias)),
+            Err(Refusal::ShortNameAlias(_))
+        );
         assert!(resolve(Path::new(DIRECTORY)).is_ok());
         assert!(resolve(Path::new(FILE)).is_ok());
+    }
+
+    #[test]
+    fn the_walker_refuses_a_symlink_spelled_by_an_alternate_name() {
+        const LINK: &str = "exarchlongsymlinkname";
+        let temp = TempDir::new().unwrap();
+        std::fs::create_dir(temp.path().join("real")).unwrap();
+        let link = temp.path().join(LINK);
+        if std::os::windows::fs::symlink_dir("real", &link).is_err() {
+            assert!(
+                std::env::var_os("EXARCH_REQUIRE_PRIVILEGED_TESTS").is_none(),
+                "symlink_dir failed but EXARCH_REQUIRE_PRIVILEGED_TESTS is set"
+            );
+            eprintln!("skipping: cannot create symlinks");
+            return;
+        }
+        let Some(short) = short_spelling(&link) else {
+            eprintln!("skipping: the volume has no 8.3 names");
+            return;
+        };
+        let alias = short.file_name().unwrap().to_string_lossy().into_owned();
+        let root = PinnedRoot::open_for_test(temp.path()).unwrap();
+        let config = SecurityConfig::default().with_allow_symlinks(true);
+        let walker = DirWalker::new(&config);
+
+        let through_alias = SafePath::<Resolved>::for_test(&format!("{alias}/inner"));
+        let through_long = SafePath::<Resolved>::for_test(&format!("{LINK}/inner"));
+
+        assert!(refused(&walker.ensure_dir(&root, &through_alias).map(drop)));
+        assert!(walker.ensure_dir(&root, &through_long).is_ok());
+    }
+
+    #[test]
+    fn a_hardlink_target_whose_long_name_a_later_entry_creates_is_refused_when_written() {
+        use crate::ExtractionOptions;
+        use crate::NoopProgress;
+        use crate::formats::TarArchive;
+        use crate::formats::traits::ArchiveFormat;
+
+        let probe = TempDir::new().unwrap();
+        let created = probe.path().join("longdirectoryname");
+        std::fs::create_dir(&created).unwrap();
+        let alias_is_expected = short_spelling(&created)
+            .and_then(|short| short.file_name().map(OsStr::to_os_string))
+            .is_some_and(|name| name.to_str() == Some("LONGDI~1"));
+        if !alias_is_expected {
+            eprintln!("skipping: the volume does not name the first long directory LONGDI~1");
+            return;
+        }
+        let archive = {
+            let mut builder = tar::Builder::new(Vec::new());
+            // The `..` sends the write-time open through the resolved walk.
+            let mut dir = tar::Header::new_gnu();
+            dir.set_entry_type(tar::EntryType::Directory);
+            dir.set_mode(0o755);
+            dir.set_size(0);
+            builder
+                .append_data(&mut dir, "d/", std::io::empty())
+                .unwrap();
+            let mut link = tar::Header::new_gnu();
+            link.set_entry_type(tar::EntryType::Link);
+            link.set_mode(0o644);
+            link.set_size(0);
+            builder
+                .append_link(&mut link, "h", "d/../LONGDI~1/f")
+                .unwrap();
+            let mut file = tar::Header::new_gnu();
+            file.set_entry_type(tar::EntryType::Regular);
+            file.set_mode(0o644);
+            file.set_size(1);
+            builder
+                .append_data(&mut file, "longdirectoryname/f", &b"x"[..])
+                .unwrap();
+            builder.into_inner().unwrap()
+        };
+        let config = SecurityConfig::default().with_allow_hardlinks(true);
+        let temp = TempDir::new().unwrap();
+
+        let result = TarArchive::new(std::io::Cursor::new(archive), &config).extract(
+            temp.path(),
+            &ExtractionOptions::default(),
+            &mut NoopProgress,
+        );
+
+        std::assert_matches!(
+            result,
+            Err(ArchiveError::SecurityViolation {
+                kind: Violation::ShortNameAlias { .. }
+            })
+        );
+        assert!(
+            temp.path().join("longdirectoryname").join("f").is_file(),
+            "the refusal came in the hardlink pass, after the earlier entries were written"
+        );
     }
 }

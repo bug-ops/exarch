@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use common::RawEntry as SevenZEntry;
 use common::solid_copy_7z;
@@ -27,6 +28,7 @@ use exarch_core::ExtractionOptions;
 use exarch_core::ListRequest;
 use exarch_core::ListedExtractOptions;
 use exarch_core::NoopProgress;
+use exarch_core::Password;
 use exarch_core::ReuseLimit;
 use exarch_core::SecurityConfig;
 use sink_support::tar_archive;
@@ -114,11 +116,21 @@ fn outcome(result: exarch_core::Result<exarch_core::ExtractionReport>, dest: &Pa
 }
 
 fn plain(archive: &Path, config: &SecurityConfig, reuse: DecodeReuse) -> Outcome {
+    plain_with(archive, config, reuse, None)
+}
+
+fn plain_with(
+    archive: &Path,
+    config: &SecurityConfig,
+    reuse: DecodeReuse,
+    password: Option<Arc<Password>>,
+) -> Outcome {
     let out = TempDir::new().unwrap();
     let dest = out.path().join("out");
     let options = ExtractionOptions::default().with_decode_reuse(reuse);
     outcome(
         ExtractRequest::new(config)
+            .with_password(password)
             .with_options(options)
             .extract(archive, &dest),
         &dest,
@@ -126,9 +138,19 @@ fn plain(archive: &Path, config: &SecurityConfig, reuse: DecodeReuse) -> Outcome
 }
 
 fn listed(archive: &Path, config: &SecurityConfig, reuse: DecodeReuse) -> Outcome {
+    listed_with(archive, config, reuse, None)
+}
+
+fn listed_with(
+    archive: &Path,
+    config: &SecurityConfig,
+    reuse: DecodeReuse,
+    password: Option<Arc<Password>>,
+) -> Outcome {
     let out = TempDir::new().unwrap();
     let dest = out.path().join("out");
     let result = ListRequest::new(config)
+        .with_password(password)
         .for_extraction(archive, reuse)
         .and_then(|listed| {
             listed.extract(&dest, &ListedExtractOptions::default(), &mut NoopProgress)
@@ -297,4 +319,35 @@ fn listed_extraction_equals_plain_extraction_for_every_format_reuse_mode_and_fla
         extracted > compared / 3,
         "the comparison must mostly cover successful extractions: {extracted}/{compared}"
     );
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn listed_extraction_of_an_encrypted_header_7z_equals_plain_extraction() {
+    let bytes = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/encryption/header-7zz.7z"
+    ))
+    .unwrap();
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("a.7z");
+    std::fs::write(&archive, bytes).unwrap();
+    let right = Some(Arc::new(Password::new(b"correct-horse".to_vec()).unwrap()));
+    let wrong = Some(Arc::new(Password::new(b"wrong".to_vec()).unwrap()));
+
+    for (config_name, config) in configs()
+        .into_iter()
+        .filter(|(name, _)| matches!(*name, "default" | "all four"))
+    {
+        for (label, password) in [("right", &right), ("wrong", &wrong), ("none", &None)] {
+            let expected = plain_with(&archive, &config, DecodeReuse::Off, password.clone());
+            let actual = listed_with(&archive, &config, DecodeReuse::Off, password.clone());
+            assert_eq!(actual, expected, "{config_name} / {label} password");
+            assert_eq!(
+                expected.is_ok(),
+                label == "right",
+                "{config_name} / {label}"
+            );
+        }
+    }
 }

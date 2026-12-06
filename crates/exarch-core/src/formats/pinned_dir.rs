@@ -1406,6 +1406,13 @@ mod imp {
             Ok(self.status(name)?.map(|status| status.identity))
         }
 
+        /// The identity of this directory itself.
+        ///
+        /// [`FileIdentity::Unknown`] when the volume reports no file id.
+        pub(crate) fn own_identity(&self) -> FileIdentity {
+            FileIdentity::of_file(&self.0)
+        }
+
         /// The names of this directory's entries, as UTF-16 code units.
         pub(crate) fn names(&self) -> io::Result<Vec<Vec<u16>>> {
             let listing = nt::reopen_dir(

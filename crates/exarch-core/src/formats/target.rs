@@ -38,6 +38,7 @@ use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::Occupant;
 use crate::security::fs_view::PinnedHostFs;
 use crate::security::hardlink::HardlinkTarget;
+use crate::security::hardlink::hardlink_resolution_error;
 use crate::security::hardlink::hardlink_target_missing;
 use crate::security::permissions::CreateMode;
 use crate::security::permissions::sanitize_permissions;
@@ -769,7 +770,7 @@ impl HostTarget<'_> {
                 LinkBase::Destination,
                 dest,
             )
-            .map_err(|_| escape())?;
+            .map_err(|error| hardlink_resolution_error(error, link.as_path()))?;
         let inside = resolved
             .strip_prefix(dest.as_path())
             .map_err(|_| escape())?;

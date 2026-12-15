@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - Bump `serde_json` to 1.0.157 (RUSTSEC-2026-0649) (#1410).
+- Replace the yanked `serde` 1.0.229 with 1.0.228 (#1417).
 
 ## [0.13.0] - 2026-12-06
 

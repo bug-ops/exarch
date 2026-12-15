@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - CI: Dependabot no longer proposes `windows-sys` 0.62+ through the `/fuzz` update entry (#1418).
+- CI: Dependabot is held below `walkdir` 3 until the walker migrates (#1423).
 
 ### Security
 

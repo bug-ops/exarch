@@ -46,6 +46,11 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 10
+    ignore:
+      # #854: also needed here, because fuzz updates rewrite the root manifest
+      # through the exarch-core path dependency (#1416).
+      - dependency-name: "windows-sys"
+        versions: [">=0.62"]
     labels:
       - "dependencies"
       - "rust"

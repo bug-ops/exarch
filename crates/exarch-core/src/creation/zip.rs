@@ -184,7 +184,7 @@ pub(crate) fn warn_on_extraction_ratio<R: Read + Seek>(archive: R, report: &mut 
 fn extraction_ratio_warning<R: Read + Seek>(
     archive: R,
 ) -> std::result::Result<Option<CreationWarning>, zip::result::ZipError> {
-    let limit = SecurityConfig::default().max_compression_ratio.get();
+    let limit = SecurityConfig::default().max_compression_ratio;
     let mut zip = zip::ZipArchive::new(archive)?;
 
     let mut over_limit = 0usize;
@@ -197,7 +197,10 @@ fn extraction_ratio_warning<R: Read + Seek>(
             Uncompressed(entry.size()),
         );
         if let CompressionRatio::Finite(ratio) = details.ratio()
-            && ratio > limit
+            && limit.is_exceeded_by(
+                Compressed(entry.compressed_size()),
+                Uncompressed(entry.size()),
+            )
         {
             over_limit = over_limit.saturating_add(1);
             highest = highest.max(ratio);
@@ -209,7 +212,7 @@ fn extraction_ratio_warning<R: Read + Seek>(
     }
     Ok(Some(CreationWarning::ZipRatioOverDefaultLimit {
         entries: over_limit,
-        limit,
+        limit: limit.get(),
         needed_ratio: highest.ceil(),
     }))
 }

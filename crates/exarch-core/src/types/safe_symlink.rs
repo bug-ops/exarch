@@ -345,7 +345,7 @@ pub(crate) fn has_root_or_prefix(target: &Path) -> bool {
 ///
 /// # Errors
 ///
-/// Returns [`Refusal::Unresolvable`] if any parent component is a symlink.
+/// Returns [`Refusal::ParentSymlink`] if any parent component is a symlink.
 fn verify_parent_not_symlink<V: FsView>(
     path: &Path,
     dest: &Path,
@@ -357,7 +357,12 @@ fn verify_parent_not_symlink<V: FsView>(
         current.push(component);
 
         match probe_is_symlink(view, &current)? {
-            Some(true) => return Err(Refusal::Unresolvable),
+            Some(true) => {
+                return Err(Refusal::ParentSymlink {
+                    parent: current.strip_prefix(dest).unwrap_or(&current).to_path_buf(),
+                    by: view.occupant_maker(),
+                });
+            }
             Some(false) => {}
             None => break,
         }
@@ -454,7 +459,7 @@ fn resolve_through_symlinks_in<V: FsView>(
                 // operates on the real filesystem topology
                 // rather than the string representation.
                 if probe_is_symlink(view, &current)? == Some(true) {
-                    current = canonical_within(view, &current, root)?;
+                    current = canonical_within(view, &current, start, root)?;
                 }
                 if !(start.starts_with(&current) || view.is_dir(&current)) || !current.pop() {
                     return Err(Refusal::Unresolvable);
@@ -466,7 +471,7 @@ fn resolve_through_symlinks_in<V: FsView>(
                 // Resolve the component immediately if it is a symlink so that
                 // any subsequent `..` steps use the real resolved path.
                 if probe_is_symlink(view, &current)? == Some(true) {
-                    current = canonical_within(view, &current, root)?;
+                    current = canonical_within(view, &current, start, root)?;
                 }
             }
             _ => {
@@ -482,14 +487,15 @@ fn resolve_through_symlinks_in<V: FsView>(
     Ok(current)
 }
 
-/// Canonicalizes `current` in `view`; a result outside `root` is an escape and
-/// a failure to resolve it is classified by [`Refusal::of_probe`].
+/// Follows the symlink `current` in `view`; a result outside `root` is an
+/// escape and a failure to resolve it is classified by [`Refusal::of_probe`].
 fn canonical_within<V: FsView>(
     view: &V,
     current: &Path,
+    start: &Path,
     root: &V::Root,
 ) -> std::result::Result<PathBuf, Refusal> {
-    match view.canonicalize(current, root) {
+    match view.follow_link_target(current, start, root) {
         Ok(Containment::Within(canonical)) => Ok(canonical),
         Ok(Containment::Escapes) => Err(Refusal::Escape),
         Err(error) => Err(Refusal::of_probe(&error)),
@@ -1324,6 +1330,7 @@ mod tests {
     #[cfg(unix)]
     mod link_table {
         use super::*;
+        use crate::formats::dir_walker::DirWalker;
         use crate::formats::pinned_dir::PinnedRoot;
         use crate::security::fs_view::Node;
         use crate::security::fs_view::PinnedHostFs;
@@ -1338,6 +1345,22 @@ mod tests {
             link: &'static str,
             target: &'static str,
             accepted: bool,
+            /// `false` when the path-based default over the host does not
+            /// follow a dangling link: production `HostFs` and `PinnedHostFs`
+            /// resolve by handle instead.
+            path_view: bool,
+        }
+
+        const fn dangling(
+            name: &'static str,
+            link: &'static str,
+            target: &'static str,
+            accepted: bool,
+        ) -> Case {
+            Case {
+                path_view: false,
+                ..case(name, link, target, accepted)
+            }
         }
 
         const fn case(
@@ -1354,6 +1377,7 @@ mod tests {
                 link,
                 target,
                 accepted,
+                path_view: true,
             }
         }
 
@@ -1396,7 +1420,41 @@ mod tests {
             },
             Case {
                 links: &[("s", "missing")],
-                ..case("through a dangling link", "l", "s/x", false)
+                ..dangling("through a dangling link", "l", "s/x", true)
+            },
+            Case {
+                links: &[("libfoo.so.1", "libfoo.so.1.2.3")],
+                ..dangling("library chain", "libfoo.so", "libfoo.so.1", true)
+            },
+            Case {
+                links: &[("a", "b")],
+                ..dangling("link to a dangling link", "l", "a", true)
+            },
+            Case {
+                links: &[("a", "l")],
+                ..dangling("two link loop through the new link", "l", "a", true)
+            },
+            Case {
+                links: &[("a", "b/c")],
+                ..dangling("nested lexical target", "l", "a", true)
+            },
+            Case {
+                links: &[("a", "a")],
+                ..case("through a self loop", "l", "a", false)
+            },
+            Case {
+                files: &["f"],
+                links: &[("a", "f/x")],
+                ..case("followed link crossing a file", "l", "a", false)
+            },
+            Case {
+                links: &[("a", "b")],
+                ..case(
+                    "dotdot over a missing name off the chain",
+                    "l",
+                    "a/..",
+                    false,
+                )
             },
             Case {
                 links: &[("s", "..")],
@@ -1461,7 +1519,7 @@ mod tests {
             if let Err(error) = result {
                 assert_matches!(
                     error,
-                    Refusal::Escape | Refusal::Unresolvable,
+                    Refusal::Escape | Refusal::Unresolvable | Refusal::ParentSymlink { .. },
                     "{}",
                     case.name
                 );
@@ -1475,11 +1533,13 @@ mod tests {
                 let base = LinkBase::LinkDirectory;
 
                 let (_temp, dest) = host_dest(case);
-                verdict(
-                    &resolve_link_target_by_path(&HostFs, link, target, base, &dest),
-                    case,
-                    "path",
-                );
+                if case.path_view {
+                    verdict(
+                        &resolve_link_target_by_path(&HostFs, link, target, base, &dest),
+                        case,
+                        "path",
+                    );
+                }
                 verdict(
                     &HostFs.resolve_link_target(link, target, base, &dest),
                     case,
@@ -1487,7 +1547,8 @@ mod tests {
                 );
                 let pinned = PinnedRoot::open_for_test(dest.as_path()).expect("pin");
                 verdict(
-                    &PinnedHostFs::new(&pinned).resolve_link_target(link, target, base, &dest),
+                    &PinnedHostFs::new(&pinned, DirWalker::new(&SecurityConfig::default()))
+                        .resolve_link_target(link, target, base, &dest),
                     case,
                     "pinned",
                 );
@@ -1695,7 +1756,7 @@ mod tests {
             std::os::unix::fs::symlink("missing", root.join("d")).expect("dangling link");
             assert_matches!(
                 verify_parent_not_symlink(Path::new("d/l"), &root, &HostFs),
-                Err(Refusal::Unresolvable)
+                Err(Refusal::ParentSymlink { .. })
             );
         }
     }

@@ -194,7 +194,7 @@ fn a_hardlink_target_below_a_file_is_not_an_occupied_destination() {
         };
         assert_matches!(
             error,
-            ArchiveError::Io(e) if e.kind() == std::io::ErrorKind::NotADirectory,
+            ArchiveError::InvalidArchive(exarch_core::Malformation::HardlinkTargetAbsent { .. }),
             "{existing_files:?}: {error}"
         );
     }

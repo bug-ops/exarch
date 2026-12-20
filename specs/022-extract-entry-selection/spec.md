@@ -12,7 +12,7 @@ tags:
   - rust
 created: 2026-11-06
 status: implemented
-updated: 2026-11-10
+updated: 2026-12-20
 related:
   - "[[plan]]"
   - "[[tasks]]"
@@ -189,12 +189,12 @@ THEN InvalidConfigurationError / INVALID_CONFIGURATION is raised with the settin
 
 | ID | Requirement | Priority |
 |----|------------|----------|
-| FR-010 | THE SYSTEM SHALL process each entry in this fixed order: validate the original archive path as today (`SafePath`: traversal, absolute, banned components, depth, length, reserved names, placement through existing links), then selection, then stripping, then validation of the rewritten path, then the extension allowlist, then quota | must |
-| FR-011 | WHEN an entry is not selected but its original path is unsafe (`../x.bin`, or below an existing file or dangling symlink), THE SYSTEM SHALL refuse it, not skip it, as the allowlist does today ([[002-format-handlers/spec]] FR-054) | must |
+| FR-010 | THE SYSTEM SHALL process each entry in this fixed order: validate the original archive path (`SafePath`), then selection, then stripping, then validation of the rewritten path, then the extension allowlist, then quota. Without a rewrite the original path gets the full validation (traversal, absolute, banned components, depth, length, reserved names, placement through existing links); under `--strip-components` or `--flatten` it gets the name checks only (traversal, absolute, banned components, depth and component rules), with no lookup in the destination or the archive tree, and the rewritten path gets the full validation (#1439) | must |
+| FR-011 | WHEN an entry is left out by selection or by the extension allowlist, THE SYSTEM SHALL refuse it, not skip it, if its name is unsafe (`../x.bin`) or if its would-be landing (the path the rewrite alone would give it, without the patterns) lies below a file or dangling symlink ([[002-format-handlers/spec]] FR-054). "Below" is judged against the destination as it stands: the pre-existing content plus every landing written so far. An entry the rewrite strips away has no landing and is not judged, and a written entry is judged by validating its landing; the parent directories a rewrite removes are never judged, so `tool/tool` and `tool/LICENSE` extract with strip 1 or flatten, also over an installed `tool`. A directory the run cannot read while judging a left-out entry is not a blocker. With `allow_symlinks` such an unreadable directory still refuses the run, because path validation itself reports the permission error (#1455). A hardlink entry is materialized only after every other entry, so a hardlink entry standing at a parent of the would-be landing is not yet an existing file: the skipped entry is accepted, whereas a file entry there refuses it (#1439) | must |
 | FR-012 | THE SYSTEM SHALL build the landing path of a rewritten entry only through the validated path constructor (`SafePath`); no code path SHALL hand a format handler, a sink or the host a stripped name that did not pass validation, so the failure mode "validated name, then stripped" is unrepresentable in the types | must |
 | FR-013 | Stripping SHALL count components of the normalized path; the leading `./` and the root or drive prefix of an absolute name (when `allow_absolute_paths` is on) SHALL NOT count as components | must |
 | FR-014 | WHEN stripping leaves no component (an entry with N or fewer components, `top/` with strip 1, a name that becomes empty or `.`), THE SYSTEM SHALL skip the entry, count it as stripped away, perform no write and create no directory for it, and SHALL NOT treat the destination root as an entry's landing | must |
-| FR-015 | WHEN the original path validates but the rewritten path does not (a re-check failure), THE SYSTEM SHALL refuse it with the typed error validation would raise for that name on its own | must |
+| FR-015 | WHEN the original name passes (FR-010) but the rewritten path does not (a re-check failure), THE SYSTEM SHALL refuse it with the typed error validation would raise for that name on its own | must |
 | FR-016 | THE SYSTEM SHALL apply the same ordered rules in TAR (all codecs), ZIP and 7z, and in every destination (`HostTarget`, `MemorySink`, caller-owned `EntrySink`) | must |
 
 ### Collisions
@@ -233,7 +233,7 @@ THEN InvalidConfigurationError / INVALID_CONFIGURATION is raised with the settin
 | FR-051 | `ArchiveManifest::landing_paths` and `landings` SHALL project through the selection and rewrite stored in the manifest (never one taken from the config argument): entries not selected and entries stripped away SHALL be omitted, and every other landing SHALL be the rewritten path ([[019-verify-and-list-model/spec]] FR-060) | must |
 | FR-052 | `verify` SHALL report as issues every refusal `extract` raises for the same selection (traversal after stripping, link escape, hardlink to a non-extracted target, collisions that fail, placement conflicts, over-long landings), so a passing `verify` with a selection never precedes a failing `extract` with it | must |
 | FR-053 | `list` SHALL let the caller tell which entries a selection would extract and where each would land: `ArchiveManifest` stores the selection it was listed with (`selection()`), and `ArchiveManifest::dispositions(&SecurityConfig)` yields each entry with `Disposition::{Extract(LandingPath), Skip(SkipKind), Refuse}`, where `Refuse` is an entry that validation or policy refuses or that cannot be placed (#1036); the config supplies only limits and policies, as for `landing_paths`, never the selection; `ArchiveManifest::total_size()` keeps counting every entry; every scanned entry is still charged to `max_file_count` | must |
-| FR-054 | `verify` SHALL keep validating the original path of every entry, selected or not, as `extract` does (FR-011); unselected entries SHALL NOT produce link, placement or collision findings of their own | must |
+| FR-054 | `verify` SHALL judge every entry, selected or not, as `extract` does: the original path as in FR-010 and, for a left-out entry, the would-be landing as in FR-011; unselected entries SHALL NOT produce link, placement or collision findings of their own | must |
 
 ### Flatten
 
@@ -261,7 +261,7 @@ THEN InvalidConfigurationError / INVALID_CONFIGURATION is raised with the settin
 | ID | Category | Requirement |
 |----|----------|-------------|
 | NFR-001 | Security | Selection, stripping and flattening are not security boundaries and SHALL add no way to produce an unvalidated landing: the only constructor of a landing path is the validated one (FR-012), proven by types, not by a comment or a test |
-| NFR-002 | Security | An archive that extracts without a selection and is refused under selection SHALL be refused with the typed error of its cause, never with a generic I/O error; the new feature SHALL NOT be able to turn a refused entry into an accepted one (a refused original path stays refused under any selection) |
+| NFR-002 | Security | An archive that extracts without a selection and is refused under selection SHALL be refused with the typed error of its cause, never with a generic I/O error; the new feature SHALL NOT be able to turn a refused entry into an accepted one (a refused original path stays refused under any selection). Under `--strip-components` or `--flatten` this holds for the name checks and for the landing, not for the parent directories the rewrite removes: an archive with `a/d` (file) then `a/d/b` is refused without a rewrite and accepted under flatten (`d`, `b`), with every landing inside the destination (#1439) |
 | NFR-003 | Security | Bindings add no security logic: type mapping, error conversion and boundary validation (range of an integer, pattern parse) only |
 | NFR-004 | Performance | An entry that selection leaves out SHALL cost no write, no hash, no per-entry allocation beyond what the allowlist skip costs today, and no extra decode: ZIP and non-solid 7z skip an unselected entry without decoding its data; a compressed TAR must decode the stream to reach the next header (no seek in gzip, bzip2, xz or zstd) but SHALL discard the bytes through the ratio-bounded skip path (FR-042), not copy them |
 | NFR-005 | Performance | THE SYSTEM SHALL scan the whole archive even when every named entry has been found: the rest of the archive is still validated (hidden entries, ambiguous TAR headers, ZIP structure), because `verify && extract` must mean the same archive was judged. An opt-in early exit is an open question, not a default |
@@ -307,7 +307,7 @@ THEN InvalidConfigurationError / INVALID_CONFIGURATION is raised with the settin
 | Include `a/b` matches no entry | Typed error after the scan, naming the pattern; `--atomic` commits nothing (FR-043, FR-103) |
 | Exclude matches nothing | No error (FR-044) |
 | Include of bare name `README` | Matches a component named `README` at any depth, as a create exclude does; use `Path` form (`top/README`) to anchor |
-| Unselected entry with a path under an existing file or dangling symlink | Refused, not skipped (FR-011) |
+| Unselected entry whose would-be landing is under an existing file or dangling symlink | Refused, not skipped (FR-011); parents removed by strip or flatten are not judged |
 | Compressed TAR whose unselected entries inflate far past the ratio | `ZipBomb`, scope `skipped entries` (FR-042) |
 | Entry whose data is skipped in a solid 7z block | The block is still decoded as a whole (needs `allow_solid_archives`); skipped entry data is not written |
 | `--atomic --force` (`Staging::AtomicReplace`) with a non-default selection or strip | Refused in core as `InvalidConfiguration{EntrySelection, NotSupported}` before the archive is opened (FR-107) |

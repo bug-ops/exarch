@@ -24,7 +24,6 @@ use super::check_header_block;
 use super::is_plain_octal;
 use super::numeric_value;
 use super::octal_value;
-use super::sparse;
 use super::sparse::SparseMap;
 use crate::Result;
 use crate::TarAmbiguity;
@@ -38,6 +37,7 @@ const MAGIC_FIELD: Range<usize> = 257..265;
 const USTAR_MAGIC: &[u8; 8] = b"ustar\x0000";
 const GNU_MAGIC: &[u8; 8] = b"ustar  \0";
 const CHECKSUM_SPACES: u64 = 8 * b' ' as u64;
+const GNU_SPARSE: u8 = b'S';
 
 fn extension_kind_of(block: &[u8; BLOCK]) -> Option<TarExtensionKind> {
     let magic = &block[MAGIC_FIELD];
@@ -217,6 +217,36 @@ fn walk_blocks<'w>(
     }
 }
 
+/// Names the ambiguity behind a window the `tar` crate refused to read, so the
+/// typed refusal does not depend on the crate's version.
+///
+/// Walks only the extension chain: `Some` when a non-empty chain is directly
+/// followed by a global PAX header, `None` otherwise. No checksum is verified,
+/// so a refusal the crate raised for another reason stays unclassified.
+pub(crate) fn classify_unreadable(window: &MetadataWindow<'_>) -> Option<TarAmbiguity> {
+    let bytes = window.bytes();
+    let mut offset = first_header_offset(window.start()).ok()?;
+    let mut chain = None;
+    loop {
+        let block = block_at(bytes, offset)?;
+        let Some(kind) = extension_kind_of(block) else {
+            let magic = &block[MAGIC_FIELD];
+            let global =
+                block[TYPEFLAG_OFFSET] == b'g' && (magic == USTAR_MAGIC || magic == GNU_MAGIC);
+            return chain.filter(|_| global);
+        };
+        if kind == TarExtensionKind::Pax {
+            chain = Some(TarAmbiguity::LocalBeforeGlobal);
+        } else {
+            chain.get_or_insert(TarAmbiguity::LongRecordBeforeGlobal);
+        }
+        let size = usize::try_from(numeric_value(&block[SIZE_FIELD])?).ok()?;
+        offset = offset
+            .checked_add(BLOCK)?
+            .checked_add(size.checked_next_multiple_of(BLOCK)?)?;
+    }
+}
+
 /// Checks the padding after a trailing global PAX header, in the window the
 /// `tar` crate read before reporting the end of the archive. An archive that
 /// ends inside the padding has nothing left to disagree on.
@@ -259,17 +289,17 @@ fn check_final_header(
     let after_header = offset
         .checked_add(BLOCK)
         .ok_or(TarAmbiguity::WindowMismatch)?;
-    let (chain_blocks, map) = if sparse == TarSparsePolicy::Expand && block[TYPEFLAG_OFFSET] == b'S'
-    {
-        let chain = window
-            .bytes()
-            .get(after_header..)
-            .ok_or(TarAmbiguity::WindowMismatch)?;
-        let blocks = sparse::check_map(block, chain)?;
-        (blocks, Some(SparseMap::read(block, chain)?))
-    } else {
-        (0, None)
-    };
+    let (chain_blocks, map) =
+        if sparse == TarSparsePolicy::Expand && block[TYPEFLAG_OFFSET] == GNU_SPARSE {
+            let chain = window
+                .bytes()
+                .get(after_header..)
+                .ok_or(TarAmbiguity::WindowMismatch)?;
+            let (blocks, map) = SparseMap::parse(block, chain)?;
+            (blocks, Some(map))
+        } else {
+            (0, None)
+        };
     let chain_bytes = chain_blocks
         .checked_mul(BLOCK)
         .ok_or(TarAmbiguity::WindowMismatch)?;
@@ -330,6 +360,60 @@ mod tests {
             result,
             Err(ArchiveError::TarAmbiguity(found)) if found == *expected
         );
+    }
+
+    fn unreadable(blocks: &[Vec<u8>]) -> Option<TarAmbiguity> {
+        let bytes = blocks.concat();
+        classify_unreadable(&MetadataWindow::new(0, &bytes))
+    }
+
+    fn long_record(typeflag: u8, text: &[u8]) -> Vec<u8> {
+        padded([header_block(typeflag, text.len()), text.to_vec()].concat())
+    }
+
+    #[test]
+    fn a_global_header_after_a_local_header_is_named() {
+        let blocks = [
+            pax_extension(b"20 path=../escaped\n"),
+            header_block(b'g', 13),
+        ];
+        assert_eq!(unreadable(&blocks), Some(TarAmbiguity::LocalBeforeGlobal));
+    }
+
+    #[test]
+    fn a_global_header_after_gnu_long_records_is_named() {
+        for typeflag in *b"LK" {
+            let blocks = [
+                long_record(typeflag, b"renamed.txt\0"),
+                header_block(b'g', 0),
+            ];
+            assert_eq!(
+                unreadable(&blocks),
+                Some(TarAmbiguity::LongRecordBeforeGlobal)
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_header_outranks_a_long_record() {
+        let blocks = [
+            long_record(b'L', b"renamed.txt\0"),
+            pax_extension(b"11 path=a\n"),
+            header_block(b'g', 0),
+        ];
+        assert_eq!(unreadable(&blocks), Some(TarAmbiguity::LocalBeforeGlobal));
+    }
+
+    #[test]
+    fn other_refused_windows_stay_unclassified() {
+        assert_eq!(unreadable(&[header_block(b'g', 0)]), None);
+        assert_eq!(unreadable(&[pax_extension(b"11 path=a\n")]), None);
+        assert_eq!(
+            unreadable(&[pax_extension(b"11 path=a\n"), header_block(b'0', 0)]),
+            None
+        );
+        assert_eq!(unreadable(&[header_block(b'x', 4096)]), None);
+        assert_eq!(unreadable(&[]), None);
     }
 
     #[test]

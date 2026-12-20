@@ -323,18 +323,21 @@ fn plain_header_archive_of(size: usize) -> Option<Vec<u8>> {
     })
 }
 
+/// The limit covers the header's bytes and, since `sevenz-rust2` 0.28, what is
+/// parsed from them, so a header alone at the limit no longer fits.
 #[test]
-fn a_plain_header_is_held_at_exactly_the_limit() {
-    let at_limit = plain_header_archive_of(1024).unwrap();
-    let over = plain_header_archive_of(1026).unwrap();
+fn a_plain_header_and_what_is_parsed_from_it_are_held_to_the_limit() {
+    let small = plain_header_archive_of(1024).unwrap();
+    let larger = plain_header_archive_of(1026).unwrap();
     let dir = TempDir::new().unwrap();
 
-    let path = write(&dir, &at_limit);
-    assert!(opens(&path, &config_with_memory(1024)));
-    assert!(!opens(&path, &config_with_memory(1023)));
-    let path = write(&dir, &over);
-    assert!(!opens(&path, &config_with_memory(1024)));
-    assert!(opens(&path, &config_with_memory(2048)));
+    for archive in [small, larger] {
+        let path = write(&dir, &archive);
+        for refused in [1023, 1024, 2048] {
+            assert!(!opens(&path, &config_with_memory(refused)), "{refused}");
+        }
+        assert!(opens(&path, &config_with_memory(8 * KIB)));
+    }
 }
 
 fn long_name_archive(dir: &TempDir) -> PathBuf {

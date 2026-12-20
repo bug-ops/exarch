@@ -174,6 +174,7 @@ use super::tar_extension_headers::SkipPlan;
 use super::tar_extension_headers::SparseMap;
 use super::tar_extension_headers::check_entry_headers;
 use super::tar_extension_headers::check_trailing_headers;
+use super::tar_extension_headers::classify_unreadable;
 use crate::Limit;
 use crate::Result;
 use crate::SecurityConfig;
@@ -182,6 +183,7 @@ use crate::TarSparsePolicy;
 use crate::Violation;
 use crate::ZipBombDetails;
 use crate::ZipBombScope;
+use crate::error::GNU_VOLUME_LABEL;
 use crate::formats::io_marker::IoMarker;
 use crate::security::Compressed;
 use crate::security::Uncompressed;
@@ -465,6 +467,25 @@ impl TarReadBudget {
     /// Takes the exemption whole, leaving none.
     fn take_exemption(&self) -> Option<Exemption> {
         lock_unpoisoned(&self.0.exemption).take()
+    }
+
+    /// [`classify`](Self::classify) for the window starting at `start`, where
+    /// an ambiguity named by the recorded bytes replaces a format verdict.
+    /// A budget refusal and a source read fault stay as they are.
+    fn classify_next(
+        &self,
+        e: &io::Error,
+        skipping: Option<&str>,
+        start: u64,
+    ) -> crate::ArchiveError {
+        let verdict = self.classify(e, skipping);
+        if budget_violation(e).is_some()
+            || !matches!(verdict, crate::ArchiveError::InvalidArchive(_))
+        {
+            return verdict;
+        }
+        let bytes = lock_unpoisoned(&self.0.window);
+        classify_unreadable(&MetadataWindow::new(start, &bytes)).map_or(verdict, Into::into)
     }
 
     /// Classifies an error `tar` raised while reading toward the next entry.
@@ -1082,7 +1103,7 @@ impl<R: Read> CheckedTarEntry<'_, '_, R> {
                 | tar::EntryType::XGlobalHeader
                 | tar::EntryType::GNULongName
                 | tar::EntryType::GNULongLink
-        ) || kind.as_byte() == b'V'
+        ) || kind.as_byte() == GNU_VOLUME_LABEL
     }
 
     /// How the entry's data is passed when nobody reads it.
@@ -1299,7 +1320,8 @@ impl<'a, R: Read> BudgetedEntries<'a, R> {
     ///
     /// An error is classified here: a budget violation as such, a read fault
     /// the source itself raised as [`crate::ArchiveError::Io`], anything else
-    /// as [`crate::ArchiveError::InvalidArchive`].
+    /// as [`crate::ArchiveError::InvalidArchive`], naming the ambiguity when
+    /// the refused bytes are an extension header followed by a global one.
     pub(crate) fn next_entry(&mut self) -> Option<Result<TarEntryGuard<'a, '_, R>>> {
         if self.poisoned {
             return None;
@@ -1338,7 +1360,7 @@ impl<'a, R: Read> BudgetedEntries<'a, R> {
         match result {
             Some(Err(e)) => {
                 self.poisoned = true;
-                Some(Err(self.budget.classify(&e, skipping)))
+                Some(Err(self.budget.classify_next(&e, skipping, start)))
             }
             _ if leftover > 0 => {
                 self.poisoned = true;
@@ -1699,6 +1721,53 @@ mod tests {
         assert_matches!(
             budget.prefer_fault(verdict()),
             ArchiveError::InvalidArchive(_)
+        );
+    }
+
+    #[test]
+    fn a_read_fault_is_not_reported_as_the_ambiguity_in_the_window() {
+        use crate::ArchiveError;
+        use crate::TarAmbiguity;
+        use crate::formats::source_fault::SourceRead;
+        use crate::formats::source_fault::SourceTap;
+        use std::assert_matches;
+
+        struct Eio;
+        impl Read for Eio {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(5))
+            }
+        }
+
+        let header = |typeflag: u8, size: u64| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::new(typeflag));
+            header.set_size(size);
+            header.set_cksum();
+            header.as_bytes().to_vec()
+        };
+        let mut body = b"11 path=a\n".to_vec();
+        body.resize(512, 0);
+        let window = [header(b'x', 11), body, header(b'g', 0)].concat();
+
+        let tap = SourceTap::default();
+        let (_reader, budget) = budgeted_reader_with(
+            Cursor::new(Vec::new()),
+            crate::non_zero!(4096),
+            TapSource::Tapped(tap.clone()),
+        );
+        budget.0.record(&window);
+        let refused = io::Error::other("refused by the crate");
+
+        assert_matches!(
+            budget.classify_next(&refused, None, 0),
+            ArchiveError::TarAmbiguity(TarAmbiguity::LocalBeforeGlobal)
+        );
+
+        SourceRead::new(Eio, tap).read(&mut [0u8; 4]).unwrap_err();
+        assert_matches!(
+            budget.classify_next(&refused, None, 0),
+            ArchiveError::Io(e) if e.raw_os_error() == Some(5)
         );
     }
 

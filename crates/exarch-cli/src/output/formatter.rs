@@ -5,6 +5,7 @@ use crate::sandbox::SandboxStatus;
 use anyhow::Result;
 use exarch_core::ArchiveError;
 use exarch_core::ArchiveManifest;
+use exarch_core::ClosedEnum;
 use exarch_core::ConfigSetting;
 use exarch_core::CreationReport;
 use exarch_core::CreationWarning;
@@ -154,42 +155,23 @@ pub enum Envelope<T> {
     },
 }
 
-mod sealed {
-    pub trait Sealed {}
-
-    impl Sealed for exarch_core::PartialWrites {}
-    impl Sealed for exarch_core::PolicySetting {}
-    impl Sealed for exarch_core::SubCode {}
-    impl Sealed for exarch_core::ConfigSetting {}
-    impl Sealed for exarch_core::IoKind {}
-    impl Sealed for exarch_core::OccupiedBy {}
-    impl Sealed for exarch_core::PathOccupant {}
-    impl Sealed for exarch_core::DestinationStep {}
-    impl Sealed for exarch_core::TarRefusalKind {}
-}
-
-/// A closed core enum whose `Display` is its stable identifier (`as_str`).
-///
-/// Sealed: only the core enums listed in `sealed` can be serialized as an id.
-pub trait StableId: sealed::Sealed + std::fmt::Display {}
-
-impl StableId for exarch_core::PartialWrites {}
-impl StableId for exarch_core::PolicySetting {}
-impl StableId for exarch_core::SubCode {}
-impl StableId for exarch_core::ConfigSetting {}
-impl StableId for exarch_core::IoKind {}
-impl StableId for exarch_core::OccupiedBy {}
-impl StableId for exarch_core::PathOccupant {}
-impl StableId for exarch_core::DestinationStep {}
-impl StableId for exarch_core::TarRefusalKind {}
-
 /// Serializes a closed core enum as its stable identifier.
 #[derive(Debug, Clone, Copy)]
 pub struct JsonId<T>(pub T);
 
-impl<T: StableId> Serialize for JsonId<T> {
+impl<T: ClosedEnum> Serialize for JsonId<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&self.0)
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+/// Serializes a sub-code, which wraps closed enums without being one itself.
+#[derive(Debug, Clone, Copy)]
+pub struct JsonSubCode(pub SubCode);
+
+impl Serialize for JsonSubCode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
     }
 }
 
@@ -250,7 +232,7 @@ impl Serialize for JsonKind {
 pub struct JsonDiscriminants {
     /// The finer classification of the failure.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sub_code: Option<JsonId<SubCode>>,
+    pub sub_code: Option<JsonSubCode>,
     /// The `SecurityConfig` setting whose value refused the entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relaxable_by: Option<JsonId<PolicySetting>>,
@@ -270,7 +252,7 @@ pub struct JsonDiscriminants {
 impl From<&FfiKind> for JsonDiscriminants {
     fn from(kind: &FfiKind) -> Self {
         Self {
-            sub_code: kind.sub_code().map(JsonId),
+            sub_code: kind.sub_code().map(JsonSubCode),
             relaxable_by: kind.relaxable_by().map(JsonId),
             setting: kind.setting().map(JsonId),
             io_kind: match kind {

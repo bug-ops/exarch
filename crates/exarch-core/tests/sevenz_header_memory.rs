@@ -214,7 +214,7 @@ fn list_of_a_default_writer_header_opens_with_a_small_max_file_count() {
 fn list_of_a_default_writer_header_over_a_small_decoder_memory_is_a_quota_refusal() {
     let dir = TempDir::new().unwrap();
     let path = write(&dir, &default_writer_archive());
-    let config = SecurityConfig::default().with_max_decoder_memory(non_zero!(MIB));
+    let config = SecurityConfig::default().with_max_decoder_memory(non_zero!(16 * 1024));
 
     for (name, result) in [
         ("list", list(&path, &config, SECRET).map(drop)),
@@ -227,7 +227,7 @@ fn list_of_a_default_writer_header_over_a_small_decoder_memory_is_a_quota_refusa
             cause(&error),
             ArchiveError::QuotaExceeded {
                 resource: QuotaResource::DecoderMemory { max }
-            } if *max == MIB,
+            } if *max == 16 * 1024,
             "{name}: {error:?}"
         );
     }

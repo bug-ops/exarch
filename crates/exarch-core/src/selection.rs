@@ -307,6 +307,25 @@ impl EntrySelection {
         if !self.record_includes(path, hits) || self.exclude.any_match(path) {
             return Ok(Decision::Skip(SkipKind::NotSelected));
         }
+        self.rewrite_of(original, shape)
+    }
+
+    /// Where `original` would land were it selected; `None` when the rewrite
+    /// leaves it no landing.
+    pub(crate) fn landing_if_selected<'a>(
+        &self,
+        original: &'a Path,
+        shape: EntryShape,
+    ) -> Option<Cow<'a, Path>> {
+        match self.rewrite_of(original, shape) {
+            Ok(Decision::Extract(Placement::Unchanged)) => Some(Cow::Borrowed(original)),
+            Ok(Decision::Extract(Placement::Rewritten(rewritten))) => Some(Cow::Owned(rewritten.0)),
+            Ok(Decision::Skip(_)) | Err(_) => None,
+        }
+    }
+
+    /// The path rewrite alone, without the patterns.
+    fn rewrite_of(&self, original: &Path, shape: EntryShape) -> Result<Decision> {
         Ok(match (self.rewrite, shape) {
             (PathRewrite::Keep, _) => Decision::Extract(Placement::Unchanged),
             (PathRewrite::Strip(strip), _) => {
@@ -704,6 +723,31 @@ mod tests {
         match decision {
             Decision::Extract(Placement::Rewritten(rewritten)) => Some(rewritten.0),
             _ => None,
+        }
+    }
+
+    /// `SafePath::validate_original_in` judges a name alone under a rewrite,
+    /// which holds only while no rewrite leaves an entry at its own path.
+    #[test]
+    fn a_rewrite_never_leaves_an_entry_at_its_own_path() {
+        let shapes = [
+            EntryShape::Directory,
+            EntryShape::File,
+            EntryShape::Link(LinkKind::Symlink),
+            EntryShape::Link(LinkKind::Hardlink),
+        ];
+        let one = StripComponents::new(NonZeroU64::MIN, NonZeroUsize::MAX).unwrap();
+        for rewrite in [PathRewrite::Strip(one), PathRewrite::Flatten] {
+            let selection = EntrySelection::default().with_rewrite(rewrite);
+            for path in ["a", "a/b", "a/b/c", ""] {
+                for shape in shapes {
+                    let decision = selection.rewrite_of(Path::new(path), shape);
+                    assert!(
+                        !matches!(decision, Ok(Decision::Extract(Placement::Unchanged))),
+                        "{rewrite:?} {shape:?} {path:?}"
+                    );
+                }
+            }
         }
     }
 

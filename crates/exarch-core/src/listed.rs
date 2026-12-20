@@ -111,7 +111,7 @@ const fn replays(codec: CompressionCodec) -> bool {
 /// What a list pass kept for extraction.
 enum Kept {
     Nothing,
-    TarSpool(Spool, SourceFile),
+    TarSpool(Spool, SourceFile, CompressionCodec),
     Zip(Box<ZipArchive<SourceFile>>, SourceFile),
     SevenZ(Box<SevenZArchive<SourceFile>>, SourceFile),
 }
@@ -120,7 +120,12 @@ enum Kept {
 /// from that same handle at extraction instead of from the path again.
 ///
 /// Reads and seeks through a shared reference, so the list pass's reader and
-/// the extraction's mark read use one open file with no extra syscall.
+/// the extraction's mark read use one open file with no extra syscall. An
+/// extraction the kept state cannot serve decodes this handle again, so a
+/// file renamed onto the path after the listing is never extracted.
+///
+/// A list pass that keeps nothing (plain TAR, zstd, a TAR whose spool was not
+/// kept) holds no handle, so that extraction opens the path again.
 #[derive(Clone, Debug)]
 struct SourceFile(Arc<File>);
 
@@ -195,7 +200,9 @@ pub struct ListedExtractOptions {
     /// Whether the archive file's download-origin mark is copied onto the
     /// extracted files; see [`ExtractionOptions::mark_propagation`].
     ///
-    /// The mark is read from the handle the listing opened.
+    /// The mark is read from the handle the listing opened. A listing that kept
+    /// nothing (plain TAR, zstd, a TAR too large to spool) holds no handle, and
+    /// the mark is read from the file then found at the archive path.
     pub mark_propagation: MarkPropagation,
 }
 
@@ -418,8 +425,9 @@ impl ListedArchive {
     }
 }
 
-/// Extracts a listed archive from what the list pass kept, or decodes it
-/// again when it kept nothing that serves `config`.
+/// Extracts a listed archive from what the list pass kept. When that does not
+/// serve `config`, the archive is decoded again from the handle the list pass
+/// opened; only a pass that kept nothing opens the path again.
 ///
 /// The config the archive was listed for is always served: the list pass runs
 /// under the same decoder limits, ZIP consistency policy and allowances, and
@@ -435,35 +443,83 @@ fn extract_kept(
     progress: &mut dyn ProgressCallback,
     credentials: &Credentials,
 ) -> Result<ExtractionReport> {
-    let spool = match kept {
-        Kept::Zip(zip, source) => {
-            if let Some(zip) = (*zip).rebind(config) {
-                return extract_reopened(
-                    zip, &source, archive, output_dir, config, options, progress,
-                );
-            }
-            None
+    match kept {
+        Kept::Zip(zip, mut source) => {
+            let zip = if let Some(zip) = (*zip).rebind(config) {
+                zip
+            } else {
+                source.rewind()?;
+                ZipArchive::for_extraction(
+                    source.clone(),
+                    config,
+                    options.decode_reuse,
+                    credentials.clone(),
+                )?
+            };
+            extract_reopened(zip, &source, archive, output_dir, config, options, progress)
         }
         Kept::SevenZ(sevenz, source) => {
             let sevenz = (*sevenz).rebind(config, credentials)?;
-            return extract_reopened(
+            extract_reopened(
                 sevenz, &source, archive, output_dir, config, options, progress,
-            );
+            )
         }
-        Kept::TarSpool(spool, source) => spool.into_replay(config).map(|file| (file, source)),
-        Kept::Nothing => None,
-    };
-    extract_staged(
-        output_dir,
+        Kept::TarSpool(spool, mut source, codec) => {
+            let spool = spool.into_replay(config);
+            if spool.is_none() {
+                source.rewind()?;
+            }
+            extract_staged(
+                output_dir,
+                options,
+                &config.selection,
+                Some(archive),
+                progress,
+                |dir, options, progress| {
+                    MarkScope::open(options.mark_propagation, source.file()).around(|mark| {
+                        let dir = dir.with_mark(mark);
+                        match spool {
+                            Some(spool) => replay_spool(spool, dir, config, options, progress),
+                            None => {
+                                decode_again(source.clone(), codec, dir, config, options, progress)
+                            }
+                        }
+                    })
+                },
+            )
+        }
+        Kept::Nothing => extract_staged(
+            output_dir,
+            options,
+            &config.selection,
+            Some(archive),
+            progress,
+            |dir, options, progress| {
+                extract_validated(archive, dir, config, options, progress, credentials.clone())
+            },
+        ),
+    }
+}
+
+/// Decodes the compressed TAR `source` and extracts it.
+fn decode_again(
+    source: SourceFile,
+    codec: CompressionCodec,
+    dir: OutputRoot<'_>,
+    config: &SecurityConfig,
+    options: &ExtractionOptions,
+    progress: &mut dyn ProgressCallback,
+) -> Result<ExtractionReport> {
+    let decoded = decode_tar_stream(source, Some(codec), DecoderLimits::of(config))?;
+    let tap = decoded.source();
+    extract_tar_stream(
+        decoded.stream,
+        tap,
+        TarTrailer::for_codec(Some(codec)),
+        dir,
+        config,
         options,
-        &config.selection,
-        Some(archive),
         progress,
-        |dir, options, progress| match spool {
-            Some((spool, source)) => MarkScope::open(options.mark_propagation, source.file())
-                .around(|mark| replay_spool(spool, dir.with_mark(mark), config, options, progress)),
-            None => extract_validated(archive, dir, config, options, progress, credentials.clone()),
-        },
     )
 }
 
@@ -588,7 +644,7 @@ fn list_with_limit(
                 list_tar_stream(&mut tee, source, Some(codec), format, config, &mut pass)?;
             let kept = tee
                 .finish_spool(config)
-                .map_or(Kept::Nothing, |spool| Kept::TarSpool(spool, file));
+                .map_or(Kept::Nothing, |spool| Kept::TarSpool(spool, file, codec));
             (manifest, kept)
         }
         FormatFamily::Seekable(SeekableFormat::Zip) => {
@@ -834,29 +890,40 @@ mod tests {
     }
 
     /// A listed archive moved to a config its kept state does not serve must
-    /// decode the archive again, in every build profile. Removing the file
-    /// shows which of the two happened.
-    fn assert_decodes_again(archive: &Path, listed_for: &SecurityConfig, then: SecurityConfig) {
-        let dir = TempDir::new().unwrap();
-        let mut listed = list_under(archive, listed_for, REPLAY_LIMIT).unwrap();
-        listed.config = Box::new(then.clone());
-        extract_into(listed, &dir).unwrap();
-        assert_eq!(
-            std::fs::read(dir.path().join("out/a.txt")).unwrap(),
-            CONTENT
-        );
+    /// decode the held handle again, in every build profile: rewriting that
+    /// file shows it is read, and a file renamed onto the path is not.
+    fn assert_decodes_the_listed_handle_again(
+        archive: &Path,
+        listed_for: &SecurityConfig,
+        then: &SecurityConfig,
+        rewritten: &[u8],
+        rewritten_content: &[u8],
+    ) {
+        let original = std::fs::read(archive).unwrap();
+        let listed = || {
+            let mut listed = list_under(archive, listed_for, REPLAY_LIMIT).unwrap();
+            listed.config = Box::new(then.clone());
+            listed
+        };
+        let extracted = |listed| {
+            let dir = TempDir::new().unwrap();
+            extract_into(listed, &dir).unwrap();
+            std::fs::read(dir.path().join("out/a.txt")).unwrap()
+        };
 
-        let mut listed = list_under(archive, listed_for, REPLAY_LIMIT).unwrap();
-        listed.config = Box::new(then);
-        std::fs::remove_file(archive).unwrap();
-        assert_matches!(
-            extract_into(listed, &TempDir::new().unwrap()),
-            Err(crate::ArchiveError::SourceNotFound { .. })
-        );
+        let kept = listed();
+        std::fs::write(archive, rewritten).unwrap();
+        assert_eq!(extracted(kept), rewritten_content);
+
+        std::fs::write(archive, original).unwrap();
+        let kept = listed();
+        std::fs::rename(archive, archive.with_added_extension("moved")).unwrap();
+        std::fs::write(archive, rewritten).unwrap();
+        assert_eq!(extracted(kept), CONTENT);
     }
 
     #[test]
-    fn an_unserved_tar_spool_is_not_replayed() {
+    fn an_unserved_tar_spool_is_decoded_from_the_listed_handle() {
         let dir = TempDir::new().unwrap();
         let codec = CompressionCodec::Xz;
         let archive = write_archive(&dir, codec, &encoded(codec, &small_tar()));
@@ -864,23 +931,34 @@ mod tests {
         let then = listed_for.clone().with_max_decoder_memory(
             std::num::NonZeroU64::new(listed_for.max_decoder_memory.get() / 2).unwrap(),
         );
+        let other = encoded(codec, &create_test_tar(vec![("a.txt", b"other")]));
 
-        assert_decodes_again(&archive, &listed_for, then);
+        assert_decodes_the_listed_handle_again(&archive, &listed_for, &then, &other, b"other");
+    }
+
+    fn zip_of(content: &[u8]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        zip.start_file("a.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(content).unwrap();
+        zip.finish().unwrap().into_inner()
     }
 
     #[test]
-    fn an_unserved_zip_handle_is_not_reused() {
+    fn an_unserved_zip_is_parsed_from_the_listed_handle() {
         let dir = TempDir::new().unwrap();
         let archive = dir.path().join("a.zip");
-        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
-        zip.start_file("a.txt", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(CONTENT).unwrap();
-        zip.finish().unwrap();
+        std::fs::write(&archive, zip_of(CONTENT)).unwrap();
         let listed_for =
             SecurityConfig::default().with_zip_consistency(crate::ZipConsistencyPolicy::Ignore);
 
-        assert_decodes_again(&archive, &listed_for, SecurityConfig::default());
+        assert_decodes_the_listed_handle_again(
+            &archive,
+            &listed_for,
+            &SecurityConfig::default(),
+            &zip_of(b"other"),
+            b"other",
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ tags:
   - windows
   - rust
 created: 2026-08-03
-updated: 2026-11-25
+updated: 2026-12-20
 status: implemented
 related:
   - "[[constitution]]"
@@ -52,9 +52,10 @@ match per component).
 It has no equivalent check for Windows reserved device names. On Windows,
 `CreateFileW` (which `std::fs` calls into for non-`\\?\`-prefixed paths)
 maps the classic MS-DOS/Win32 device names — `CON`, `PRN`, `AUX`, `NUL`,
-`COM1`-`COM9`, `LPT1`-`LPT9` — to legacy device objects instead of creating
-a regular file, both bare (`CON`) and with any trailing extension
-(`CON.txt`, `aux.log`, `com1.dat`), case-insensitively. An archive entry
+`COM0`-`COM9`, `LPT0`-`LPT9` (also with the digits `¹`, `²`, `³`, `⁴`-`⁹`),
+`CONIN$`, `CONOUT$`, `CLOCK$`, `CONFIG$` — to legacy device objects instead of
+creating a regular file, both bare (`CON`) and followed by any extension
+(`CON.txt`, `aux.log`, `NUL.tar.gz`), case-insensitively. An archive entry
 whose base filename matches one of these names can cause extraction of
 that entry to fail unpredictably, hang, or interact with a device object
 instead of writing ordinary file content — rather than being cleanly
@@ -124,7 +125,7 @@ extraction
 ```
 GIVEN a Windows extraction target and an archive containing an entry named
   "CON.txt" (or any case-insensitive variant of CON, PRN, AUX, NUL,
-  COM1-9, LPT1-9, with or without extension)
+  COM0-9, LPT0-9 and the rest of the FR-001 set, with or without extensions)
 WHEN extract_archive() (or the CLI/Python/Node.js equivalent) processes
   that entry
 THEN SafePath::validate rejects it with a typed ArchiveError before any
@@ -160,10 +161,10 @@ Use EARS notation. Prefix with FR-NNN.
 
 | ID | Requirement | Priority |
 |----|------------|----------|
-| FR-001 | WHEN a path component (`Component::Normal`, at any depth — not only the final component) case-insensitively matches a Windows reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`), with or without a trailing extension, THE SYSTEM SHALL reject the entry with `ArchiveError::SecurityViolation`, consistent with the existing `banned_path_components` rejection path in the same component loop | must |
+| FR-001 | WHEN a path component (`Component::Normal`, at any depth — not only the final component) names a Windows reserved device (FR-004): `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `CLOCK$`, `CONFIG$`, or `COM`/`LPT` followed by exactly one of `0`-`9`, `¹`, `²`, `³`, `⁴`-`⁹`, with or without extensions, THE SYSTEM SHALL reject the entry with `ArchiveError::SecurityViolation`, consistent with the existing `banned_path_components` rejection path in the same component loop | must |
 | FR-002 | WHEN the extraction target platform is not Windows THE SYSTEM SHALL NOT apply reserved-device-name validation, since no equivalent reserved names exist on Unix/macOS filesystems and applying the check there would be a pure behavior regression with no security benefit; the reserved-name check is part of the component rules of `PathModel` (see [[020-reader-sink-and-in-memory-api/spec]]): `Host` applies them only on a Windows host, `PathModel::Portable` applies them on every host (for example for an in-memory sink whose output is read on Windows) | must |
 | FR-003 | WHEN a `SecurityConfig` is constructed via the builder, callers SHALL be able to explicitly opt out of reserved-device-name rejection (default: enabled/reject), analogous to how `with_banned_path_components` customizes the existing banned-component list | should |
-| FR-004 | WHEN validating a path component against the reserved-name set THE SYSTEM SHALL strip only a single trailing extension (text after the last `.`) before comparison, so that `CON.txt` and `CON` both match but `CONTACT.txt` (a superstring, not an exact reserved base name) does not falsely match | must |
+| FR-004 | WHEN validating a path component against the reserved-name set THE SYSTEM SHALL compare, ASCII case-insensitively, the text before the first `.` with trailing spaces trimmed, so that `CON`, `CON.txt`, `NUL.tar.gz`, `aux.` and `com1 .txt` match but `file.CON` and `CONTACT.txt` (a superstring, not an exact reserved base name) does not falsely match | must |
 | FR-005 | WHEN a reserved-name violation occurs during `list_archive` or `verify_archive` preflight in the verify pre-flight (`ListPass::VerifyPreflight`, `inspection/list.rs`) THE SYSTEM SHALL surface it as a graceful `VerificationIssue`, matching how other list-level security violations already degrade in that mode, rather than hard-aborting | should |
 | FR-006 | THE SYSTEM SHALL update `test_safe_path_windows_reserved_names` (`safe_path.rs` lines 723-736) to assert the defined reject/allow outcome for each case (bare name, name with extension, lowercase variant, intermediate path component, opt-out config) instead of only asserting the call does not panic | must |
 | FR-007 | WHEN, on Windows, an existing directory component, an existing file leaf (including a file a 7z extraction overwrites) or an existing link-target component is named by an alternate 8.3 short-name spelling of another entry, THE SYSTEM SHALL refuse it with `Violation::ShortNameAlias` (text `path component is an alternate 8.3 spelling: {component}`); the violation is a `SecurityViolation` with sub-code `PATH_NAME`, classed `PathName` like its siblings, config-independent and not relaxable (no `relaxable_by` setting, no opt-out, unlike FR-003); a name is suspect only when it has the 8.3 shape (a stem of 1 to 6 characters, `~`, digits, and an optional extension of at most 3 characters), and the decision compares the spelling with the names its parent directory lists: a suspect name that the parent does not list under that spelling is refused, a listed spelling is accepted; the check is listing-based and uses no `unsafe` code, and off Windows a name is its own stored name, so nothing is refused; names the extraction run itself created are remembered as a spelling set keyed by (parent identity, exact name) so the parent is not listed again for them, and the set is bounded by a 16 MiB budget (each name is charged its length plus twice the key size, plus the parent path bytes when the parent is keyed by path), past which nothing more is remembered and the parent is listed again, which is slower but equally strict; on a volume without file ids (FAT32) the parent is keyed by its spelled path, so the cost of a name grows with its depth (a recorded limit, memory stays bounded by the budget); a violation reached while resolving a link target (symlink or hardlink, at validation or at write time) reaches the caller as `ShortNameAlias` (`SecurityViolation`, sub-code `PATH_NAME`), not as a link escape or an unresolvable link; the symlink-following directory walker and the 7z pre-pass (file entries, their parents and directory entries) vet alternate spellings too, on Windows only, so an entry whose parent or leaf already existed before extraction is refused before any write, while a name created by an earlier entry of the same archive is caught at write time; no check runs after a fresh file create, because the name of a file the run has just created is the spelling the run used | must |
@@ -192,7 +193,9 @@ new persisted or transmitted entity is introduced.
 | Entry named exactly `CON` (no extension) | Rejected (`ArchiveError::SecurityViolation`) |
 | Entry named `con.txt` (lowercase) | Rejected — comparison is case-insensitive, matching the existing `is_path_component_allowed` precedent |
 | Entry named `CONTACT.txt` | Allowed — must not falsely match on names that merely contain a reserved name as a substring/prefix (FR-004) |
-| Entry named `COM10.txt` | Allowed — only `COM1`-`COM9` and `LPT1`-`LPT9` are reserved in the classic Win32 semantics; `COM10` is not |
+| Entry named `COM10.txt` | Allowed — `COM` and `LPT` are reserved only with exactly one digit `0`-`9` or superscript digit |
+| Entry named `NUL.tar.gz`, `com1 .txt` or `LPT0` | Rejected (FR-004) |
+| Entry named `file.CON` | Allowed: only the text before the first `.` is compared |
 | Reserved name as an intermediate directory component, e.g. `CON/file.txt` | Rejected — validation must check every `Component::Normal`, not only the final one (FR-001) |
 | `SecurityConfig` built with the opt-out flag set (FR-003) | Entry allowed through on reserved-name grounds; all other validation steps (traversal, null bytes, depth, other banned components) still apply unchanged |
 | Same archive extracted on a non-Windows target | No reserved-name rejection occurs (FR-002); behavior is unchanged from today |
@@ -273,12 +276,8 @@ new persisted or transmitted entity is introduced.
   Windows host under `Host` and on every host under `Portable`; the pure helpers
   are platform-independent and a Unix test pins that `folder/CON.txt` is accepted
   off Windows under `Host`.
-- Deviations from FR-001 and FR-004 as shipped: the compared name is the
-  text before the first `.` with trailing spaces trimmed (so `NUL.tar.gz`,
-  `aux.` and `CON ` match, while `file.CON` and `COM10` do not), and the set
-  is `CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9`, the superscript
-  forms `COM` and `LPT` followed by `¹`, `²`, `³` or `⁴` to `⁹`, `CONIN$`, `CONOUT$`,
-  `CLOCK$` and `CONFIG$` (#1030: a superset of the lists of zip2 9.4.1 and 9.4.2;
+- FR-001 and FR-004 state the shipped rule (#1445). The set beyond the classic
+  Win32 names comes from #1030: a superset of the lists of zip2 9.4.1 and 9.4.2;
   whether Windows 10/11 treat the extra names as devices is unconfirmed, so the
   list errs on the side of refusal).
   Link targets of symlinks and hardlinks get the same component check

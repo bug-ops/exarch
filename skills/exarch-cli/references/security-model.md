@@ -35,7 +35,7 @@ Solid archives (many files compressed as one block) are rejected by default: ext
 
 ## 7z header limits
 
-- `max_decoder_memory` also applies when the archive is opened: to the raw header size, the decoded size of an encoded header, and that header coder's declared dictionary or model.
+- `max_decoder_memory` also applies when the archive is opened: to the raw header size, the decoded size of an encoded header, that header coder's declared dictionary or model, and the memory the header is parsed into. A dictionary is charged only up to the size it decodes. A header close to the limit is therefore refused, since its parsed form is larger than its bytes.
 - Header size cap: 256 bytes per permitted entry plus 64 KiB (`--max-files` x 256 + 64 KiB; about 2.5 MiB at the default). Refusal: `QuotaExceeded`, `sub_code` `HEADER_SIZE`. Memory refusal: `DECODER_MEMORY`. Both come from `list`, `verify`, and `extract`.
 - A header declaring more entries than `--max-files` plus a small allowance is refused before its entry table is built (`HEADER_ENTRY_COUNT`; plain headers and encoded headers with one LZMA/LZMA2 coder). A header whose count cannot be read (for example several coders) is `InvalidArchive`, `unsupported header layout`.
 - A header whose block, sub-stream or pack-stream table is longer than its entries and blocks account for is refused before it is parsed (`InvalidArchive`, `sub_code` `SEVENZ_READER`, message `the header declares N <table>, more than the M its contents allow`). An encoded header with more than one block or pack stream is `unsupported header layout`.

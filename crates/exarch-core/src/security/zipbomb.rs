@@ -3,6 +3,7 @@
 use crate::ArchiveError;
 use crate::CompressionRatio;
 use crate::Malformation;
+use crate::RatioLimit;
 use crate::Result;
 use crate::SecurityConfig;
 use crate::SolidLimits;
@@ -59,7 +60,7 @@ pub fn validate_compression_ratio(
         ZipBombScope::Entry,
         compressed,
         uncompressed,
-        config.max_compression_ratio.get(),
+        config.max_compression_ratio,
     )
 }
 
@@ -88,8 +89,7 @@ pub(crate) fn validate_solid_block_ratio(
             .solid_archives
             .limits()
             .unwrap_or(SolidLimits::DEFAULT)
-            .max_ratio
-            .get(),
+            .max_ratio,
     )
 }
 
@@ -121,7 +121,7 @@ pub(crate) fn validate_entry_compression(
 pub(crate) fn ratio_admitted(
     compressed: Compressed,
     uncompressed: Uncompressed,
-    max_ratio: f64,
+    max_ratio: RatioLimit,
 ) -> bool {
     check_ratio(ZipBombScope::Entry, compressed, uncompressed, max_ratio).is_ok()
 }
@@ -130,14 +130,16 @@ fn check_ratio(
     scope: ZipBombScope,
     compressed: Compressed,
     uncompressed: Uncompressed,
-    max_ratio: f64,
+    max_ratio: RatioLimit,
 ) -> Result<()> {
     let details = ZipBombDetails::new(scope, compressed, uncompressed);
     match details.ratio() {
         // HIGH-001: data claimed from zero compressed bytes bypasses any finite
         // limit
         CompressionRatio::Unbounded => Err(ArchiveError::ZipBomb(details)),
-        CompressionRatio::Finite(ratio) if ratio > max_ratio => Err(ArchiveError::ZipBomb(details)),
+        CompressionRatio::Finite(_) if max_ratio.is_exceeded_by(compressed, uncompressed) => {
+            Err(ArchiveError::ZipBomb(details))
+        }
         CompressionRatio::Finite(_) => Ok(()),
     }
 }

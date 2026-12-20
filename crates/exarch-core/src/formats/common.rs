@@ -69,6 +69,7 @@ use crate::mark::MarkRun;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::Occupant;
 use crate::security::fs_view::PathModel;
+use crate::security::fs_view::is_model_loop_error;
 use crate::security::permissions::CreateMode;
 use crate::security::quota::QuotaPermit;
 use crate::selection::EntryShape;
@@ -1350,24 +1351,29 @@ pub(crate) fn errno_is(error: &std::io::Error, set: &[rustix::io::Errno]) -> boo
 }
 
 /// Returns `true` if `error` is the "too many levels of symbolic links"
-/// error (`ELOOP` on Unix) that an `O_NOFOLLOW` open produces when its final
-/// path component is a symlink.
+/// error: `ELOOP` on Unix (also what an `O_NOFOLLOW` open produces when its
+/// final path component is a symlink), `ERROR_CANT_RESOLVE_FILENAME` on
+/// Windows, or the in-memory tree's loop error.
 ///
 /// `std::io::ErrorKind::FilesystemLoop` exists for exactly this case but is
 /// not yet stable (`io_error_more`, rust-lang/rust#86442 as of this crate's
-/// MSRV), so this compares the raw OS error code directly on Unix. Always
-/// `false` on non-Unix, which has no `O_NOFOLLOW` equivalent wired up here.
-/// Used only to word an error: whether a symlink is to blame is decided by a
-/// `probe` of the name, not by this code.
+/// MSRV), so this compares the raw OS error code directly.
 #[must_use]
 pub(crate) fn is_filesystem_loop_error(error: &std::io::Error) -> bool {
+    if is_model_loop_error(error) {
+        return true;
+    }
     #[cfg(unix)]
     {
         errno_is(error, &[rustix::io::Errno::LOOP])
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = error;
+        use windows_sys::Win32::Foundation::ERROR_CANT_RESOLVE_FILENAME;
+        error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_CANT_RESOLVE_FILENAME)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
         false
     }
 }

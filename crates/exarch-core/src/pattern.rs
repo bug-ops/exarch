@@ -124,12 +124,12 @@ enum Key<'a> {
 /// # Refused syntax
 ///
 /// A pattern that would silently mean something else is refused when parsed:
-/// an empty or over-long pattern, a NUL byte, `.` or `..` as a component, an
-/// absolute path, leading or trailing whitespace, a comma, a leading `!`
-/// (patterns cannot negate), `{` and `}` (no alternation), `**` glued to
-/// other characters (`a**b`), negated (`[!x]`), POSIX (`[[:alpha:]]`) or
-/// non-ASCII classes, an unterminated class, and a class range outside
-/// `0-9`, `a-z` and `A-Z`. See [`PatternRefusal`].
+/// an empty or over-long pattern, a NUL byte, a `..` component or a pattern
+/// that is only `.`, an absolute path, leading or trailing Unicode whitespace
+/// or control characters, a comma, a leading `!` (patterns cannot negate), `{`
+/// and `}` (no alternation), `**` glued to other characters (`a**b`), negated
+/// (`[!x]`), POSIX (`[[:alpha:]]`) or non-ASCII classes, an unterminated class,
+/// and a class range outside `0-9`, `a-z` and `A-Z`. See [`PatternRefusal`].
 ///
 /// # Resources
 ///
@@ -344,7 +344,7 @@ fn has_drive_prefix(segment: &str) -> bool {
 }
 
 fn is_blank(c: char) -> bool {
-    c.is_ascii_whitespace() || c.is_ascii_control()
+    c.is_whitespace() || c.is_control()
 }
 
 fn parse_shape(text: &str) -> std::result::Result<Shape, PatternRefusal> {
@@ -480,7 +480,7 @@ fn scan_class(bytes: &[u8], start: usize) -> std::result::Result<usize, PatternR
             i = i.saturating_add(3);
             continue;
         }
-        if member == b'-' && !first && at(1) != Some(&b']') {
+        if member == b'-' && !first && !matches!(at(1), None | Some(b']')) {
             return Err(PatternRefusal::InvalidClassRange);
         }
         i = i.saturating_add(1);
@@ -937,7 +937,7 @@ mod tests {
     #[test]
     fn every_refused_shape_names_a_typed_reason() {
         let long = "x".repeat(MAX_CONFIG_ENTRY_LENGTH + 1);
-        let cases: [(&str, PatternRefusal); 40] = [
+        let cases: [(&str, PatternRefusal); 46] = [
             ("", PatternRefusal::Empty),
             ("./", PatternRefusal::Empty),
             ("bad\0nul", PatternRefusal::ContainsNul),
@@ -961,6 +961,8 @@ mod tests {
             ("[\u{e9}]", PatternRefusal::UnsupportedClass),
             ("[[:alpha:]]", PatternRefusal::UnsupportedClass),
             ("[a", PatternRefusal::UnterminatedClass),
+            ("[a-", PatternRefusal::UnterminatedClass),
+            ("[c-", PatternRefusal::UnterminatedClass),
             ("[", PatternRefusal::UnterminatedClass),
             ("[]", PatternRefusal::UnterminatedClass),
             ("[a/b]", PatternRefusal::UnterminatedClass),
@@ -976,6 +978,10 @@ mod tests {
             (" .env", PatternRefusal::PaddedWithBlank),
             (".env ", PatternRefusal::PaddedWithBlank),
             ("a\t", PatternRefusal::PaddedWithBlank),
+            ("secret.key\u{a0}", PatternRefusal::PaddedWithBlank),
+            ("\u{3000}a", PatternRefusal::PaddedWithBlank),
+            ("a\u{2003}", PatternRefusal::PaddedWithBlank),
+            ("a\u{85}", PatternRefusal::PaddedWithBlank),
             ("a,b", PatternRefusal::ContainsComma),
             ("{a,b}", PatternRefusal::ContainsComma),
         ];

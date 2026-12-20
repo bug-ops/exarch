@@ -38,6 +38,7 @@ use crate::inspection::manifest::ManifestEntryKind;
 use crate::security::context::ValidationContext;
 use crate::security::fs_view::CollisionRecording;
 use crate::security::fs_view::Conflict;
+use crate::security::fs_view::FsView as _;
 use crate::security::fs_view::LandingLimits;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::Node;
@@ -733,8 +734,9 @@ fn screen(
     root: &VirtualRoot,
     tree: &VirtualTree,
 ) -> Result<Gated<SafePath>> {
-    let original = SafePath::validate_in(&entry.path, root, config, tree)?;
     let ctx = ValidationContext::<VirtualTree>::new(config.allowed.symlinks.is_allowed());
+    let original =
+        SafePath::validate_original_in(&entry.path, selection, root, config, &ctx, tree)?;
     let run = SelectionRun {
         selection,
         hits: None,
@@ -795,6 +797,7 @@ fn land(
     let shape = entry.kind.shape();
     let is_file = matches!(entry.kind, ManifestEntryKind::File { .. });
     if is_file && !is_extension_allowed(safe.as_path(), config) {
+        tree.vet_unwritten_parents(safe.as_path(), root)?;
         return Ok(Disposition::Skip(SkipKind::ExtensionNotAllowed));
     }
     if is_file {
@@ -1274,7 +1277,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn hardlink_through_a_symlink_to_a_later_file_is_refused() {
+    fn hardlink_through_a_symlink_to_a_later_file_is_extracted() {
         assert_hardlink_agrees(
             &[
                 (b"b", FILE, ""),
@@ -1282,7 +1285,7 @@ mod tests {
                 (b"h2", HARD, "h"),
                 (b"e", FILE, ""),
             ],
-            false,
+            true,
         );
     }
 

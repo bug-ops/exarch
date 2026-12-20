@@ -178,6 +178,11 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features ${{ matrix.package-filter }} -- -D warnings
 
+      # The other steps enable every feature, which hides a test that needs one.
+      - name: Check exarch-core targets without features
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo check -p exarch-core --all-targets
+
       - name: Run Clippy (fuzz crate)
         if: matrix.os == 'ubuntu-latest'
         run: cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings

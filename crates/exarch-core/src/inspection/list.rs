@@ -1211,11 +1211,15 @@ fn validate_link_target(target: &Path, kind: LinkKind, mode: ListMode) -> Result
 /// Validates a link target found during listing and classifies it once.
 ///
 /// A target beyond the host's name limits is never retained: bare listing
-/// rejects it, and the verify pre-flight keeps only its length so the report
-/// can flag it without the manifest growing with the target.
+/// rejects it (a hardlink target as the same `Io` refusal extraction and
+/// `verify` give), and the verify pre-flight keeps only its length so the
+/// report can flag it without the manifest growing with the target.
 fn classify_link_target(target: PathBuf, kind: LinkKind, mode: ListMode) -> Result<LinkTarget> {
     validate_link_target(&target, kind, mode)?;
     match LinkTarget::classify(target, kind) {
+        LinkTarget::Oversized { .. } if mode == ListMode::Strict && kind == LinkKind::Hardlink => {
+            Err(ArchiveError::Io(name_too_long()))
+        }
         LinkTarget::Oversized { bytes } if mode == ListMode::Strict => {
             Err(ArchiveError::from(Malformation::LinkTargetTooLong {
                 kind,
@@ -3312,7 +3316,7 @@ mod tests {
         let result = list_archive(temp_file.path(), &SecurityConfig::default());
         assert_matches!(
             result,
-            Err(ArchiveError::InvalidArchive(msg)) if msg.to_string() == "hardlink target too long: 100000 bytes"
+            Err(ArchiveError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidFilename
         );
     }
 

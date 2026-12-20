@@ -37,6 +37,7 @@ use super::source_fault::ReplayChecksumMismatch;
 use super::spool::SpoolBacking;
 use super::spool::TempSpool;
 use crate::DecodeReuse;
+use crate::RatioLimit;
 use crate::SecurityConfig;
 use crate::formats::zip::ZipMethod;
 use crate::security::zipbomb::Compressed;
@@ -56,7 +57,8 @@ pub(crate) struct ReusePlan {
     mode: DecodeReuse,
     limit: u64,
     max_entry: u64,
-    max_ratio: f64,
+    /// `None` keeps nothing.
+    max_ratio: Option<RatioLimit>,
 }
 
 impl ReusePlan {
@@ -65,7 +67,7 @@ impl ReusePlan {
         mode: DecodeReuse::Off,
         limit: 0,
         max_entry: 0,
-        max_ratio: 0.0,
+        max_ratio: None,
     };
 
     /// `mode` under the limits of `config`.
@@ -80,12 +82,15 @@ impl ReusePlan {
                 .min(config.max_decoder_memory.get())
                 .min(config.max_total_size.ceiling()),
             max_entry: config.max_file_size.ceiling(),
-            max_ratio: config.max_compression_ratio.get(),
+            max_ratio: Some(config.max_compression_ratio),
         }
     }
 
     fn admits(&self, key: &RetainKey) -> bool {
-        key.size.0 <= self.max_entry && ratio_admitted(key.compressed, key.size, self.max_ratio)
+        key.size.0 <= self.max_entry
+            && self
+                .max_ratio
+                .is_some_and(|limit| ratio_admitted(key.compressed, key.size, limit))
     }
 }
 

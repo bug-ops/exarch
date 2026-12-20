@@ -292,6 +292,9 @@ impl HardlinkTracker {
             kind: LinkKind::Hardlink,
         };
         check_target_components(target, site, view.path_model(), config)?;
+        view.path_model()
+            .check_link_target_length(target, LinkKind::Hardlink)
+            .map_err(ArchiveError::Io)?;
 
         // Also reject absolute targets (redundant with above, but keeps
         // existing check)

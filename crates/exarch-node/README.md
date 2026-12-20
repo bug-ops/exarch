@@ -225,12 +225,23 @@ throws `InvalidArg` before any work starts (and, for the async forms, before an
 abort listener is attached).
 The fields are `maxBytes`, `pathModel`, `format`, `progress`, `signal` and
 `password`; each function accepts the ones that apply to it (the `Sync` forms
-have no `signal`, only the callback functions lack `maxBytes`, and only the
-`WithProgress` forms take `progress`). The interfaces are `ProgressCallArgs`,
-`CallbackCallArgs`, `CallbackSyncCallArgs`, `MemoryCallArgs`,
-`MemorySyncCallArgs`, `MemoryProgressCallArgs` and
-`MemoryProgressSyncCallArgs`. Omit a field or pass `undefined`; `null` in a field
-throws a `TypeError`. `args` itself may be `null`.
+have no `signal`; the callback functions, `listArchiveBytesWithProgress` and
+`verifyArchiveBytesWithProgress` have no `maxBytes`; those two also have no
+`pathModel`; and only the `WithProgress` forms take `progress`). The interfaces
+are `ProgressCallArgs`, `CallbackCallArgs`, `CallbackSyncCallArgs`,
+`MemoryCallArgs`, `MemorySyncCallArgs`, `MemoryProgressCallArgs` and
+`MemoryProgressSyncCallArgs`.
+
+Omit a field or pass `undefined` to leave it unset; `args` itself may be `null`,
+but a field may not. A `null` field throws synchronously, also from the async
+forms:
+
+| `null` field | Error | `code` |
+|---|---|---|
+| `maxBytes` | `Error` | `'NumberExpected'` |
+| `pathModel`, `format` | `Error` | `'StringExpected'` |
+| `progress`, `password` | `Error` | `'InvalidArg'` |
+| `signal` | `TypeError` | none |
 
 ```javascript
 const result = await extractArchiveToMemory(data, null, null, {

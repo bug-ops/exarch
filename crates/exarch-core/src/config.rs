@@ -1032,7 +1032,10 @@ pub struct SecurityConfig {
     ///   [`parallel_decode`](Self::parallel_decode). The limit also applies
     ///   when the archive is opened: to the raw header size, the decoded size
     ///   of an encoded header and that header coder's declared dictionary or
-    ///   model. A header larger than 256 bytes per
+    ///   model, and to the memory the header is parsed into. A dictionary is
+    ///   charged only up to the size it decodes. A header that is close to the
+    ///   limit is therefore refused, since its parsed form is larger than its
+    ///   bytes. A header larger than 256 bytes per
     ///   [`max_file_count`](Self::max_file_count) entry plus 64 KiB is refused
     ///   too, as `QuotaExceeded { HeaderSize }`, which holds the table built
     ///   from it in proportion to the permitted file count. Every entry of the

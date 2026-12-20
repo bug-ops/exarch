@@ -229,9 +229,9 @@ fn symlink_target_through_symlink_leaving_root_fails() {
 }
 
 #[test]
-fn symlink_target_through_dangling_symlink_fails() {
+fn symlink_target_through_dangling_symlink_is_accepted() {
     let cats = assert_verify_agrees_with_extract(&[sym("a", "b"), sym("c", "a/x")]);
-    assert!(cats.contains(&IssueCategory::SymlinkEscape), "{cats:?}");
+    assert!(cats.is_empty(), "{cats:?}");
 }
 
 #[test]
@@ -299,9 +299,9 @@ fn hardlink_to_directory_fails() {
 }
 
 #[test]
-fn symlink_cycle_fails() {
+fn symlink_cycle_inside_the_destination_is_accepted() {
     let cats = assert_verify_agrees_with_extract(&[sym("a", "b"), sym("b", "a")]);
-    assert!(cats.contains(&IssueCategory::SymlinkEscape), "{cats:?}");
+    assert!(cats.is_empty(), "{cats:?}");
 }
 
 #[test]

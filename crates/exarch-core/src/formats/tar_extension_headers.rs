@@ -23,6 +23,7 @@ pub(crate) use sparse::Segment;
 pub(crate) use sparse::SparseMap;
 
 use window::WindowWalk;
+pub(crate) use window::classify_unreadable;
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -43,6 +44,7 @@ use crate::TarHeaderField;
 use crate::TarNonRegularKind;
 use crate::TarPathKey;
 use crate::TarSparsePolicy;
+use crate::error::GNU_VOLUME_LABEL;
 use crate::formats::tar_metadata_limit::MetadataWindow;
 
 const PAX_PATH: &[u8] = b"path";
@@ -605,7 +607,9 @@ fn check_parsed_headers<R: Read>(
             TarSparsePolicy::Expand => check_sparse_headers(entry, walk),
         },
         EntryType::XGlobalHeader => check_global_header(entry, metadata_limit).map(|()| None),
-        kind if kind.as_byte() == b'V' => check_volume_label(entry, walk).map(|()| None),
+        kind if kind.as_byte() == GNU_VOLUME_LABEL => {
+            check_volume_label(entry, walk).map(|()| None)
+        }
         _ => check_local_headers(entry, walk),
     }
 }

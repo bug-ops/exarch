@@ -1355,7 +1355,7 @@ fn dedicated_context(
         ArchiveError::SymlinkEscape { .. } | ArchiveError::HardlinkEscape { .. } => message
             .lit("Security violation: Archive '")
             .path(archive)
-            .lit("' has a link that escapes the destination")
+            .lit("' or its destination has a link that escapes the destination")
             .hint_lit(
                 "a link resolves outside the destination (an archive link or an existing \
                  destination symlink); no flag relaxes this check.",

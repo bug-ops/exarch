@@ -72,9 +72,9 @@ A caller who supplies the correct password can extract, list and verify password
 
 | Topic | Decision (plan rev 2 and rev 3) |
 |-------|-------------------------------|
-| Scope v1 | Read only. ZIP WinZip AES (AE-1, AE-2; 128, 192, 256) through zip's `aes-crypto` feature; 7z AES-256/SHA-256 content and header-encrypted 7z through sevenz-rust2 (`Archive::is_file_encrypted`; 0.27 since #1398). ZipCrypto stays refused with a typed reason (weak cipher, 1-in-256 verifier false accepts); opt-in is a later decision. Creating encrypted archives is out of scope |
+| Scope v1 | Read only. ZIP WinZip AES (AE-1, AE-2; 128, 192, 256) through zip's `aes-crypto` feature; 7z AES-256/SHA-256 content and header-encrypted 7z through sevenz-rust2 (`Archive::is_file_encrypted`; 0.27 since #1398, 0.28 since #1427). ZipCrypto stays refused with a typed reason (weak cipher, 1-in-256 verifier false accepts); opt-in is a later decision. Creating encrypted archives is out of scope |
 | Solid 7z | Refused independently of encryption |
-| Advisory floor | zip at least 9.0.5; the workspace pins `zip = "~9.9"` (lockfile 9.9.0), which exceeds it. The three GHSA ids above are the record; no researcher step is needed |
+| Advisory floor | zip at least 9.0.5; the workspace pins `zip = "~9.10"` (lockfile 9.10.0), which exceeds it. The three GHSA ids above are the record; no researcher step is needed |
 | Bindings | Python accepts `bytearray` only; Node accepts `Buffer` only. `bytes` and `str` (Python) and strings (Node) are refused: immutable, cannot be wiped |
 
 ### Out of Scope
@@ -206,7 +206,7 @@ THEN the operation fails with KdfCostExceeded before the first content derivatio
 
 | ID | Requirement | Priority |
 |----|------------|----------|
-| FR-030 | Per derivation, THE SYSTEM SHALL inherit sevenz-rust2's bound (unchanged in 0.27): `NumCyclesPower` above 24 (`MAX_AES_CYCLES_POWER`, `encryption/aes.rs`) is rejected upstream, at most 2^24 SHA-256 rounds. For a header-encrypted 7z the key is derived inside `Archive::read`, before exarch sees any coder, so v1 has no per-derivation knob; a test pins the upstream cap | must |
+| FR-030 | Per derivation, THE SYSTEM SHALL inherit sevenz-rust2's bound (unchanged in 0.28): `NumCyclesPower` above 24 (`MAX_AES_CYCLES_POWER`, `encryption/aes.rs`) is rejected upstream, at most 2^24 SHA-256 rounds. For a header-encrypted 7z the key is derived inside `Archive::read`, before exarch sees any coder, so v1 has no per-derivation knob; a test pins the upstream cap | must |
 | FR-031 | Power `0x3F` ("raw key" mode, no KDF) in a content coder SHALL be refused as `WeakEncryptionRefused`, detected from the coder properties during admission. It cannot be refused for an encrypted header before the header is read, because the key is built inside `Archive::read`, and after the read exarch no longer sees the header coder properties, so the check is made by the header probe instead: WHEN the probe models the encoded header, ANY AES coder of it (every coder with the AES method id, not only the first) whose properties select raw-key mode (power `0x3F`) SHALL be refused as `WeakEncryptionRefused` in `list`, `verify` and `extract`, given a UTF-8 password, before `Archive::read`; with no password it stays `PasswordRequired` (FR-020 order). Coder properties that do not parse count as a derived key. WHEN the probe does not model the header (unmodelled or not applicable) behavior is unchanged and no raw-key check is claimed; refusing it there would need an upstream change. Raw-key mode runs no KDF, so it adds no CPU risk; it only means the key is the password bytes themselves | must |
 | FR-032 | `SecurityConfig::max_kdf_work` (a Rust, Python and Node setting; the CLI has no flag for it) (`NonZeroU64`, SHA-256 rounds; default 2^27) SHALL bound the key-derivation work of one operation, and the meaning is per operation: the operation's own derivations are the only ones charged. Accounting (below) is charged at admission, before any content block is decoded; over budget is `KdfCostExceeded`. There is no mid-operation re-charge, because no key slot is shared. A nested operation has its own budget and is not charged to the outer one. Admission SHALL refuse any power above 24 as FR-047 states (power `0x3F` as `WeakEncryptionRefused` per FR-031, powers 25 to `0x3E` as `KdfCostExceeded`) before computing `2^power`, and SHALL sum with saturating addition (#1351, #1352, #1372) | must |
 | FR-033 | ZIP AES uses PBKDF2-HMAC-SHA1 at a fixed 1000 iterations per entry; its cost is bounded by `max_file_count`, stated in the docs and not charged against `max_kdf_work` | must |
@@ -391,5 +391,5 @@ The implementation PR meets all of these or does not merge:
 - [[020-reader-sink-and-in-memory-api/spec]] — in-memory API and request types
 - [[025-cli-landlock-sandbox/spec]] — the sandbox grant never widens for a password source
 - [zip-rs/zip2](https://github.com/zip-rs/zip2) — advisories GHSA-8hxf-qr8p-62x4, GHSA-c9rm-qm35-rhqf, GHSA-v59p-pxfc-8xvf
-- [sevenz-rust2](https://github.com/hasenbanck/sevenz-rust2) 0.27.0 — `encryption/aes.rs` (`MAX_AES_CYCLES_POWER`)
+- [sevenz-rust2](https://github.com/hasenbanck/sevenz-rust2) 0.28.0 — `encryption/aes.rs` (`MAX_AES_CYCLES_POWER`)
 - Issue #1001; closed classification history #83, #96, #171, #658

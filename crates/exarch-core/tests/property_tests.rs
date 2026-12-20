@@ -36,12 +36,9 @@ use tempfile::TempDir;
 const KNOWN_EXTENSIONS: &[(&str, ArchiveType)] = &[
     ("tar", ArchiveType::Tar),
     ("tgz", ArchiveType::TarGz),
-    ("bz2", ArchiveType::TarBz2),
     ("tbz", ArchiveType::TarBz2),
     ("tbz2", ArchiveType::TarBz2),
-    ("xz", ArchiveType::TarXz),
     ("txz", ArchiveType::TarXz),
-    ("zst", ArchiveType::TarZst),
     ("tzst", ArchiveType::TarZst),
     ("zip", ArchiveType::Zip),
     ("7z", ArchiveType::SevenZ),
@@ -83,27 +80,35 @@ const MAGIC_CASES: &[(usize, &[u8], ArchiveType)] = &[
 /// USTAR signature and the checksum field.
 const MAGIC_READ_LEN: usize = 512;
 
-/// The `.gz`-stem branch (`archive.tar.gz` -> `TarGz`, but bare `archive.gz`
+/// The codec-stem branch (`archive.tar.gz` -> `TarGz`, but bare `archive.gz`
 /// is rejected) is a composite two-suffix extension the proptests below
 /// cannot reach: their extension generator always produces a single
-/// `archive.<ext>` suffix. Covered here instead by two literal cases.
+/// `archive.<ext>` suffix. Covered here instead by literal cases.
 #[test]
-fn detect_format_gz_stem_branch() {
+fn detect_format_codec_stem_branch() {
     let temp = TempDir::new().expect("failed to create temp dir");
+    let cases = [
+        ("gz", ArchiveType::TarGz),
+        ("bz2", ArchiveType::TarBz2),
+        ("xz", ArchiveType::TarXz),
+        ("zst", ArchiveType::TarZst),
+    ];
 
-    let tar_gz = temp.path().join("archive.tar.gz");
-    std::fs::write(&tar_gz, []).expect("failed to write fixture");
-    assert_eq!(
-        detect_format(&tar_gz).expect("archive.tar.gz must be detected"),
-        ArchiveType::TarGz
-    );
+    for (codec, expected) in cases {
+        let tar = temp.path().join(format!("archive.tar.{codec}"));
+        std::fs::write(&tar, []).expect("failed to write fixture");
+        assert_eq!(
+            detect_format(&tar).expect("archive.tar.<codec> must be detected"),
+            expected
+        );
 
-    let bare_gz = temp.path().join("archive.gz");
-    std::fs::write(&bare_gz, []).expect("failed to write fixture");
-    assert!(
-        detect_format(&bare_gz).is_err(),
-        "bare .gz without a .tar stem must not be recognized by extension"
-    );
+        let bare = temp.path().join(format!("archive.{codec}"));
+        std::fs::write(&bare, []).expect("failed to write fixture");
+        assert!(
+            detect_format(&bare).is_err(),
+            "bare .{codec} without a .tar stem must not be recognized by extension"
+        );
+    }
 }
 
 fn create_test_dest() -> (TempDir, DestDir) {

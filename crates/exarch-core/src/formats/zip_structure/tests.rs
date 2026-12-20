@@ -187,6 +187,14 @@ fn local_unicode_path_field_is_a_mismatch() {
 }
 
 #[test]
+fn a_nul_only_in_the_local_name_is_a_mismatch() {
+    let mut entry = RawEntry::stored("a.t\0t", b"hello").with_central_name("a.txt");
+    entry.local_version = entry.central_version;
+    let built = RawZip::new(vec![entry]).build();
+    assert_eq!(findings_of(&built), [mismatch(ZipHeaderField::FileNameNul)]);
+}
+
+#[test]
 fn unparseable_local_extra_field_is_recorded_not_fatal() {
     let mut entry = RawEntry::stored("a.txt", b"hello");
     entry.local_extra = extended_timestamp_with_bad_flags();

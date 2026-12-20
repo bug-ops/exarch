@@ -57,6 +57,7 @@ use crate::QuotaResource;
 use crate::SecurityConfig;
 use crate::Violation;
 use crate::closed_enum::closed_enum;
+use crate::formats::dir_walker::DirWalker;
 use crate::formats::handle_resolution::LinkCursor;
 use crate::formats::handle_resolution::Refusal;
 use crate::formats::occupant::OccupiedSite;
@@ -348,6 +349,31 @@ pub(crate) fn name_too_long() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidFilename, "file name too long")
 }
 
+/// The source of [`model_loop_error`], so it can be told from other failures.
+#[derive(Debug)]
+struct ModelLoop;
+
+impl std::fmt::Display for ModelLoop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("too many levels of symbolic links")
+    }
+}
+
+impl std::error::Error for ModelLoop {}
+
+/// The error for a link chain the in-memory tree cannot finish, the model's
+/// `ELOOP`.
+fn model_loop_error() -> io::Error {
+    io::Error::other(ModelLoop)
+}
+
+/// Whether `error` is [`model_loop_error`].
+pub(crate) fn is_model_loop_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<ModelLoop>)
+}
+
 /// A root directory that a validator resolves entry paths against.
 ///
 /// Implemented only by [`DestDir`] (the real destination) and [`VirtualRoot`]
@@ -452,6 +478,44 @@ pub(crate) trait FsView {
     /// resolved.
     fn canonicalize(&self, path: &Path, root: &Self::Root) -> io::Result<Containment>;
 
+    /// [`FsView::canonicalize`] for a symlink met while resolving the target of
+    /// a new link whose directory is `start`.
+    ///
+    /// A view that does not resolve by handle may answer with the lexical
+    /// location when the link leads to a name that does not exist yet: nothing
+    /// can be there, so the rest of the target is followed lexically.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`FsView::canonicalize`].
+    fn follow_link_target(
+        &self,
+        path: &Path,
+        _start: &Path,
+        root: &Self::Root,
+    ) -> io::Result<Containment> {
+        self.canonicalize(path, root)
+    }
+
+    /// Refuses an entry that is not written (left out by the selection or the
+    /// extension allowlist) when its would-be `landing` lies below a file or a
+    /// symlink nothing can be written through. Judged against the tree as it
+    /// stands; writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal a written entry gets for the same parent.
+    fn vet_unwritten_parents(&self, landing: &Path, root: &Self::Root) -> crate::Result<()> {
+        let rel: PathBuf = landing
+            .components()
+            .filter(|component| matches!(component, Component::Normal(_)))
+            .collect();
+        match first_blocking_ancestor_of(self, root, &rel) {
+            Some((parent, blocker)) => Err(blocker.error(&rel, &parent, self.occupant_maker())),
+            None => Ok(()),
+        }
+    }
+
     /// Who made an occupant this view reports: the archive for a view that
     /// holds only what the archive delivered, an earlier entry otherwise.
     fn occupant_maker(&self) -> crate::OccupiedBy {
@@ -472,9 +536,9 @@ pub(crate) trait FsView {
     /// # Errors
     ///
     /// Returns a verdict [`Refusal`] when the target leaves `root`, runs
-    /// through a link that dangles or loops, or cannot be inspected, and a
-    /// failure [`Refusal`] (see [`Refusal::into_failure`]) for a name past the
-    /// host's limits, exhausted resources or an unopenable destination. The
+    /// through a link that loops or crosses a file, or cannot be inspected, and
+    /// a failure [`Refusal`] (see [`Refusal::into_failure`]) for a name past
+    /// the host's limits, exhausted resources or an unopenable destination. The
     /// caller maps it with [`Refusal::into_link_error`].
     fn resolve_link_target(
         &self,
@@ -597,13 +661,14 @@ fn resolve_pinned(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PinnedHostFs<'r> {
     root: &'r PinnedRoot,
+    dirs: DirWalker<'r>,
 }
 
 impl<'r> PinnedHostFs<'r> {
     /// Resolves link targets against `root`, the handle the extraction writes
-    /// through.
-    pub(crate) const fn new(root: &'r PinnedRoot) -> Self {
-        Self { root }
+    /// through, and vets parents with `dirs`, the walker that creates them.
+    pub(crate) const fn new(root: &'r PinnedRoot, dirs: DirWalker<'r>) -> Self {
+        Self { root, dirs }
     }
 }
 
@@ -638,6 +703,10 @@ impl FsView for PinnedHostFs<'_> {
         _root: &DestDir,
     ) -> Result<PathBuf, Refusal> {
         resolve_pinned(self.root, link, target, base)
+    }
+
+    fn vet_unwritten_parents(&self, landing: &Path, _root: &DestDir) -> crate::Result<()> {
+        self.dirs.vet_unwritten(self.root, landing)
     }
 }
 
@@ -827,7 +896,11 @@ pub(crate) enum LinkClass {
 ///
 /// Resolving the link can trigger an automount lookup, so callers apply it
 /// only to a path already known to be a symlink.
-pub(crate) fn classify_link<V: FsView>(view: &V, link: &Path, root: &V::Root) -> LinkClass {
+pub(crate) fn classify_link<V: FsView + ?Sized>(
+    view: &V,
+    link: &Path,
+    root: &V::Root,
+) -> LinkClass {
     match view.canonicalize(link, root) {
         Ok(Containment::Within(resolved)) if view.is_dir(&resolved) => {
             LinkClass::InsideDir(resolved)
@@ -841,6 +914,16 @@ pub(crate) fn classify_link<V: FsView>(view: &V, link: &Path, root: &V::Root) ->
 /// looked up through `view`. `None` when no parent is to blame, including a
 /// parent that cannot be inspected.
 pub(crate) fn first_blocking_ancestor<V: FsView>(
+    view: &V,
+    root: &V::Root,
+    rel: &Path,
+) -> Option<(PathBuf, ParentBlocker)> {
+    first_blocking_ancestor_of(view, root, rel)
+}
+
+/// [`first_blocking_ancestor`] for a view that may be unsized, as a provided
+/// [`FsView`] method sees itself.
+fn first_blocking_ancestor_of<V: FsView + ?Sized>(
     view: &V,
     root: &V::Root,
     rel: &Path,
@@ -1794,28 +1877,66 @@ impl VirtualTree {
     }
 
     fn resolve(&self, path: &Path) -> io::Result<Resolved> {
+        self.walk(path, AbsentName::Fail).map(|(end, _)| end)
+    }
+
+    fn containment(&self, end: Resolved) -> io::Result<Containment> {
+        match end {
+            Resolved::Inside { id, .. } if self.nodes.node(id).kind == Node::OpaqueSymlink => {
+                Err(unread_target_error())
+            }
+            Resolved::Inside { rel, .. } => Ok(Containment::Within(self.root.join(rel))),
+            Resolved::Outside => Ok(Containment::Escapes),
+        }
+    }
+
+    /// Resolves `path` through the tree's links. The second value holds the
+    /// names below the resolved directory that the tree does not hold, which
+    /// only [`AbsentName::Track`] yields.
+    fn walk(&self, path: &Path, absent: AbsentName<'_>) -> io::Result<(Resolved, PathBuf)> {
         let Ok(rel) = path.strip_prefix(&self.root) else {
-            return Ok(Resolved::Outside);
+            return Ok((Resolved::Outside, PathBuf::new()));
         };
         let mut pending: VecDeque<Component<'_>> = rel.components().collect();
         let mut stack = vec![NodeId::ROOT];
         let mut current = PathBuf::new();
+        let mut tail = PathBuf::new();
         let mut hops = 0usize;
 
         while let Some(component) = pending.pop_front() {
             match component {
                 Component::CurDir => {}
+                Component::ParentDir if !tail.is_empty() => {
+                    // A `..` may cross a missing name only on the new link's
+                    // own parent chain, which extraction creates as real
+                    // directories.
+                    if let AbsentName::Track { start } = absent
+                        && !start.starts_with(joined(&current, &tail))
+                    {
+                        return Ok((Resolved::Outside, PathBuf::new()));
+                    }
+                    tail.pop();
+                }
+                Component::Normal(name) if !tail.is_empty() => tail.push(name),
                 Component::ParentDir => {
                     if stack.len() == 1 {
-                        return Ok(Resolved::Outside);
+                        return Ok((Resolved::Outside, PathBuf::new()));
                     }
                     stack.pop();
                     current.pop();
                 }
                 Component::Normal(name) => {
                     let top = stack.last().copied().unwrap_or(NodeId::ROOT);
+                    let tracking = matches!(absent, AbsentName::Track { .. });
+                    if tracking && self.model.name_len(name) > self.model.limits().component {
+                        return Err(name_too_long());
+                    }
                     let Some(id) = self.child(top, name) else {
-                        return Err(io::Error::from(io::ErrorKind::NotFound));
+                        if !tracking {
+                            return Err(io::Error::from(io::ErrorKind::NotFound));
+                        }
+                        tail.push(name);
+                        continue;
                     };
                     match &self.nodes.node(id).kind {
                         Node::Dir => {
@@ -1839,12 +1960,12 @@ impl VirtualTree {
                         Node::Symlink(target) => {
                             hops = hops.saturating_add(1);
                             if hops > self.model.limits().hops {
-                                return Err(io::Error::other("too many levels of symbolic links"));
+                                return Err(model_loop_error());
                             }
                             if target.has_root()
                                 || target.components().next().is_some_and(is_prefix)
                             {
-                                return Ok(Resolved::Outside);
+                                return Ok((Resolved::Outside, PathBuf::new()));
                             }
                             for part in target.components().rev() {
                                 pending.push_front(part);
@@ -1853,14 +1974,15 @@ impl VirtualTree {
                     }
                 }
                 Component::RootDir | Component::Prefix(_) => {
-                    return Ok(Resolved::Outside);
+                    return Ok((Resolved::Outside, PathBuf::new()));
                 }
             }
         }
-        Ok(Resolved::Inside {
+        let end = Resolved::Inside {
             rel: current,
             id: stack.last().copied().unwrap_or(NodeId::ROOT),
-        })
+        };
+        Ok((end, tail))
     }
 }
 
@@ -1897,6 +2019,11 @@ impl FsView for VirtualTree {
         let Resolved::Inside { id: parent, .. } = self.resolve(&parent)? else {
             return Err(not_found());
         };
+        if self.nodes.node(parent).kind == Node::Dir
+            && self.model.name_len(name) > self.model.limits().component
+        {
+            return Err(name_too_long());
+        }
         let id = self.child(parent, name).ok_or_else(not_found)?;
         Ok(matches!(
             self.nodes.node(id).kind,
@@ -1905,14 +2032,78 @@ impl FsView for VirtualTree {
     }
 
     fn canonicalize(&self, path: &Path, _: &VirtualRoot) -> io::Result<Containment> {
-        match self.resolve(path)? {
-            Resolved::Inside { id, .. } if self.nodes.node(id).kind == Node::OpaqueSymlink => {
-                Err(unread_target_error())
+        self.containment(self.resolve(path)?)
+    }
+
+    /// The verdict of the provided method, reached by descending the tree once
+    /// instead of resolving every prefix from the root.
+    fn vet_unwritten_parents(&self, landing: &Path, _: &VirtualRoot) -> crate::Result<()> {
+        let rel: PathBuf = landing
+            .components()
+            .filter(|component| matches!(component, Component::Normal(_)))
+            .collect();
+        let Some(parent) = rel.parent() else {
+            return Ok(());
+        };
+        let mut at = NodeId::ROOT;
+        let mut prefix = PathBuf::new();
+        for component in parent.components() {
+            let name = component.as_os_str();
+            prefix.push(name);
+            let Some(id) = self.child(at, name) else {
+                break;
+            };
+            let blocker = match self.nodes.node(id).kind {
+                Node::Dir => {
+                    at = id;
+                    continue;
+                }
+                Node::File => ParentBlocker::File,
+                // From the root, so the hop limit counts every link on the way.
+                Node::Symlink(_) | Node::OpaqueSymlink => {
+                    match self.resolve(&self.root.join(&prefix)) {
+                        Ok(Resolved::Inside { id, .. })
+                            if self.nodes.node(id).kind == Node::Dir =>
+                        {
+                            at = id;
+                            continue;
+                        }
+                        Ok(Resolved::Outside) => ParentBlocker::Escape,
+                        Ok(Resolved::Inside { .. }) | Err(_) => ParentBlocker::Symlink,
+                    }
+                }
+            };
+            return Err(blocker.error(&rel, &prefix, self.occupant_maker()));
+        }
+        Ok(())
+    }
+
+    fn follow_link_target(
+        &self,
+        path: &Path,
+        start: &Path,
+        _: &VirtualRoot,
+    ) -> io::Result<Containment> {
+        let start = start
+            .strip_prefix(&self.root)
+            .unwrap_or_else(|_| Path::new(""));
+        match self.walk(path, AbsentName::Track { start })? {
+            (Resolved::Inside { rel, .. }, tail) if !tail.is_empty() => {
+                Ok(Containment::Within(joined(&self.root.join(rel), &tail)))
             }
-            Resolved::Inside { rel, .. } => Ok(Containment::Within(self.root.join(rel))),
-            Resolved::Outside => Ok(Containment::Escapes),
+            (end, _) => self.containment(end),
         }
     }
+}
+
+/// What [`VirtualTree::walk`] does at a name the tree does not hold.
+#[derive(Debug, Clone, Copy)]
+enum AbsentName<'a> {
+    /// Resolution fails with `NotFound`.
+    Fail,
+    /// The name and those after it are kept lexically. `start`, relative to
+    /// the root, is the directory of the link being validated.
+    Track { start: &'a Path },
 }
 
 fn unread_target_error() -> io::Error {
@@ -2947,6 +3138,44 @@ mod tests {
         assert!(t.resolves_to_dir(Path::new("/dest/d")));
         assert!(t.resolves_to_dir(Path::new("/dest/alias")));
         assert!(!t.resolves_to_dir(Path::new("/dest/d/f")));
+    }
+
+    #[test]
+    fn single_descent_vetting_matches_the_provided_method() {
+        let mut t = tree();
+        put(&mut t, "d/f", Node::File);
+        put(&mut t, "alias", sym("d"));
+        put(&mut t, "gone", sym("absent"));
+        put(&mut t, "tofile", sym("d/f"));
+        put(&mut t, "out", sym(".."));
+        put(&mut t, "loop", sym("loop"));
+        put(&mut t, "d/back", sym("../alias"));
+        let root = VirtualRoot::at("/dest");
+        let long = "a".repeat(1 << 10);
+        for path in [
+            "top",
+            "d/x",
+            "d/f/x",
+            "missing/x",
+            "alias/x",
+            "alias/f/x",
+            "alias/back/back/x",
+            "gone/x",
+            "tofile/x",
+            "out/x",
+            "loop/x",
+            &format!("{long}/x"),
+        ] {
+            let rel = Path::new(path);
+            let provided = first_blocking_ancestor(&t, &root, rel).map(|(parent, blocker)| {
+                blocker.error(rel, &parent, t.occupant_maker()).to_string()
+            });
+            let descended = t
+                .vet_unwritten_parents(rel, &root)
+                .err()
+                .map(|e| e.to_string());
+            assert_eq!(descended, provided, "{path}");
+        }
     }
 
     #[test]

@@ -28,10 +28,13 @@ Under any selection flag `list` shows what extraction would do:
 - `--json`: each entry gets `disposition`: `{"action": "extract", "landing": "x.txt"}`, `{"action": "skip", "kind": "not_selected"}`, or `{"action": "refuse"}`.
 - `duplicate` marks a file, symlink or hardlink entry whose name an earlier file or symlink entry took. It models default extraction, which skips it (`--force` replaces the file instead). A symlink is a duplicate only on hosts that create symlinks (Unix; elsewhere every symlink is `refuse`, as `extract` fails with it) and only when its target was read and validated: TAR and ZIP targets always are, 7z targets only with `--read-link-targets` or `--allow-symlinks`. An unread target stays `refuse`.
 - `refuse` marks an entry that validation refuses or extraction cannot place (for example `f/g` below a file entry `f`, or a file `d` after `d/g` made the directory `d`). `list` reports and does not judge: it still exits `0` while `extract` fails and `verify` reports the issue.
+- An entry that would land below a file or dangling symlink of the archive is `refuse`, selected or not; the preview does not inspect what is already in the destination.
 - A link that escapes the destination is always `refuse`, as is a hardlink whose target is missing, escapes, is a directory, is not extracted (unselected or stripped away), or lands where several entries land (for example after `--strip-components`), as `extract` and `verify` refuse it. A 7z link whose target cannot be decoded (for example a solid archive without `--allow-solid-archives`) does not fail the listing: its `link_target` state is `unreadable` and its disposition `refuse`.
 - With default selection (link flags alone do not count as a selection) neither suffix nor field appears. `total_entries` and `total_size` still count every entry. An include matching nothing fails `list` like `extract`.
 
 ## Link targets
+
+A hardlink target past the host name limits fails `list` with `IoError` (`file name too long`), as `verify` and `extract` report it.
 
 With `--json -l`, each symlink/hardlink entry has a `link_target` object tagged by `state`: `{"state": "recorded", "path": "..."}`, or without a path `missing`, `unread` (7z, not decoded), `unreadable`, `{"state": "oversized", "bytes": N}`. Files and directories have no `link_target` key. Text `list -l` prints `(target missing)`, `(target not read)`, `(target unreadable)`, `(target too long: N bytes)`.
 

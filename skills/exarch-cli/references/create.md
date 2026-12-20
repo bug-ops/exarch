@@ -1,6 +1,6 @@
 # create: full reference
 
-`exarch create <OUTPUT> <SOURCE>...`. The format comes from the `OUTPUT` extension. Common flags are in `SKILL.md`.
+`exarch create <OUTPUT> <SOURCE>...`. The format comes from the `OUTPUT` extension (case-insensitive): `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz`/`.tbz2`, `.tar.xz`/`.txz`, `.tar.zst`/`.tzst`, `.zip`. Any other name, a bare `.gz`, `.bz2`, `.xz` or `.zst` included, fails `UnknownFormat` (exit `1`, nothing written). Common flags are in `SKILL.md`.
 
 ## Flags
 
@@ -26,7 +26,7 @@ FIFOs, sockets and devices in a source are not archived and not opened: each is 
 - Matching is case-sensitive, on raw bytes; `\` is a separator, not an escape.
 - No `/` in the pattern (`node_modules`, `*.log`): matches any path component, excluding that directory and everything below it. A `/` anywhere (`build/out`, `target/`, `./x`, `build/**`): anchored at the archive root; everything below a match is excluded. The archive path has no leading source-directory name: for source `src` write `c/**/*.rs`, not `src/c/**/*.rs`.
 - `**` and `./**` alone, or a bare `*`, exclude everything.
-- Refused as `InvalidConfiguration` (setting `exclude_pattern`, exit `1`, no archive written): `{}` alternation, `**` glued to other characters, leading `!`, negated/POSIX/non-ASCII classes, unterminated classes, ranges outside `0-9`/`a-z`/`A-Z`, commas, leading/trailing whitespace or control characters, `.`/`..`, absolute paths or drive prefixes, empty, over-long, or NUL-containing values.
+- Refused as `InvalidConfiguration` (setting `exclude_pattern`, exit `1`, no archive written): `{}` alternation, `**` glued to other characters, leading `!`, negated/POSIX/non-ASCII classes, unterminated classes, ranges outside `0-9`/`a-z`/`A-Z`, commas, leading/trailing Unicode whitespace or control characters (no-break space included), a `..` component or a pattern that is only `.`, absolute paths or drive prefixes, empty, over-long, or NUL-containing values.
 - Quote patterns so the shell does not expand them.
 
 ## Overwrite defaults differ between front ends

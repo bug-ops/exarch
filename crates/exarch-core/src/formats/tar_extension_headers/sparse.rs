@@ -51,11 +51,7 @@ fn is_plain_number(field: &[u8]) -> bool {
 }
 
 fn extended_flag(byte: u8) -> Result<bool> {
-    match byte {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(defect(SparseMapDefect::ExtendedFlag)),
-    }
+    bool::try_from(byte).map_err(|_| defect(SparseMapDefect::ExtendedFlag))
 }
 
 /// Number of extension blocks the flags announce, which must be all the bytes
@@ -91,6 +87,8 @@ struct Scan {
     /// The last used slot has no bytes, so it must be the last of the map.
     last_was_empty: bool,
     used: usize,
+    /// Offset and length of the used slots, at most [`MAX_SLOTS`] of them.
+    regions: Vec<(u64, u64)>,
 }
 
 impl Scan {
@@ -127,6 +125,9 @@ impl Scan {
             return Err(defect(SparseMapDefect::InteriorZeroLength));
         }
         self.last_was_empty = length == 0;
+        if self.used < MAX_SLOTS {
+            self.regions.push((offset, length));
+        }
         self.used = self.used.saturating_add(1);
         Ok(())
     }
@@ -139,8 +140,14 @@ fn number(field: &[u8], name: TarHeaderField) -> Result<u64> {
     numeric_value(field).ok_or_else(|| non_canonical(name))
 }
 
-/// Checks the map of a sparse entry and returns how many extension blocks
-/// follow its header.
+/// What [`check_map`] accepted: the extension blocks after the header and the
+/// used slots.
+struct Checked {
+    blocks: usize,
+    regions: Vec<(u64, u64)>,
+}
+
+/// Checks the map of a sparse entry.
 ///
 /// `header` is the final header block and `chain` the window bytes after it.
 /// Every used slot and the real size must be a plain number, no used slot may
@@ -154,23 +161,34 @@ fn number(field: &[u8], name: TarHeaderField) -> Result<u64> {
 ///
 /// [`TarAmbiguity::SparseMap`] or [`TarAmbiguity::NonCanonicalNumber`] naming
 /// the first rule the map breaks.
-pub(super) fn check_map(header: &[u8; BLOCK], chain: &[u8]) -> Result<usize> {
+fn check_map(header: &[u8; BLOCK], chain: &[u8]) -> Result<Checked> {
     if !is_plain_number(&header[REAL_SIZE]) {
         return Err(non_canonical(TarHeaderField::RealSize));
     }
     let blocks = chain_blocks(header, chain)?;
     let mut scan = Scan::default();
     let header_slots = &header[HEADER_SLOTS_AT..HEADER_SLOTS_AT + HEADER_SLOTS * SLOT_BYTES];
-    scan.block(header_slots, Place::Header, header[HEADER_EXTENDED_AT] == 1)?;
+    scan.block(
+        header_slots,
+        Place::Header,
+        extended_flag(header[HEADER_EXTENDED_AT])?,
+    )?;
     for block in chain.as_chunks::<BLOCK>().0 {
         let slots = &block[..CHAIN_SLOTS * SLOT_BYTES];
-        scan.block(slots, Place::Extension, block[CHAIN_EXTENDED_AT] == 1)?;
+        scan.block(
+            slots,
+            Place::Extension,
+            extended_flag(block[CHAIN_EXTENDED_AT])?,
+        )?;
     }
     // Checked last, so a defective map is never reported as merely too long.
     if scan.used > MAX_SLOTS {
         return Err(defect(SparseMapDefect::TooManySegments));
     }
-    Ok(blocks)
+    Ok(Checked {
+        blocks,
+        regions: scan.regions,
+    })
 }
 
 /// One run of archived bytes of a sparse entry and where it sits in the
@@ -196,8 +214,8 @@ impl Segment {
 /// The layout of an accepted sparse entry: its data segments in file order and
 /// the expanded size.
 ///
-/// Built only by [`SparseMap::read`], after [`check_map`] accepted the same
-/// bytes, so the segments are ordered and do not overlap, their lengths add up
+/// Built only by [`SparseMap::parse`], from bytes that passed every rule of the
+/// map, so the segments are ordered and do not overlap, their lengths add up
 /// to the archived size of the header, and the last one ends at or before the
 /// expanded size. The bytes between segments, and after the last one, are holes
 /// that read as zeros.
@@ -224,44 +242,31 @@ impl SparseMap {
         self.real_size
     }
 
-    /// Reads the map of a sparse entry whose slots [`check_map`] accepted.
+    /// Checks and reads the map of a sparse entry, and returns how many
+    /// extension blocks follow its header with the map.
     ///
-    /// `header` is the final header block and `chain` the extension blocks
-    /// after it.
+    /// `header` is the final header block and `chain` the window bytes after
+    /// it. The rules of the map are judged before the segments are built.
     ///
     /// # Errors
     ///
+    /// [`TarAmbiguity::SparseMap`] or [`TarAmbiguity::NonCanonicalNumber`]
+    /// naming the first rule the map breaks.
     /// [`Malformation::TarEntriesUnreadable`] when the slots are not in
     /// order, overlap, do not end at the real size or do not add up to the
     /// archived size. The `tar` crate refuses every such map before it yields
     /// the entry, so none reaches this function.
-    pub(super) fn read(header: &[u8; BLOCK], chain: &[u8]) -> Result<Self> {
+    pub(super) fn parse(header: &[u8; BLOCK], chain: &[u8]) -> Result<(usize, Self)> {
+        let Checked { blocks, regions } = check_map(header, chain)?;
         let real_size = numeric_value(&header[REAL_SIZE])
             .ok_or_else(|| unreadable("the real size of a sparse entry is not a number"))?;
         let archived = numeric_value(&header[SIZE_FIELD])
             .ok_or_else(|| unreadable("the size of a sparse entry is not a number"))?;
-        let header_slots = &header[HEADER_SLOTS_AT..HEADER_SLOTS_AT + HEADER_SLOTS * SLOT_BYTES];
-        let chain_slots = chain
-            .as_chunks::<BLOCK>()
-            .0
-            .iter()
-            .map(|block| &block[..CHAIN_SLOTS * SLOT_BYTES]);
-        let slots = std::iter::once(header_slots)
-            .chain(chain_slots)
-            .flat_map(|run| run.as_chunks::<SLOT_BYTES>().0);
 
         let mut segments = Vec::new();
         let mut end = 0u64;
         let mut stored = 0u64;
-        for slot in slots {
-            let (offset, length) = slot.split_at(FIELD_BYTES);
-            if offset.first() == Some(&0) && length.first() == Some(&0) {
-                break;
-            }
-            let offset = numeric_value(offset)
-                .ok_or_else(|| unreadable("a sparse offset is not a number"))?;
-            let length = numeric_value(length)
-                .ok_or_else(|| unreadable("a sparse length is not a number"))?;
+        for (offset, length) in regions {
             if offset < end {
                 return Err(unreadable("sparse segments are out of order or overlap"));
             }
@@ -280,10 +285,13 @@ impl SparseMap {
                 "the sparse segments do not match the sizes of the header",
             ));
         }
-        Ok(Self {
-            segments,
-            real_size,
-        })
+        Ok((
+            blocks,
+            Self {
+                segments,
+                real_size,
+            },
+        ))
     }
 }
 
@@ -326,6 +334,10 @@ mod tests {
         block
     }
 
+    fn checked(block: &[u8; BLOCK], chain: &[u8]) -> Result<usize> {
+        check_map(block, chain).map(|checked| checked.blocks)
+    }
+
     fn refused(result: Result<usize>, expected: &TarAmbiguity) {
         assert_matches!(result, Err(ArchiveError::TarAmbiguity(found)) if found == *expected);
     }
@@ -337,7 +349,7 @@ mod tests {
     #[test]
     fn a_map_that_fits_the_header_has_no_extension_blocks() {
         let block = header(&[slot(0, 512), slot(1024, 512)], 0);
-        assert_eq!(check_map(&block, &[]).unwrap(), 0);
+        assert_eq!(checked(&block, &[]).unwrap(), 0);
     }
 
     fn slot_of(offset: [u8; FIELD_BYTES], length: [u8; FIELD_BYTES]) -> [u8; SLOT_BYTES] {
@@ -353,7 +365,7 @@ mod tests {
     }
 
     fn map_of(block: &[u8; BLOCK], chain: &[u8]) -> Result<SparseMap> {
-        SparseMap::read(block, chain)
+        SparseMap::parse(block, chain).map(|(_, map)| map)
     }
 
     fn segments(map: &SparseMap) -> Vec<(u64, u64)> {
@@ -465,14 +477,14 @@ mod tests {
     #[test]
     fn a_zero_length_slot_is_accepted_as_the_last_one() {
         let block = header(&[slot(0, 512), slot(4096, 0)], 0);
-        assert_eq!(check_map(&block, &[]).unwrap(), 0);
+        assert_eq!(checked(&block, &[]).unwrap(), 0);
     }
 
     #[test]
     fn a_zero_length_slot_before_another_used_slot_is_refused() {
         let block = header(&[slot(0, 512), slot(512, 0), slot(512, 512)], 0);
         refused(
-            check_map(&block, &[]),
+            checked(&block, &[]),
             &sparse(SparseMapDefect::InteriorZeroLength),
         );
     }
@@ -485,7 +497,7 @@ mod tests {
             extension(&[slot(1024, 512)], 0),
         ]
         .concat();
-        assert_eq!(check_map(&block, &chain).unwrap(), 2);
+        assert_eq!(checked(&block, &chain).unwrap(), 2);
     }
 
     #[test]
@@ -493,13 +505,13 @@ mod tests {
         let block = header(&[slot(0, 0); 4], 1);
         let chain = extension(&[slot(0, 512)], 0);
         refused(
-            check_map(&block, &chain),
+            checked(&block, &chain),
             &sparse(SparseMapDefect::InteriorZeroLength),
         );
 
         let block = header(&[slot(0, 512); 4], 1);
         refused(
-            check_map(&block, &chain),
+            checked(&block, &chain),
             &sparse(SparseMapDefect::ZeroOffsetExtension),
         );
     }
@@ -507,10 +519,7 @@ mod tests {
     #[test]
     fn a_used_slot_after_an_unused_one_is_refused() {
         let block = header(&[slot(0, 512), [0; SLOT_BYTES], slot(1024, 512)], 0);
-        refused(
-            check_map(&block, &[]),
-            &sparse(SparseMapDefect::SlotAfterEnd),
-        );
+        refused(checked(&block, &[]), &sparse(SparseMapDefect::SlotAfterEnd));
     }
 
     #[test]
@@ -518,7 +527,7 @@ mod tests {
         let block = header(&[slot(0, 512), [0; SLOT_BYTES]], 1);
         let chain = extension(&[], 0);
         refused(
-            check_map(&block, &chain),
+            checked(&block, &chain),
             &sparse(SparseMapDefect::SlotAfterEnd),
         );
     }
@@ -528,24 +537,18 @@ mod tests {
         let mut half = slot(512, 512);
         half[..FIELD_BYTES].fill(0);
         let block = header(&[slot(0, 512), half], 0);
-        refused(
-            check_map(&block, &[]),
-            &sparse(SparseMapDefect::PartialSlot),
-        );
+        refused(checked(&block, &[]), &sparse(SparseMapDefect::PartialSlot));
     }
 
     #[test]
     fn a_flag_other_than_zero_or_one_is_refused_in_the_header_and_the_chain() {
         let block = header(&[slot(0, 512)], 2);
-        refused(
-            check_map(&block, &[]),
-            &sparse(SparseMapDefect::ExtendedFlag),
-        );
+        refused(checked(&block, &[]), &sparse(SparseMapDefect::ExtendedFlag));
 
         let block = header(&[slot(0, 512); 4], 1);
         let chain = extension(&[slot(512, 512)], b'1');
         refused(
-            check_map(&block, &chain),
+            checked(&block, &chain),
             &sparse(SparseMapDefect::ExtendedFlag),
         );
     }
@@ -554,14 +557,14 @@ mod tests {
     fn a_chain_that_does_not_match_its_flags_is_refused() {
         let block = header(&[slot(0, 512); 4], 1);
         refused(
-            check_map(&block, &[]),
+            checked(&block, &[]),
             &sparse(SparseMapDefect::ExtensionChain),
         );
 
         let block = header(&[slot(0, 512)], 0);
         let chain = extension(&[], 0);
         refused(
-            check_map(&block, &chain),
+            checked(&block, &chain),
             &sparse(SparseMapDefect::ExtensionChain),
         );
     }
@@ -582,11 +585,11 @@ mod tests {
     #[test]
     fn a_map_uses_at_most_the_slot_limit() {
         let (block, chain) = map_of_slots(MAX_SLOTS);
-        assert!(check_map(&block, &chain).is_ok());
+        assert!(checked(&block, &chain).is_ok());
 
         let (block, chain) = map_of_slots(MAX_SLOTS + 1);
         refused(
-            check_map(&block, &chain),
+            checked(&block, &chain),
             &sparse(SparseMapDefect::TooManySegments),
         );
     }
@@ -604,7 +607,7 @@ mod tests {
         chain[at..at + FIELD_BYTES].copy_from_slice(&octal(512));
 
         refused(
-            check_map(&block, &chain),
+            checked(&block, &chain),
             &sparse(SparseMapDefect::PartialSlot),
         );
     }
@@ -615,7 +618,7 @@ mod tests {
         offset[0] = b'+';
         let block = header(&[slot(0, 512), offset], 0);
         refused(
-            check_map(&block, &[]),
+            checked(&block, &[]),
             &TarAmbiguity::NonCanonicalNumber {
                 field: TarHeaderField::SparseOffset,
             },
@@ -625,7 +628,7 @@ mod tests {
         length[FIELD_BYTES] = 0x0b;
         let block = header(&[length], 0);
         refused(
-            check_map(&block, &[]),
+            checked(&block, &[]),
             &TarAmbiguity::NonCanonicalNumber {
                 field: TarHeaderField::SparseLength,
             },
@@ -634,7 +637,7 @@ mod tests {
         let mut block = header(&[slot(0, 512)], 0);
         block[REAL_SIZE.start] = 0x0b;
         refused(
-            check_map(&block, &[]),
+            checked(&block, &[]),
             &TarAmbiguity::NonCanonicalNumber {
                 field: TarHeaderField::RealSize,
             },

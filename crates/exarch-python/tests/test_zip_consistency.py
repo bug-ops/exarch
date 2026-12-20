@@ -154,5 +154,7 @@ def test_oversized_link_target_is_reported_not_retained(temp_dir):
     report = exarch.verify_archive(str(path), config)
     assert report.status == "FAIL"
     assert any("file name too long" in issue.message for issue in report.issues)
-    with pytest.raises(exarch.InvalidArchiveError, match="too long"):
+    with pytest.raises(OSError) as error:
         exarch.list_archive(str(path))
+    assert error.value.io_kind == "InvalidFilename"
+    assert link.linkname not in str(error.value)

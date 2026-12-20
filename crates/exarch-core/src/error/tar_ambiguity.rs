@@ -30,6 +30,10 @@ closed_enum! {
     }
 }
 
+/// Typeflag of a GNU volume label header, which `tar::EntryType` has no
+/// variant for.
+pub(crate) const GNU_VOLUME_LABEL: u8 = b'V';
+
 closed_enum! {
     /// A TAR entry type that has no data and must not declare a payload.
     ///
@@ -61,7 +65,7 @@ impl TarNonRegularKind {
             tar::EntryType::Directory => Some(Self::Directory),
             tar::EntryType::Symlink => Some(Self::Symlink),
             tar::EntryType::Link => Some(Self::Hardlink),
-            other if other.as_byte() == b'V' => Some(Self::VolumeLabel),
+            other if other.as_byte() == GNU_VOLUME_LABEL => Some(Self::VolumeLabel),
             _ => None,
         }
     }
@@ -101,25 +105,27 @@ closed_enum! {
     }
 }
 
-/// An extension header whose body the `tar` crate merges into the next entry.
-///
-/// # Examples
-///
-/// ```
-/// use exarch_core::TarExtensionKind;
-///
-/// assert_eq!(TarExtensionKind::Pax.typeflag(), b'x');
-/// assert_eq!(TarExtensionKind::LongName.to_string(), "GNU long name");
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TarExtensionKind {
-    /// A local PAX header (`x`).
-    Pax,
-    /// A GNU long name record (`L`).
-    LongName,
-    /// A GNU long link record (`K`).
-    LongLink,
+closed_enum! {
+    /// An extension header whose body the `tar` crate merges into the next entry.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use exarch_core::TarExtensionKind;
+    ///
+    /// assert_eq!(TarExtensionKind::Pax.typeflag(), b'x');
+    /// assert_eq!(TarExtensionKind::LongName.to_string(), "GNU long name");
+    /// ```
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum TarExtensionKind {
+        /// A local PAX header (`x`).
+        Pax => "PAX",
+        /// A GNU long name record (`L`).
+        LongName => "GNU long name",
+        /// A GNU long link record (`K`).
+        LongLink => "GNU long link",
+    }
 }
 
 impl TarExtensionKind {
@@ -133,14 +139,6 @@ impl TarExtensionKind {
         }
     }
 
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Pax => "PAX",
-            Self::LongName => "GNU long name",
-            Self::LongLink => "GNU long link",
-        }
-    }
-
     const fn entry_type_name(self) -> &'static str {
         match self {
             Self::Pax => "XHeader",
@@ -150,51 +148,32 @@ impl TarExtensionKind {
     }
 }
 
-impl std::fmt::Display for TarExtensionKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.name())
+closed_enum! {
+    /// The path-like PAX key that a GNU long record duplicates.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use exarch_core::TarPathKey;
+    ///
+    /// assert_eq!(TarPathKey::LinkPath.to_string(), "linkpath");
+    /// ```
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum TarPathKey {
+        /// The `path` key, which a GNU long name record also describes.
+        Path => "path",
+        /// The `linkpath` key, which a GNU long link record also describes.
+        LinkPath => "linkpath",
     }
-}
-
-/// The path-like PAX key that a GNU long record duplicates.
-///
-/// # Examples
-///
-/// ```
-/// use exarch_core::TarPathKey;
-///
-/// assert_eq!(TarPathKey::LinkPath.to_string(), "linkpath");
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TarPathKey {
-    /// The `path` key, which a GNU long name record also describes.
-    Path,
-    /// The `linkpath` key, which a GNU long link record also describes.
-    LinkPath,
 }
 
 impl TarPathKey {
-    /// The key as a PAX record spells it.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Path => "path",
-            Self::LinkPath => "linkpath",
-        }
-    }
-
     const fn long_record(self) -> &'static str {
         match self {
             Self::Path => "name",
             Self::LinkPath => "link",
         }
-    }
-}
-
-impl std::fmt::Display for TarPathKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 

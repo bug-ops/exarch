@@ -27,8 +27,10 @@
 //!   or, on Unix, the root as the caller wrote it (`/var/x` for
 //!   `/private/var/x`); any other spelling of the same place (a bind mount, a
 //!   `SUBST` drive, a short name, another alias) is an escape;
-//! - more than [`MAX_SYMLINK_HOPS`] links, or a link that dangles or runs
-//!   through a file, is unresolvable.
+//! - more than [`MAX_SYMLINK_HOPS`] links, or a link that runs through a file,
+//!   is unresolvable; a link that dangles is unresolvable for the walker, and
+//!   for link validation is followed lexically;
+//! - a symlink among the parents of the link being validated is refused.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -38,6 +40,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::ArchiveError;
+use crate::OccupiedBy;
 #[cfg(any(unix, target_os = "wasi"))]
 use crate::formats::common::errno_is;
 use crate::formats::pinned_dir::Leaf;
@@ -51,6 +54,7 @@ use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::MAX_SYMLINK_HOPS;
 use crate::security::fs_view::Occupant;
 use crate::security::fs_view::ParentBlocker;
+use crate::security::fs_view::name_too_long;
 #[cfg(windows)]
 use crate::security::fs_view::strip_prefix_folded;
 use crate::types::DestDir;
@@ -67,6 +71,9 @@ pub(crate) enum Refusal {
     Escape,
     /// A link dangles, loops, runs through a file, or could not be inspected.
     Unresolvable,
+    /// The directory of the link being validated runs through the symlink at
+    /// `parent`, relative to the root, which `by` made.
+    ParentSymlink { parent: PathBuf, by: OccupiedBy },
     /// A name past the host's limits.
     NameTooLong(io::Error),
     /// The host ran out of descriptors or memory; says nothing about the path.
@@ -83,9 +90,11 @@ impl Refusal {
     pub(crate) fn into_blocker(self) -> ParentBlocker {
         match self {
             Self::Escape => ParentBlocker::Escape,
-            Self::Unresolvable | Self::NameTooLong(_) | Self::Resource(_) | Self::Unopenable(_) => {
-                ParentBlocker::Symlink
-            }
+            Self::Unresolvable
+            | Self::ParentSymlink { .. }
+            | Self::NameTooLong(_)
+            | Self::Resource(_)
+            | Self::Unopenable(_) => ParentBlocker::Symlink,
             Self::ShortNameAlias(alias) => ParentBlocker::ShortNameAlias(alias),
         }
     }
@@ -116,6 +125,7 @@ impl Refusal {
                 ArchiveError::Io(error)
             }
             Self::ShortNameAlias(alias) => alias.into_violation().into(),
+            Self::ParentSymlink { parent, by } => ParentBlocker::Symlink.error(link, &parent, by),
             Self::Escape | Self::Unresolvable => {
                 let path = link.to_path_buf();
                 match kind {
@@ -130,7 +140,7 @@ impl Refusal {
         if is_resource_exhaustion(error) {
             Self::Resource(io::Error::new(error.kind(), error.to_string()))
         } else if error.kind() == io::ErrorKind::InvalidFilename {
-            Self::NameTooLong(io::Error::from(io::ErrorKind::InvalidFilename))
+            Self::NameTooLong(name_too_long())
         } else {
             Self::Unresolvable
         }
@@ -319,8 +329,8 @@ impl<'r> LinkCursor<'r> {
     /// # Errors
     ///
     /// Returns a [`Refusal`] when the target leaves the destination, runs
-    /// through a link that dangles or loops, or names something the host
-    /// cannot look up.
+    /// through a link that loops or crosses a file, or names something the
+    /// host cannot look up.
     pub(crate) fn for_target(
         root: &'r PinnedRoot,
         link: &Path,
@@ -382,7 +392,16 @@ impl<'r> LinkCursor<'r> {
             }
             match self.probe(leaf)? {
                 Some(Occupant::Directory) => self.descend(name, leaf)?,
-                Some(Occupant::Symlink) => return Err(Refusal::Escape),
+                Some(Occupant::Symlink) => {
+                    let rel = self.position.join(name);
+                    let root = self.root;
+                    let by = if root.created().created_here(self.dir()?, leaf, &rel) {
+                        OccupiedBy::Archive
+                    } else {
+                        OccupiedBy::Existing
+                    };
+                    return Err(Refusal::ParentSymlink { parent: rel, by });
+                }
                 Some(Occupant::File) | None => self.tail.push(name.to_os_string()),
             }
         }
@@ -583,10 +602,10 @@ impl<'r> LinkCursor<'r> {
         }
     }
 
-    /// Whether the cursor accepts a missing component here: only a link target
-    /// being validated, and not inside a link that has to exist.
+    /// Whether the cursor accepts a missing component here: only for a link
+    /// target being validated, also inside a followed link that dangles.
     const fn may_be_missing(&self) -> bool {
-        matches!(self.existence, Existence::LexicalTail { .. }) && self.active_links == 0
+        matches!(self.existence, Existence::LexicalTail { .. })
     }
 
     /// Whether a file at this component is acceptable: it must not be crossed
@@ -774,7 +793,11 @@ mod tests {
     #[test]
     fn a_symlink_among_the_parents_of_the_link_is_refused_not_followed() {
         let tree = fixture(&["d"], &[], &[("s", "d")]);
-        assert_matches!(resolve(&tree, "s/l", "x"), Err(Refusal::Escape));
+        assert_matches!(
+            resolve(&tree, "s/l", "x"),
+            Err(Refusal::ParentSymlink { parent, by: OccupiedBy::Existing })
+                if parent == Path::new("s")
+        );
     }
 
     #[test]
@@ -784,10 +807,11 @@ mod tests {
         assert_eq!(resolve(&tree, "l", "new/x").unwrap(), Path::new("new/x"));
         assert_matches!(resolve(&tree, "l", "new/../x"), Err(Refusal::Escape));
         assert_matches!(resolve(&tree, "l", "f/.."), Err(Refusal::Escape));
-        assert_matches!(
-            resolve(&tree, "l", "dangling/x"),
-            Err(Refusal::Unresolvable)
+        assert_eq!(
+            resolve(&tree, "l", "dangling/x").unwrap(),
+            Path::new("missing/x")
         );
+        assert_matches!(resolve(&tree, "l", "dangling/.."), Err(Refusal::Escape));
     }
 
     #[test]

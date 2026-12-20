@@ -1,0 +1,93 @@
+//! Acceptance contract of #1443: with symlinks allowed, a link whose target
+//! runs through an archive symlink that is still dangling is judged lexically,
+//! and every view gives that verdict.
+
+#![cfg(unix)]
+
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
+mod link_views;
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
+mod sink_support;
+
+use exarch_core::ErrorCode;
+use link_views::Format;
+use link_views::Refusal;
+use link_views::config;
+use link_views::run;
+use sink_support::tar_archive;
+use sink_support::tar_file;
+use sink_support::tar_symlink;
+use sink_support::zip_archive;
+use sink_support::zip_file;
+use sink_support::zip_symlink;
+
+#[test]
+fn extract_symlink_chain_through_dangling_link_is_accepted_and_resolves() {
+    let tar = tar_archive(&[
+        tar_symlink("libfoo.so.1", "libfoo.so.1.2.3"),
+        tar_symlink("libfoo.so", "libfoo.so.1"),
+        tar_file("libfoo.so.1.2.3", b"x"),
+    ]);
+    let zip = zip_archive(vec![
+        zip_symlink("libfoo.so.1", "libfoo.so.1.2.3"),
+        zip_symlink("libfoo.so", "libfoo.so.1"),
+        zip_file("libfoo.so.1.2.3", b"x"),
+    ]);
+    for (format, bytes) in [(Format::Tar, tar), (Format::Zip, zip)] {
+        let views = run(format, &bytes, &config());
+        views.assert_accepted(&format!("{format:?} libfoo"));
+        for out in ["out", "atomic"] {
+            assert_eq!(
+                std::fs::read(views.dir.path().join(out).join("libfoo.so")).unwrap(),
+                b"x",
+                "{format:?} {out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn verify_symlink_to_dangling_symlink_is_accepted() {
+    for (label, links) in [
+        ("dangling target", [("a", "b"), ("l", "a")]),
+        (
+            "two link loop inside the destination",
+            [("a", "l"), ("l", "a")],
+        ),
+        ("nested lexical target", [("a", "b/c"), ("l", "a")]),
+        ("longer chain", [("a", "missing"), ("l", "a/deeper")]),
+    ] {
+        let entries: Vec<_> = links.iter().map(|(n, t)| tar_symlink(n, t)).collect();
+        run(Format::Tar, &tar_archive(&entries), &config()).assert_accepted(label);
+    }
+}
+
+/// Guards: these stay refused.
+#[test]
+fn extract_symlink_that_cannot_be_resolved_stays_an_escape() {
+    let escape = Refusal {
+        code: ErrorCode::SymlinkEscape,
+        sub_code: None,
+        io_kind: None,
+    };
+    for (label, entries) in [
+        (
+            "a self loop followed",
+            vec![tar_symlink("a", "a"), tar_symlink("l", "a")],
+        ),
+        (
+            "a followed link crossing a file",
+            vec![
+                tar_file("f", b"x"),
+                tar_symlink("a", "f/x"),
+                tar_symlink("l", "a"),
+            ],
+        ),
+        (
+            "dot dot over a missing name off the parent chain",
+            vec![tar_symlink("a", "b"), tar_symlink("l", "a/..")],
+        ),
+    ] {
+        run(Format::Tar, &tar_archive(&entries), &config()).assert_refused(label, &escape);
+    }
+}

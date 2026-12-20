@@ -1805,6 +1805,19 @@ pub enum ConflictRole {
 
 impl OccupiedPath {
     /// Creates a conflict at `path` with the `occupant` the refusal observed.
+    ///
+    /// The conflict is the landing of the refused entry:
+    /// [`role`](Self::role) is [`ConflictRole::Landing`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use exarch_core::ConflictRole;
+    /// use exarch_core::OccupiedPath;
+    ///
+    /// let conflict = OccupiedPath::new("a".into(), None);
+    /// assert_eq!(conflict.role, ConflictRole::Landing);
+    /// ```
     #[must_use]
     pub const fn new(path: PathBuf, occupant: Option<crate::PathOccupant>) -> Self {
         Self {

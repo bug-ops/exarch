@@ -816,8 +816,6 @@ fn check_link_target(
     }
 }
 
-/// What extraction does with an entry it can act on, or the error it raises
-/// when it cannot be placed.
 /// What extraction settles about a hardlink before it vets the link's parents:
 /// that its target is unambiguous and present.
 fn hardlink_prelude(
@@ -836,6 +834,7 @@ fn hardlink_prelude(
     require_target_present(&mapped, root, tree)
 }
 
+/// Vets the parents of an unvetted landing against the virtual tree.
 fn vet(
     unvetted: &Unvetted<'_, Resolved>,
     config: &SecurityConfig,
@@ -846,6 +845,8 @@ fn vet(
     unvetted.vet_in(root, config, &ctx, tree)
 }
 
+/// What extraction does with an entry it can act on, or the error it raises
+/// when it cannot be placed.
 fn land(
     entry: &ArchiveEntry,
     safe: &SafePath,

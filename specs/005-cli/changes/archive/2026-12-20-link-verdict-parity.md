@@ -19,5 +19,5 @@ related:
 
 Old: `UseForce` or `ForceCannotReplace` advice chosen only from the second `Replaceable` check.
 
-New: when any conflict has `ConflictRole::Parent`, the advice becomes `ForceCannotReplace` naming only the parent conflicts, in the pre-check and the write phase; otherwise unchanged.
+New: when any conflict has `ConflictRole::Parent`, `UseForce` becomes `ForceCannotReplace` naming only the parent conflicts, and a whole-set `ForceCannotReplace` (under `--force`) names every refused conflict; in the pre-check and the write phase; other advice unchanged.
 

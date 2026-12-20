@@ -40,6 +40,8 @@ skip = [
     # - zerocopy-derive (half -> ciborium -> criterion dev-dep)
     # - zeroize_derive (zeroize)
     { crate = "syn@2", reason = "enumflags2_derive, zerocopy-derive, and zeroize_derive have not moved to syn 3" },
+    # console 0.16.8 (indicatif) moved to windows-link 0.101; windows-sys 0.61 still pins 0.2.
+    { crate = "windows-link@0.2.1", reason = "windows-sys 0.61 has not moved to windows-link 0.101" },
 ]
 
 [sources]

@@ -9,7 +9,7 @@ tags:
   - security/parser-differential
   - extraction/duplicates
 created: 2026-11-14
-updated: 2026-11-16
+updated: 2026-12-20
 status: implemented
 related:
   - "[[constitution]]"
@@ -46,9 +46,9 @@ On the S-series (order and state) cases of the tar-minefield suite exarch is the
 | S07 | file `a` twice, `first` then `last` | extracts `first` | most extract `last` |
 | S09 | identical duplicate | extracts the one file | all but one extract the same tree |
 | S10 | symlink `a`, then file `a` | keeps the symlink | GNU tar, bsdtar and others replace the link |
-| S14 | symlink `a`, then directory `a` | keeps the symlink | mixed: replace or reject |
+| S14 | symlink `a`, then directory `a` | keeps the symlink when its target directory exists; with a dangling target extraction refuses | mixed: replace or reject |
 | S15 | file `a`, file `b`, hardlink `a` to `b` | keeps the original `a` | GNU tar and bsdtar link `a` to `b` |
-| S17 | hardlink `a` to `b`, then file `a` | keeps the hardlink-made `a` | others replace it |
+| S17 | file `a`, hardlink `b` to `a`, file `a` | keeps the first `a` | others replace it |
 
 First-wins is deliberate and documented ([[019-verify-and-list-model/spec]] FR-043, [[022-extract-entry-selection/plan]] Q10): default `ExistingFiles::Skip` and `Refuse` skip an in-archive repeat, and only `Overwrite` makes the last copy win. The skip is reported (`skipped_by_kind.duplicate`) but the status is success.
 
@@ -240,8 +240,8 @@ Output, exit status and JSON for archives that do not repeat a path, and for eve
 | Scenario | Expected Behavior |
 |----------|-------------------|
 | Identical duplicate (S09) | Refused under `Refuse`; no content comparison |
-| File then file, different content (S07) | `RepeatedPath` under `Refuse`; first kept under `KeepFirst` |
-| Symlink then file, symlink then directory, hardlink then file (S10, S14, S17) | `RepeatedPath`; the link is never followed or replaced |
+| File then file, different content (S07, S17) | `RepeatedPath` under `Refuse`; first kept under `KeepFirst` |
+| Symlink then file, symlink then directory, hardlink then file (S10, S14) | `RepeatedPath`; the link is never followed or replaced |
 | File, file, hardlink over the first (S15) | `RepeatedPath` |
 | Directory over directory, implicit parents | Not a repeat |
 | Earlier copy filtered out by selection | Not a repeat |

@@ -361,8 +361,9 @@ impl Routing<'_> {
             name_limits(&entry.path)?;
             return SafePath::validate_in(&entry.path, dest, config, tree).map(Gated::Admit);
         }
-        let original = SafePath::validate_in(&entry.path, dest, config, tree)?;
         let ctx = ValidationContext::<VirtualTree>::new(config.allowed.symlinks.is_allowed());
+        let original =
+            SafePath::validate_original_in(&entry.path, self.selection, dest, config, &ctx, tree)?;
         let run = SelectionRun {
             selection: self.selection,
             hits: self.hits,
@@ -415,10 +416,12 @@ fn verify_entry(
     // file count alone, as `list` does and extraction does not charge at all.
     let allowlist_skipped = matches!(entry.kind, ManifestEntryKind::File { .. })
         && matches!(&path_result, Ok(Some(path)) if !is_extension_allowed(path.as_path(), config));
-    if let (ManifestEntryKind::File { .. }, Ok(Some(landing)), false) =
-        (&entry.kind, &path_result, allowlist_skipped)
-    {
-        routing.claims.claim(routing.selection, landing.as_path());
+    if let (ManifestEntryKind::File { .. }, Ok(Some(landing))) = (&entry.kind, &path_result) {
+        if !allowlist_skipped {
+            routing.claims.claim(routing.selection, landing.as_path());
+        } else if let Err(e) = tree.vet_unwritten_parents(landing.as_path(), dest) {
+            issues.push(VerificationIssue::from_error(&e, Some(entry.path.clone())));
+        }
     }
     let reserved = if left_out || allowlist_skipped {
         quota_tracker.reserve_count(config).map(drop)
@@ -458,7 +461,6 @@ fn verify_entry(
             ),
             ManifestEntryKind::Hardlink { target } => Some(
                 usable_link_target(target, LinkKind::Hardlink).and_then(|t| {
-                    check_target_lengths(t, LinkKind::Hardlink)?;
                     let mapped = routing.link_target(entry, t, config)?;
                     hardlink_tracker
                         .validate_hardlink_in(safe_path, &mapped, dest, config, tree)
@@ -759,6 +761,12 @@ fn placement_issue(
         && let Some(refusal) = tree_occupant_refusal(EntryShape::Directory, occupant, rel)
     {
         return VerificationIssue::medium_refusal(&refusal, entry_path);
+    }
+    if let (ManifestEntryKind::Directory, Some(occupant @ Occupant::Symlink)) =
+        (kind, conflict.occupant)
+        && let Some(refusal) = tree_occupant_refusal(EntryShape::Directory, occupant, rel)
+    {
+        return VerificationIssue::from_error(&refusal, entry_path);
     }
     let error = match Placement::of(kind, &conflict) {
         Placement::RefusedUnderOverwrite(occupant) => {

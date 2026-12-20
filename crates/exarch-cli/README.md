@@ -426,7 +426,7 @@ A failed operation prints an error envelope. For a `SecurityViolation` that a `S
 }
 ```
 
-When an error has `sub_code` `TAR_AMBIGUITY` (a TAR header that tools read differently), `error.tar_refusal` says why the header was refused: `MALFORMED`, `AMBIGUOUS`, `UNSUPPORTED`, `METADATA_LIMIT` or `SPARSE_OPT_IN`. The field is absent for every other error, and the Python and Node bindings report the same values. A `verify` issue that is a refusal carries it next to `sub_code`.
+When an error has `sub_code` `TAR_AMBIGUITY` (a TAR header that tools read differently), `error.tar_refusal` says why the header was refused: `MALFORMED`, `AMBIGUOUS`, `UNSUPPORTED`, `METADATA_LIMIT` or `SPARSE_OPT_IN`. The field is absent for every other error, and the Python and Node bindings report the same values.
 
 > [!TIP]
 > Use JSON output with `jq` for scripting: `exarch extract --json archive.tar.gz | jq '.data.files_extracted'`

@@ -32,7 +32,7 @@ related:
 
 ### Problem Statement
 
-For a large many-file DEFLATE or zstd ZIP, compression dominates and entries are independent. The `zip` crate (workspace `~9.9`; the API is stable since 9.4.1) provides `ZipFileBuilder` and `add_prepared_file`. exarch must keep deterministic output, exact quota and file-count accounting, the staged-create durability model, bounded memory, ordered progress and cancellation, and the read-through-pinned-parent source rule (spec 021 FR-048 to FR-052).
+For a large many-file DEFLATE or zstd ZIP, compression dominates and entries are independent. The `zip` crate (workspace `~9.10`; the API is stable since 9.4.1) provides `ZipFileBuilder` and `add_prepared_file`. exarch must keep deterministic output, exact quota and file-count accounting, the staged-create durability model, bounded memory, ordered progress and cancellation, and the read-through-pinned-parent source rule (spec 021 FR-048 to FR-052).
 
 ### Goal
 

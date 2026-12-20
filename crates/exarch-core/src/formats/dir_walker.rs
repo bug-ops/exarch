@@ -21,6 +21,9 @@
 //! so an attacker who removes and re-creates entries cannot make the walk
 //! retry forever.
 
+use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -106,6 +109,8 @@ impl LinkPolicy {
 enum Missing {
     Create,
     Fail,
+    /// Fail, but refuse a file parent as a write would.
+    Vet,
 }
 
 /// Which symlink rule a walk applies.
@@ -130,6 +135,46 @@ impl Hop<'_> {
         Self {
             dir: DirRef::Opened(dir),
             resolved: None,
+        }
+    }
+}
+
+/// The parents [`DirWalker::vet_unwritten`] has passed since the last write.
+///
+/// Only a pass is kept, at most [`VETTED_PARENTS`] of them, and any walk that
+/// hands out a handle to write through drops them all.
+#[derive(Debug, Default)]
+pub(crate) struct VettedParent {
+    passed: RefCell<HashSet<PathBuf>>,
+    /// The walk under way crossed a symlink: such a verdict is never kept.
+    redirected: Cell<bool>,
+}
+
+/// A full set takes no more: evicting would miss every time once skipped
+/// entries cycle through more parents than it holds.
+const VETTED_PARENTS: usize = 1024;
+
+impl VettedParent {
+    fn passed(&self, parent: &Path) -> bool {
+        self.passed.borrow().contains(parent)
+    }
+
+    fn forget(&self) {
+        self.passed.borrow_mut().clear();
+    }
+
+    fn begin_vet(&self) {
+        self.redirected.set(false);
+    }
+
+    fn redirected(&self) {
+        self.redirected.set(true);
+    }
+
+    fn remember(&self, parent: &Path) {
+        let mut passed = self.passed.borrow_mut();
+        if !self.redirected.get() && passed.len() < VETTED_PARENTS {
+            passed.insert(parent.to_path_buf());
         }
     }
 }
@@ -228,6 +273,52 @@ impl<'c> DirWalker<'c> {
             .map(drop)
     }
 
+    /// Refuses `landing`, where an entry that is not written would have gone,
+    /// when one of its parents is a file, or a symlink nothing can be written
+    /// through, exactly as a write there would. Creates nothing.
+    ///
+    /// A symlink to a directory inside the destination is followed whatever
+    /// the symlink policy, since nothing is written through it.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::ensure_parent`].
+    pub(crate) fn vet_unwritten(self, root: &PinnedRoot, landing: &Path) -> Result<()> {
+        let rel: PathBuf = landing
+            .components()
+            .filter(|component| matches!(component, std::path::Component::Normal(_)))
+            .collect();
+        let Some(parent) = rel.parent() else {
+            return Ok(());
+        };
+        let cache = root.vetted_parent();
+        if cache.passed(parent) {
+            return Ok(());
+        }
+        cache.begin_vet();
+        let walker = Self {
+            links: LinkPolicy::ContainedOnly,
+            ..self
+        };
+        let outcome = match walker.walk(root, parent, &rel, Missing::Vet, Links::Policy) {
+            // A directory that may not be searched hides no verdict worth
+            // failing the run over: nothing is written there.
+            Err(ArchiveError::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(())
+            }
+            result => result.map(drop),
+        };
+        if outcome.is_ok() {
+            cache.remember(parent);
+        }
+        outcome
+    }
+
     /// Like [`Self::open_parent`], but any symlink on the way is refused. For
     /// a path that was resolved through symlinks and is expected to be free of
     /// them.
@@ -271,6 +362,11 @@ impl<'c> DirWalker<'c> {
         missing: Missing,
         links: Links,
     ) -> Result<(DirRef<'r>, Option<PathBuf>)> {
+        // Every write obtains its handle through here, so no write outlives a
+        // cached verdict.
+        if missing != Missing::Vet {
+            root.vetted_parent().forget();
+        }
         let mut walked = PathBuf::new();
         let mut landing: Option<PathBuf> = None;
         let mut current: Option<DirRef<'r>> = None;
@@ -299,7 +395,12 @@ impl<'c> DirWalker<'c> {
                 (None, None) => {}
             }
             if let (true, Some(landing)) = (redirected, landing.as_deref()) {
-                Self::ensure_fits(&hop.dir, landing, components.as_path(), tail)?;
+                if missing == Missing::Vet {
+                    // Nothing is written, so the landing has no length to fit.
+                    root.vetted_parent().redirected();
+                } else {
+                    Self::ensure_fits(&hop.dir, landing, components.as_path(), tail)?;
+                }
             }
             current = Some(hop.dir);
         }
@@ -356,6 +457,10 @@ impl<'c> DirWalker<'c> {
             Ok(dir) => return Self::vetted(root, (parent, leaf), walked, dir),
             Err(e) => e,
         };
+        // A name past the host limit cannot exist, so a vet takes it as absent.
+        if err.kind() == std::io::ErrorKind::InvalidFilename && missing == Missing::Vet {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        }
         if err.kind() == std::io::ErrorKind::NotFound && missing == Missing::Create {
             let mut made_here = false;
             match parent.make_dir(leaf) {
@@ -463,7 +568,7 @@ fn file_parent(
     entry: &Path,
 ) -> ArchiveError {
     match missing {
-        Missing::Create => OccupiedSite::Host(root).refuse(
+        Missing::Create | Missing::Vet => OccupiedSite::Host(root).refuse(
             walked,
             Some(Occupant::File),
             occupied_by(Some(Occupant::File), || {
@@ -538,6 +643,24 @@ mod tests {
         static ALLOW: LazyLock<SecurityConfig> =
             LazyLock::new(|| SecurityConfig::default().with_allow_symlinks(true));
         DirWalker::new(if allow_symlinks { &ALLOW } else { &DENY })
+    }
+
+    #[test]
+    fn vetted_parents_are_bounded_and_skip_redirected_walks() {
+        let cache = VettedParent::default();
+        cache.redirected();
+        cache.remember(Path::new("link"));
+        assert!(!cache.passed(Path::new("link")));
+
+        cache.begin_vet();
+        for i in 0..=VETTED_PARENTS {
+            cache.remember(Path::new(&i.to_string()));
+        }
+        assert!(cache.passed(Path::new("0")));
+        assert!(!cache.passed(Path::new(&VETTED_PARENTS.to_string())));
+
+        cache.forget();
+        assert!(!cache.passed(Path::new("0")));
     }
 
     fn sp(path: &str) -> SafePath {

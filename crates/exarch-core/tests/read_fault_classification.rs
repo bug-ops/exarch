@@ -389,7 +389,7 @@ fn a_tar_source_fault_is_io_wherever_it_lands() {
 fn a_zip_symlink_target_source_fault_is_io() {
     let bytes = zip_archive(vec![
         RawEntry::stored("big.bin", &payload().repeat(40)),
-        sink_support::zip_symlink("l", &"t".repeat(500)),
+        sink_support::zip_symlink("l", &vec!["t".repeat(100); 5].join("/")),
     ]);
     let config = SecurityConfig::default().with_allow_symlinks(true);
     let mut seen_io = 0;

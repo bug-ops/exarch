@@ -81,6 +81,7 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use super::dir_walker::VettedParent;
 use super::file_identity::FileIdentity;
 use super::output_root::OutputRoot;
 use super::output_root::Place;
@@ -409,6 +410,7 @@ pub(crate) struct PinnedRoot {
     destination: PathBuf,
     dir: VettedDir,
     created: Rc<RunRecord>,
+    vetted: VettedParent,
     mark: Option<Rc<MarkRun>>,
 }
 
@@ -439,6 +441,7 @@ impl PinnedRoot {
             dest,
             dir,
             created: Rc::new(RunRecord::new(budget)),
+            vetted: VettedParent::default(),
             mark: None,
         })
     }
@@ -481,6 +484,7 @@ impl PinnedRoot {
                     dest,
                     dir,
                     created: staged.ledger(),
+                    vetted: VettedParent::default(),
                     mark: None,
                 }
             }
@@ -491,6 +495,12 @@ impl PinnedRoot {
     /// What this run created in the destination, for `ExistingFiles::Refuse`.
     pub(crate) fn created(&self) -> &RunRecord {
         &self.created
+    }
+
+    /// The parents vetted since the last write for entries that are not
+    /// written.
+    pub(crate) const fn vetted_parent(&self) -> &VettedParent {
+        &self.vetted
     }
 
     /// The mark this run writes, when the archive file bears one the platform

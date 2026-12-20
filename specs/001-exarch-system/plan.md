@@ -256,7 +256,7 @@ pub enum ValidatedEntryType {
 | `.zip` | `Zip` |
 | `.jar`, `.war`, `.ear`, `.nar`, `.nbm`, `.apk`, `.aab`, `.ipa`, `.appx`, `.msix`, `.whl`, `.vsix`, `.xpi`, `.epub` | `Zip` (extraction) / error (creation) |
 | `.7z` | `SevenZ` |
-| `.gz` (no `.tar` stem) | Error: `UnknownFormat { path }` |
+| `.gz`, `.bz2`, `.xz`, `.zst` (no `.tar` stem) | Error: `UnknownFormat { path }` |
 | anything else | Error: `UnknownFormat { path }` |
 
 > [!note]

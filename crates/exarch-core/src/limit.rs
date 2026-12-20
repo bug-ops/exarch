@@ -9,9 +9,11 @@ use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 
 use crate::ArchiveError;
+use crate::Compressed;
 use crate::ConfigProblem;
 use crate::ConfigSetting;
 use crate::Result;
+use crate::Uncompressed;
 
 /// Builds a [`NonZero`](std::num::NonZero) value from a constant, failing the
 /// build when the constant is zero.
@@ -336,11 +338,50 @@ impl RatioLimit {
             None
         }
     }
+
+    /// Whether `uncompressed / compressed` is greater than this limit, decided
+    /// exactly (001 FR-004).
+    ///
+    /// The limit is the dyadic rational `M * 2^k`, so the comparison is
+    /// `uncompressed > M * compressed * 2^k` in integers. Every shift is taken
+    /// only after the bit lengths prove that nothing is lost. A zero
+    /// `compressed` is exceeded by any data.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "exponents and bit lengths are bounded far inside their types"
+    )]
+    pub(crate) fn is_exceeded_by(self, compressed: Compressed, uncompressed: Uncompressed) -> bool {
+        const FRACTION_BITS: u32 = f64::MANTISSA_DIGITS - 1;
+        const MIN_EXPONENT: i32 = f64::MIN_EXP - f64::MANTISSA_DIGITS.cast_signed();
+
+        let bits = self.0.to_bits();
+        let fraction = bits & ((1 << FRACTION_BITS) - 1);
+        // The value is positive, so the sign bit is clear.
+        let (mantissa, exponent) = match i32::from((bits >> FRACTION_BITS) as u16) {
+            0 => (fraction, MIN_EXPONENT),
+            biased => (fraction | (1 << FRACTION_BITS), MIN_EXPONENT + biased - 1),
+        };
+
+        let uncompressed = u128::from(uncompressed.0);
+        // Below 2^117: `mantissa` has at most 53 bits and `compressed` 64.
+        let product = u128::from(mantissa) * u128::from(compressed.0);
+        if product == 0 || uncompressed == 0 {
+            return uncompressed > product;
+        }
+        let shift = exponent.unsigned_abs();
+        if exponent >= 0 {
+            product.bit_width() + shift <= u64::BITS && uncompressed > product << shift
+        } else {
+            uncompressed.bit_width() - 1 + shift >= product.bit_width()
+                || uncompressed << shift > product
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn zero_is_refused_with_its_setting() {
@@ -357,6 +398,137 @@ mod tests {
         let limit = Limit::<NonZeroU64>::parse(ConfigSetting::MaxFileSize, 7).unwrap();
         assert!(limit.admits(7));
         assert!(!limit.admits(8));
+    }
+
+    /// `value << shift` as little-endian `u64` limbs, wide enough for every
+    /// ratio limit exponent.
+    fn shifted(value: u128, shift: u32) -> [u64; 20] {
+        let mut limbs = [0; 20];
+        for bit in (0..u128::BITS).filter(|bit| value >> bit & 1 == 1) {
+            let at = bit + shift;
+            limbs[(at / u64::BITS) as usize] |= 1 << (at % u64::BITS);
+        }
+        limbs
+    }
+
+    /// The exact comparison over arbitrary-width integers.
+    fn exceeds_by_limbs(limit: f64, compressed: u64, uncompressed: u64) -> bool {
+        let bits = limit.to_bits();
+        let biased = u32::try_from(bits >> 52).unwrap();
+        let mantissa = (bits & ((1 << 52) - 1)) | (u64::from(biased != 0) << 52);
+        let exponent = i32::try_from(biased.max(1)).unwrap() - 1075;
+        let left = shifted(uncompressed.into(), (-exponent).max(0).unsigned_abs());
+        let right = shifted(
+            u128::from(mantissa) * u128::from(compressed),
+            exponent.max(0).unsigned_abs(),
+        );
+        left.iter().rev().gt(right.iter().rev())
+    }
+
+    fn exceeds(limit: f64, compressed: u64, uncompressed: u64) -> bool {
+        RatioLimit::new(limit)
+            .unwrap()
+            .is_exceeded_by(Compressed(compressed), Uncompressed(uncompressed))
+    }
+
+    #[test]
+    fn the_boundary_is_exact_past_2_pow_53() {
+        assert!(exceeds(1.0, 9_007_199_254_947_152, 9_007_199_254_947_153));
+        assert!(!exceeds(
+            100.0,
+            9_007_199_254_870_969,
+            900_719_925_487_096_900
+        ));
+    }
+
+    #[test]
+    fn the_boundary_of_an_integral_limit_past_2_pow_52_is_exact() {
+        let limits: [u64; 5] = [
+            1 << 52,
+            (1 << 52) + 1,
+            1 << 53,
+            ((1 << 52) + 1) << 10,
+            1 << 63,
+        ];
+        for limit in limits {
+            #[expect(clippy::cast_precision_loss, reason = "every row is exact in f64")]
+            let ratio = limit as f64;
+            for compressed in 1..=3 {
+                match limit.checked_mul(compressed) {
+                    Some(product) => {
+                        assert!(!exceeds(ratio, compressed, product - 1), "{limit}");
+                        assert!(!exceeds(ratio, compressed, product), "{limit}");
+                        assert!(exceeds(ratio, compressed, product + 1), "{limit}");
+                    }
+                    None => assert!(!exceeds(ratio, compressed, u64::MAX), "{limit}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_limits_agree_with_wide_arithmetic() {
+        let limits = [
+            5e-324,
+            f64::MIN_POSITIVE,
+            2.0_f64.powi(-64),
+            1e-30,
+            1.0,
+            100.0,
+            2.0_f64.powi(64),
+            1e20,
+            f64::MAX,
+        ];
+        let sizes = [0, 1, 2, 1 << 53, u64::MAX - 1, u64::MAX];
+        for limit in limits {
+            for compressed in sizes {
+                for uncompressed in sizes {
+                    assert_eq!(
+                        exceeds(limit, compressed, uncompressed),
+                        exceeds_by_limbs(limit, compressed, uncompressed),
+                        "{limit:e} {compressed} {uncompressed}"
+                    );
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn every_exponent_agrees_with_wide_arithmetic(
+            exponent in 0u64..2047,
+            fraction in 0u64..1 << 52,
+            compressed in prop_oneof![Just(0), Just(1), Just(u64::MAX), any::<u64>()],
+            uncompressed in prop_oneof![Just(0), Just(1), Just(u64::MAX), any::<u64>()],
+        ) {
+            let limit = f64::from_bits(exponent << 52 | fraction);
+            prop_assume!(limit > 0.0);
+            prop_assert_eq!(
+                exceeds(limit, compressed, uncompressed),
+                exceeds_by_limbs(limit, compressed, uncompressed)
+            );
+        }
+
+        /// Uncompressed sizes next to `limit * compressed`, where rounding shows.
+        #[test]
+        fn the_boundary_of_any_moderate_limit_agrees_with_wide_arithmetic(
+            limit in 2.0_f64.powi(-20)..2.0_f64.powi(20),
+            compressed in 1u64..1 << 40,
+            delta in -2i64..=2,
+        ) {
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "only picks a size near the boundary"
+            )]
+            let near = (limit * compressed as f64) as u64;
+            let uncompressed = near.saturating_add_signed(delta);
+            prop_assert_eq!(
+                exceeds(limit, compressed, uncompressed),
+                exceeds_by_limbs(limit, compressed, uncompressed)
+            );
+        }
     }
 
     #[test]

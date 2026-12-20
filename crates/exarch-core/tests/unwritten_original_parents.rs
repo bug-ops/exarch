@@ -1,7 +1,8 @@
 //! Acceptance contract of #1439 (022 FR-011, 002 FR-054): an entry that
-//! selection, the allowlist, stripping or flattening keeps from being written
-//! at its original path is still judged by the parents of that path, against
-//! the destination as it stands.
+//! selection or the allowlist keeps from being written, or that stripping or
+//! flattening renames, is judged by the parents of the landing it has or would
+//! have, against the destination as it stands. Parents that the rewrite removes
+//! are not judged.
 
 #![cfg(unix)]
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
@@ -19,6 +20,9 @@ use std::os::unix::fs::symlink;
 use exarch_core::ConfigSetting;
 use exarch_core::EntryPattern;
 use exarch_core::EntrySelection;
+use exarch_core::ExistingFiles;
+use exarch_core::ExtractRequest;
+use exarch_core::ExtractionOptions;
 use exarch_core::SecurityConfig;
 use exarch_core::StripComponents;
 use exarch_core::extract_archive;
@@ -87,29 +91,131 @@ fn extract_allowlist_skipped_entry_below_an_earlier_file_is_refused() {
 }
 
 #[test]
-fn extract_flattened_entry_below_an_earlier_file_is_refused() {
-    let bytes = tar_archive(&[tar_file("d", b"x"), tar_file("d/b", b"x")]);
-    let expected = written(Format::Tar, &bytes);
-    run(Format::Tar, &bytes, &flattening()).assert_refused("flatten", &expected);
+fn extract_flattened_entry_below_a_file_it_no_longer_lands_under_is_accepted() {
+    for first in ["d", "a/d"] {
+        let second = format!("{first}/b");
+        let bytes = tar_archive(&[tar_file(first, b"x"), tar_file(&second, b"y")]);
+        run(Format::Tar, &bytes, &flattening()).assert_accepted(first);
+    }
 }
 
 #[test]
-fn extract_stripped_entry_below_a_landed_file_or_dangling_symlink_is_refused() {
+fn extract_stripped_entry_is_not_judged_by_the_parents_stripping_removes() {
     for (label, first) in [
         ("file", tar_file("top/d", b"x")),
         ("dangling symlink", tar_symlink("top/d", "missing")),
     ] {
         let bytes = tar_archive(&[first, tar_file("d/x", b"x")]);
-        let views = run(Format::Tar, &bytes, &stripping_one());
-        for (view, outcome) in [
-            ("extract", &views.extract),
-            ("atomic", &views.atomic),
-            ("sink", &views.sink),
-        ] {
-            assert!(outcome.is_err(), "{label}: {view}: {outcome:?}");
+        run(Format::Tar, &bytes, &stripping_one()).assert_accepted(label);
+    }
+}
+
+#[test]
+fn extract_skipped_entry_is_refused_by_the_parents_of_its_would_be_landing() {
+    for (label, first) in [
+        ("file", tar_file("x/d", b"x")),
+        ("dangling symlink", tar_symlink("x/d", "missing")),
+    ] {
+        let bytes = tar_archive(&[first, tar_file("y/d/a", b"x")]);
+        let written = run(Format::Tar, &bytes, &stripping_one());
+        let expected = refusal(cause(&written.extract.unwrap_err()));
+        let skipping = stripping_one()
+            .selection
+            .with_exclude(EntryPattern::parse_for(ConfigSetting::EntryExclude, "a").unwrap());
+        run(Format::Tar, &bytes, &config().with_selection(skipping))
+            .assert_refused(label, &expected);
+    }
+}
+
+/// `tool/tool` beside a sibling: the binary lands where the removed directory
+/// was named.
+fn tool_archive(version: &[u8], binary_first: bool) -> Vec<u8> {
+    let mut members = [
+        tar_file("tool/tool", version),
+        tar_file("tool/LICENSE", version),
+    ];
+    if !binary_first {
+        members.reverse();
+    }
+    let mut all = vec![tar_dir("tool/")];
+    all.extend(members);
+    tar_archive(&all)
+}
+
+#[test]
+fn extract_tool_named_like_its_directory_installs_and_upgrades() {
+    for (rewrite, rewriting) in [("strip", stripping_one()), ("flatten", flattening())] {
+        for binary_first in [true, false] {
+            let label = format!("{rewrite}, binary first: {binary_first}");
+            let dir = TempDir::new().unwrap();
+            let out = dir.path().join("out");
+            for (version, existing) in [
+                (b"v1".as_slice(), ExistingFiles::Refuse),
+                (b"v2".as_slice(), ExistingFiles::Overwrite),
+            ] {
+                let bytes = tool_archive(version, binary_first);
+                run(Format::Tar, &bytes, &rewriting).assert_accepted(&label);
+
+                let archive = dir.path().join("a.tar");
+                std::fs::write(&archive, &bytes).unwrap();
+                ExtractRequest::new(&rewriting)
+                    .with_options(ExtractionOptions::default().with_existing_files(existing))
+                    .extract(&archive, &out)
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+                for name in ["tool", "LICENSE"] {
+                    assert_eq!(std::fs::read(out.join(name)).unwrap(), version, "{label}");
+                }
+            }
         }
-        assert!(!views.verify.is_empty(), "{label}: verify passes");
-        assert!(views.list_refused, "{label}: list accepts");
+    }
+}
+
+#[test]
+fn extract_unselected_sibling_of_an_installed_tool_is_not_refused() {
+    let bytes = tar_archive(&[
+        tar_file("tool/tool", b"x"),
+        tar_file("tool/LICENSE", b"x"),
+        tar_file("tool/README", b"x"),
+    ]);
+    for (rewrite, rewriting) in [("strip", stripping_one()), ("flatten", flattening())] {
+        let readme = EntryPattern::parse_for(ConfigSetting::EntryInclude, "tool/README").unwrap();
+        let selecting = rewriting.selection.with_include(readme);
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("a.tar");
+        std::fs::write(&archive, &bytes).unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("tool"), b"installed").unwrap();
+
+        extract_archive(&archive, &out, &config().with_selection(selecting))
+            .unwrap_or_else(|e| panic!("{rewrite}: {e}"));
+        assert_eq!(
+            std::fs::read(out.join("README")).unwrap(),
+            b"x",
+            "{rewrite}"
+        );
+    }
+}
+
+#[test]
+fn extract_skipped_entry_is_judged_against_the_destination_at_its_would_be_landing() {
+    for (label, rewriting, name, refused) in [
+        ("strip, landing below", stripping_one(), "x/d/a", true),
+        ("strip, original below", stripping_one(), "d/a", false),
+        ("flatten, original below", flattening(), "d/a", false),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("a.tar");
+        std::fs::write(&archive, tar_archive(&[tar_file(name, b"x")])).unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("d"), b"keep").unwrap();
+        let exclude = EntryPattern::parse_for(ConfigSetting::EntryExclude, "a").unwrap();
+        let selecting = rewriting.selection.with_exclude(exclude);
+
+        let outcome = extract_archive(&archive, &out, &config().with_selection(selecting));
+
+        assert_eq!(outcome.is_err(), refused, "{label}: {outcome:?}");
     }
 }
 
@@ -139,10 +245,24 @@ fn extract_excluded_entry_below_a_destination_file_or_dangling_symlink_is_refuse
     }
 }
 
-/// Pins the known NFR-002 gap recorded as a limitation: the parent `a/d` was
-/// written at its landing `d`, so nothing stands at `a/d`.
+/// Judging only landings does not relax the name checks on the original path.
 #[test]
-fn extract_flattened_entry_below_a_file_that_landed_elsewhere_is_accepted() {
-    let bytes = tar_archive(&[tar_file("a/d", b"x"), tar_file("a/d/b", b"y")]);
-    run(Format::Tar, &bytes, &flattening()).assert_accepted("a/d/b");
+fn extract_rewriting_still_refuses_an_unsafe_original_name() {
+    for name in ["../x/a", "top/../a", "/top/../a"] {
+        let bytes = zip_archive(vec![zip_file("keep/k", b"x"), zip_file(name, b"x")]);
+        for (rewrite, rewriting) in [("strip", stripping_one()), ("flatten", flattening())] {
+            let exclude = EntryPattern::parse_for(ConfigSetting::EntryExclude, "a").unwrap();
+            let excluded =
+                config().with_selection(rewriting.selection.clone().with_exclude(exclude));
+            for (label, selection) in [("selected", rewriting), ("excluded", excluded)] {
+                let views = run(Format::Zip, &bytes, &selection);
+                assert!(
+                    views.extract.is_err() && views.sink.is_err() && views.list_refused,
+                    "{name} {rewrite} {label}: {:?}",
+                    views.extract
+                );
+                assert!(!views.verify.is_empty(), "{name} {rewrite} {label}");
+            }
+        }
+    }
 }

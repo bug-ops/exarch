@@ -1023,13 +1023,23 @@ fn scan_entries<R: Read + Seek>(
         admit_zip_entry(&file, &mut budget)?;
         scan.note_encrypted(&file);
         scan.layouts.push(layout_of(&file, index)?);
-        if let Some(error) = mismatch {
-            scan.findings.push_with(Slot::Mismatch, || {
-                classify(&error).finding(
-                    ZipEntryIndex::new(index),
-                    crate::bytes_text(file.name_raw()),
-                )
-            });
+        if let Some(fault) = mismatch.as_ref().map(classify) {
+            // A NUL in a plain name is refused by the read paths as a path
+            // violation; one hidden from them, or set by a Unicode Path field,
+            // is a finding.
+            let refused_as_path = fault == HeaderFault::Mismatch(ZipHeaderField::FileNameNul)
+                && file.name_raw().contains(&0)
+                && !file
+                    .extra_data()
+                    .is_some_and(|extra| has_unicode_path(&extra));
+            if !refused_as_path {
+                scan.findings.push_with(Slot::Mismatch, || {
+                    fault.finding(
+                        ZipEntryIndex::new(index),
+                        crate::bytes_text(file.name_raw()),
+                    )
+                });
+            }
         }
     }
 
@@ -2482,6 +2492,13 @@ fn extra_fields(block: &[u8]) -> impl Iterator<Item = std::result::Result<(u16, 
             Some(Err(Overrun))
         }
     })
+}
+
+/// Whether `block` holds a Unicode Path field.
+fn has_unicode_path(block: &[u8]) -> bool {
+    extra_fields(block)
+        .map_while(std::result::Result::ok)
+        .any(|(id, _)| id == UNICODE_PATH_EXTRA_ID)
 }
 
 /// Whether `block` holds a Unicode Path field that does not state version 1.

@@ -75,7 +75,7 @@ fn a_hardlink_followed_by_a_self_pointing_symlink_is_a_duplicate_everywhere() {
 }
 
 #[test]
-fn a_self_pointing_symlink_before_the_hardlink_stays_refused_everywhere() {
+fn a_hardlink_over_an_earlier_self_pointing_symlink_is_a_duplicate_everywhere() {
     let (dir, archive) = write(&[
         tar_file("b", b"x\n"),
         tar_symlink("h", "h"),
@@ -83,14 +83,16 @@ fn a_self_pointing_symlink_before_the_hardlink_stays_refused_everywhere() {
     ]);
     let config = config();
 
-    assert_matches!(hardlink_disposition(&archive, &config), Disposition::Refuse);
-    let report = verify_archive(&archive, &config).unwrap();
-    assert_eq!(report.status(), VerificationStatus::Fail);
-    assert!(
-        ExtractRequest::new(&config)
-            .extract(&archive, dir.path().join("out"))
-            .is_err()
+    assert_matches!(
+        hardlink_disposition(&archive, &config),
+        Disposition::Skip(SkipKind::Duplicate)
     );
+    let report = verify_archive(&archive, &config).unwrap();
+    assert_ne!(report.status(), VerificationStatus::Fail);
+    let report = ExtractRequest::new(&config)
+        .extract(&archive, dir.path().join("out"))
+        .unwrap();
+    assert_eq!(report.files_skipped(), 1);
 }
 
 #[test]

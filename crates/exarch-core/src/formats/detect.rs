@@ -358,18 +358,21 @@ impl ArchiveType {
 /// use `detect_format_from_extension` directly so that stale on-disk bytes
 /// do not override the user's intended output format.
 ///
-/// **Phase 1 — extension:** maps the file extension to an [`ArchiveType`] using
-/// the same rules as before. `.gz` is only accepted when the stem ends with
-/// `.tar`, compared case-insensitively (e.g. `archive.tar.gz`,
-/// `ARCHIVE.TAR.GZ`); a bare `archive.gz` is not a recognised extension.
+/// **Phase 1 — extension:** maps the file extension to an [`ArchiveType`]. The
+/// codec extensions `.gz`, `.bz2`, `.xz` and `.zst` are only accepted when the
+/// stem ends with `.tar`, compared case-insensitively (e.g. `archive.tar.gz`,
+/// `ARCHIVE.TAR.XZ`); a bare `archive.xz` names a single compressed file, not a
+/// TAR, so it is not a recognised extension. The short aliases (`.tgz`, `.tbz`,
+/// `.tbz2`, `.txz`, `.tzst`) need no stem.
 ///
 /// **Phase 2 — magic bytes:** when extension detection fails (unrecognised or
 /// missing extension), the function reads up to the first 512 bytes of the file
-/// and matches against known magic-byte signatures. If the file does not exist
-/// or cannot be read, phase 2 is silently skipped and
-/// [`ArchiveError::UnknownFormat`] is returned. A path that is not a regular
-/// file (a directory, a named pipe, a device) is refused instead, without
-/// being read, with [`ArchiveError::SourceNotAccessible`].
+/// and matches against known magic-byte signatures. A file that does not exist
+/// is then [`ArchiveError::SourceNotFound`]; one that cannot be read is
+/// [`ArchiveError::UnknownFormat`]. A path that is not a regular file (a
+/// directory, a named pipe, a device) is refused without being read, with
+/// [`ArchiveError::SourceNotAccessible`]. A recognised extension is enough for
+/// a missing file, which the reader that opens it reports.
 ///
 /// Additionally, if extension detection succeeds but magic-byte inspection
 /// identifies a *different* known format, the magic-byte result takes
@@ -398,8 +401,9 @@ impl ArchiveType {
 /// # Errors
 ///
 /// Returns [`ArchiveError::UnknownFormat`] when neither phase can determine the
-/// format, and [`ArchiveError::SourceNotAccessible`] when a phase-2 read finds
-/// that `path` is not a regular file.
+/// format, [`ArchiveError::SourceNotFound`] when the extension decides nothing
+/// and `path` does not exist, and [`ArchiveError::SourceNotAccessible`] when a
+/// phase-2 read finds that `path` is not a regular file.
 pub fn detect_format(path: &Path) -> Result<ArchiveType> {
     let ext_result = detect_format_from_extension(path);
 
@@ -407,12 +411,11 @@ pub fn detect_format(path: &Path) -> Result<ArchiveType> {
         Ok(ext_type) => {
             // Extension matched. Read magic bytes to verify; if they point to
             // a different known format, trust the bytes over the name.
-            if let Some(magic_type) = detect_format_from_magic(path)?
-                && magic_type != ext_type
-            {
-                return Ok(magic_type);
+            match detect_format_from_magic(path) {
+                Ok(magic_type) => Ok(magic_type.unwrap_or(ext_type)),
+                Err(ArchiveError::SourceNotFound { .. }) => Ok(ext_type),
+                Err(refusal) => Err(refusal),
             }
-            Ok(ext_type)
         }
         Err(_) => {
             // Extension gave no conclusive result — fall back to magic bytes.
@@ -440,23 +443,13 @@ pub(crate) fn detect_format_from_extension(path: &Path) -> Result<ArchiveType> {
     match ext_lower.as_str() {
         "tar" => Ok(ArchiveType::Tar),
         "tgz" => Ok(ArchiveType::TarGz),
-        "gz" => {
-            if let Some(stem) = path.file_stem()
-                && stem
-                    .as_encoded_bytes()
-                    .last_chunk::<4>()
-                    .is_some_and(|tail| tail.eq_ignore_ascii_case(b".tar"))
-            {
-                Ok(ArchiveType::TarGz)
-            } else {
-                Err(ArchiveError::UnknownFormat {
-                    path: path.to_path_buf(),
-                })
-            }
-        }
-        "bz2" | "tbz" | "tbz2" => Ok(ArchiveType::TarBz2),
-        "xz" | "txz" => Ok(ArchiveType::TarXz),
-        "zst" | "tzst" => Ok(ArchiveType::TarZst),
+        "gz" if has_tar_stem(path) => Ok(ArchiveType::TarGz),
+        "tbz" | "tbz2" => Ok(ArchiveType::TarBz2),
+        "bz2" if has_tar_stem(path) => Ok(ArchiveType::TarBz2),
+        "txz" => Ok(ArchiveType::TarXz),
+        "xz" if has_tar_stem(path) => Ok(ArchiveType::TarXz),
+        "tzst" => Ok(ArchiveType::TarZst),
+        "zst" if has_tar_stem(path) => Ok(ArchiveType::TarZst),
         "zip" => Ok(ArchiveType::Zip),
         "7z" => Ok(ArchiveType::SevenZ),
         // JVM artifacts, app bundles, Python wheels, IDE/browser
@@ -469,20 +462,31 @@ pub(crate) fn detect_format_from_extension(path: &Path) -> Result<ArchiveType> {
     }
 }
 
+/// Whether the name under the last extension ends in `.tar`, in any case.
+fn has_tar_stem(path: &Path) -> bool {
+    path.file_stem().is_some_and(|stem| {
+        stem.as_encoded_bytes()
+            .last_chunk::<4>()
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(b".tar"))
+    })
+}
+
 /// Reads up to [`MAGIC_READ_LEN`] bytes from the beginning of `path` and
 /// matches them against [`MAGIC_SIGNATURES`].
 ///
 /// Uses a read loop to handle short reads (interrupted syscalls, FUSE mounts,
 /// network filesystems) so the USTAR check at offset 257 is always reliable.
 ///
-/// Returns `None` if the file cannot be read or no signature matches.
+/// Returns `None` if an existing file cannot be read or no signature matches.
 ///
 /// # Errors
 ///
-/// [`ArchiveError::SourceNotAccessible`] when `path` is not a regular file.
+/// [`ArchiveError::SourceNotFound`] when `path` does not exist, and
+/// [`ArchiveError::SourceNotAccessible`] when it is not a regular file.
 fn detect_format_from_magic(path: &Path) -> Result<Option<ArchiveType>> {
     let mut file = match open_archive(path) {
         Ok(file) => file,
+        Err(refusal @ ArchiveError::SourceNotFound { .. }) => return Err(refusal),
         Err(refusal) if NotARegularFile::is_cause_of(&refusal) => return Err(refusal),
         Err(_) => return Ok(None),
     };
@@ -744,22 +748,17 @@ mod tests {
     }
 
     #[test]
-    fn test_detect_bare_gz_returns_unknown_format() {
-        let path = PathBuf::from("archive.gz");
-        assert_matches!(
-            detect_format(&path),
-            Err(ArchiveError::UnknownFormat { .. })
-        );
-    }
-
-    #[test]
-    fn test_detect_bare_gz_error_carries_path() {
-        let path = PathBuf::from("archive.gz");
-        let err = detect_format(&path).unwrap_err();
-        assert_matches!(
-            err,
-            ArchiveError::UnknownFormat { path: ref p } if p == &PathBuf::from("archive.gz")
-        );
+    fn test_detect_bare_codec_returns_unknown_format() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["archive.gz", "archive.bz2", "archive.xz", "archive.ZST"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, []).unwrap();
+            assert_matches!(
+                detect_format(&path),
+                Err(ArchiveError::UnknownFormat { path: ref p }) if p == &path,
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -838,20 +837,12 @@ mod tests {
 
     #[test]
     fn test_detect_unknown_format() {
-        let path = PathBuf::from("archive.rar");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.rar");
+        std::fs::write(&path, []).unwrap();
         assert_matches!(
             detect_format(&path),
-            Err(ArchiveError::UnknownFormat { .. })
-        );
-    }
-
-    #[test]
-    fn test_detect_unknown_format_error_carries_path() {
-        let path = PathBuf::from("archive.rar");
-        let err = detect_format(&path).unwrap_err();
-        assert_matches!(
-            err,
-            ArchiveError::UnknownFormat { path: ref p } if p == &PathBuf::from("archive.rar")
+            Err(ArchiveError::UnknownFormat { path: ref p }) if p == &path
         );
     }
 
@@ -964,20 +955,23 @@ mod tests {
     }
 
     #[test]
-    fn test_nonexistent_file_without_extension_returns_unknown() {
-        let path = PathBuf::from("/nonexistent/path/to/archive");
-        assert_matches!(
-            detect_format(&path),
-            Err(ArchiveError::UnknownFormat { .. })
-        );
-    }
-
-    #[test]
     fn test_nonexistent_file_with_known_extension_uses_extension() {
         // For a nonexistent file the magic-read silently fails, so extension
         // wins.
         let path = PathBuf::from("/nonexistent/archive.zip");
         assert_eq!(detect_format(&path).unwrap(), ArchiveType::Zip);
+    }
+
+    #[test]
+    fn a_missing_source_is_not_found_when_the_name_decides_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["nope.gz", "nope.bz2", "nope.xz", "nope.zst", "nope"] {
+            assert_matches!(
+                detect_format(&dir.path().join(name)),
+                Err(ArchiveError::SourceNotFound { .. }),
+                "{name}"
+            );
+        }
     }
 
     // S1: empty ZIP (EOCD magic) and split-archive marker must be detected.

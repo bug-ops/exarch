@@ -8,8 +8,8 @@
 //! stores only the archived bytes.
 //!
 //! The expanded bytes, the length and the quota charge are the same as when
-//! the entry is streamed. Cancellation is polled once per scratch buffer,
-//! whether it was filled by a segment or by a hole.
+//! the entry is streamed. Cancellation is polled at the same interval as any
+//! other entry copy, counted in expanded bytes, holes included.
 
 use std::io::Read;
 
@@ -25,6 +25,7 @@ use crate::ArchiveError;
 use crate::Malformation;
 use crate::ProgressCallback;
 use crate::Result;
+use crate::copy::CancelClock;
 use crate::copy::CopyError;
 use crate::formats::bounded_read::read_up_to;
 use crate::formats::source_fault::ReadFaults;
@@ -78,8 +79,8 @@ impl<R: Read> SparseExpand<'_, R> {
     /// Each segment is written at its offset, so a hole between two segments,
     /// before the first or after the last is never written: a seek skips it,
     /// and `set_len` extends the file over a trailing one. `scratch` carries
-    /// the bytes of both holes and segments, and `progress` is polled before
-    /// each fill of it.
+    /// the bytes of both holes and segments, and `progress` is polled every
+    /// time the expanded bytes reach the next poll interval.
     ///
     /// # Errors
     ///
@@ -100,6 +101,7 @@ impl<R: Read> SparseExpand<'_, R> {
             meter: &self.meter,
             scratch,
             progress,
+            clock: CancelClock::standard(),
             faults,
             real,
             at: 0,
@@ -138,6 +140,7 @@ struct Walk<'a, R: Read> {
     meter: &'a ReadMeter,
     scratch: &'a mut [u8],
     progress: &'a mut dyn ProgressCallback,
+    clock: CancelClock,
     faults: ReadFaults<'a>,
     real: u64,
     /// Offset in the expanded file of the next byte the entry yields.
@@ -177,10 +180,11 @@ impl<R: Read> Walk<'_, R> {
         Ok(())
     }
 
-    /// Polls for cancellation, then reads the next `min(left, scratch)` bytes
-    /// of the entry into the scratch buffer, and returns how many.
+    /// Polls for cancellation when due, then reads the next `min(left,
+    /// scratch)` bytes of the entry into the scratch buffer, and returns how
+    /// many.
     fn fill(&mut self, left: u64) -> Result<usize> {
-        if self.progress.is_cancelled() {
+        if self.clock.due(self.at) && self.progress.is_cancelled() {
             return Err(self.faults.classify(CopyError::Cancelled));
         }
         let n =
@@ -213,6 +217,7 @@ mod tests {
     use super::*;
     use crate::EntryPosition;
     use crate::TarSparsePolicy;
+    use crate::copy::CANCEL_POLL_INTERVAL;
     use crate::formats::source_fault::ReadFamily;
     use crate::formats::tar_metadata_limit::CheckedTarEntry;
     use crate::formats::tar_metadata_limit::budgeted_reader;
@@ -358,15 +363,15 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_is_polled_once_per_buffer_of_hole_and_of_segment() {
+    fn cancellation_is_polled_once_per_interval_of_expanded_bytes() {
         let regions = vec![(0, filled(b'H', 512))];
-        let realsize = (8 * SCRATCH) as u64;
+        let realsize = 3 * CANCEL_POLL_INTERVAL;
         let mut progress = polls();
 
         expand(archive_of(&regions, realsize), &mut progress).unwrap();
 
-        // One buffer of segment, then 8 * SCRATCH - 512 bytes of hole.
-        assert_eq!(progress.polls, 1 + 8);
+        // Due at the first and the second interval boundary, holes included.
+        assert_eq!(progress.polls, 2);
     }
 
     #[test]
@@ -374,13 +379,17 @@ mod tests {
         let regions = vec![(0, filled(b'H', 512))];
         let mut progress = Polls {
             polls: 0,
-            cancel_at: Some(4),
+            cancel_at: Some(2),
         };
 
-        let error = expand(archive_of(&regions, (64 * SCRATCH) as u64), &mut progress).unwrap_err();
+        let error = expand(
+            archive_of(&regions, 8 * CANCEL_POLL_INTERVAL),
+            &mut progress,
+        )
+        .unwrap_err();
 
         assert!(error.is_cancelled(), "{error:?}");
-        assert_eq!(progress.polls, 4);
+        assert_eq!(progress.polls, 2);
     }
 
     #[test]

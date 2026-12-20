@@ -6,6 +6,7 @@ use crate::SecurityConfig;
 use crate::Violation;
 use crate::config::Landing;
 use crate::error::PortableHazard;
+use crate::formats::common::is_filesystem_loop_error;
 use crate::security::context::LeafSymlink;
 use crate::security::context::ValidationContext;
 use crate::security::fs_view::Containment;
@@ -17,6 +18,8 @@ use crate::security::fs_view::PathModel;
 use crate::security::fs_view::blocked_parent_error;
 use crate::security::fs_view::first_blocking_ancestor;
 use crate::security::fs_view::paths_start_with;
+use crate::selection::EntrySelection;
+use crate::selection::PathRewrite;
 use crate::selection::Rewritten;
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -243,18 +246,37 @@ impl<P: ParentCheck> SafePath<P> {
         Self::validate_with_context_in(path, dest, config, ctx, &HostFs)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one cohesive sequence; splitting it would obscure the order of checks"
-    )]
-    pub(crate) fn validate_with_context_in<V: FsView>(
+    /// Validates an entry's own name under `selection`.
+    ///
+    /// Where the selection rewrites names, only the name itself is judged: the
+    /// parents it names are not where anything lands, and the rewritten name
+    /// is validated in full by [`Self::validate_rewritten_in`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the validation error of the name.
+    pub(crate) fn validate_original_in<V: FsView>(
         path: &Path,
+        selection: &EntrySelection,
         root: &V::Root,
         config: &SecurityConfig,
         ctx: &ValidationContext<'_, V, P>,
         view: &V,
     ) -> Result<Self> {
-        let dest = root.as_path();
+        if selection.rewrite() == PathRewrite::Keep {
+            return Self::validate_with_context_in(path, root, config, ctx, view);
+        }
+        let name = Self::checked_name(path, config, view.path_model())?;
+        Ok(Self::new_unchecked(name.into_owned()))
+    }
+
+    /// The checks a name must pass wherever it would land, returning it
+    /// normalized; the archive root is the empty path.
+    fn checked_name<'a>(
+        path: &'a Path,
+        config: &SecurityConfig,
+        model: PathModel,
+    ) -> Result<Cow<'a, Path>> {
         // Reject empty paths explicitly
         if path.is_empty() {
             return Err(Violation::EmptyPath.into());
@@ -264,7 +286,7 @@ impl<P: ParentCheck> SafePath<P> {
         // itself. They are produced by `tar -C /dir .` and are always safe.
         // Return immediately — no further validation needed.
         if path == Path::new(".") || path == Path::new("./") {
-            return Ok(Self::new_unchecked(PathBuf::new()));
+            return Ok(Cow::Borrowed(Path::new("")));
         }
 
         // 1. Check for null bytes
@@ -298,7 +320,7 @@ impl<P: ParentCheck> SafePath<P> {
                 Component::Normal(comp) => {
                     depth = depth.saturating_add(1);
 
-                    check_component_for(view.path_model(), comp, config)?;
+                    check_component_for(model, comp, config)?;
 
                     if has_banned_components {
                         config.check_component(comp, Landing::Entry(path))?;
@@ -350,6 +372,22 @@ impl<P: ParentCheck> SafePath<P> {
             Cow::Borrowed(path)
         };
 
+        Ok(final_path)
+    }
+
+    pub(crate) fn validate_with_context_in<V: FsView>(
+        path: &Path,
+        root: &V::Root,
+        config: &SecurityConfig,
+        ctx: &ValidationContext<'_, V, P>,
+        view: &V,
+    ) -> Result<Self> {
+        let dest = root.as_path();
+        let final_path = Self::checked_name(path, config, view.path_model())?;
+        if final_path.is_empty() {
+            return Ok(Self::new_unchecked(PathBuf::new()));
+        }
+
         // Verify resolved path stays within destination
         let resolved = dest.join(final_path.as_ref());
 
@@ -385,7 +423,8 @@ impl<P: ParentCheck> SafePath<P> {
 
         // Full path canonicalization: skip when symlinks are impossible
         if ctx.needs_full_canonicalize() {
-            match view.canonicalize(&canonical_target(dest, &final_path, &resolved), root) {
+            let target = canonical_target(dest, &final_path, &resolved);
+            match view.canonicalize(&target, root) {
                 Ok(Containment::Within(_)) => {}
                 Ok(Containment::Escapes)
                     if ctx.leaf_symlink() == LeafSymlink::Defer
@@ -393,8 +432,12 @@ impl<P: ParentCheck> SafePath<P> {
                 Ok(Containment::Escapes) => {
                     return Err(escape_refusal(view, root, &final_path, path));
                 }
+                // A leaf symlink that cannot be followed is an occupant like
+                // any other: nothing is ever written through it.
                 Err(e)
                     if e.kind() == std::io::ErrorKind::NotFound
+                        || (is_following_verdict(&e)
+                            && leaf_symlink_in_vetted_parent(view, root, &target))
                         || defers_to_walker::<P>(&e)
                         || parent_left_to_walker::<P, _>(view, root, &final_path) =>
                 {
@@ -468,12 +511,14 @@ impl<P: ParentCheck> SafePath<P> {
 
 /// Whether `resolved` is itself a symlink whose parent stays inside the tree.
 ///
-/// Only a validation that defers a leaf symlink ([`LeafSymlink::Defer`]) takes
-/// this route, and only when the parent of the landing canonicalizes inside the
-/// root. Its path is then written by a directory walker, which never follows a
-/// symlink at the landing and treats it as an occupant under the existing-files
-/// policy, so the escape of its target is not a traversal by the entry. The
-/// public `SafePath::validate` and `validate_in` never defer.
+/// Such a leaf is left to the write, which never follows a symlink at the
+/// landing and treats it as an occupant under the existing-files policy, so
+/// where it leads is not a traversal by the entry. Two callers rely on it, and
+/// both need the parent of the landing to canonicalize inside the root: a leaf
+/// that escapes, deferred only by [`LeafSymlink::Defer`] (the public
+/// `SafePath::validate` and `validate_in` never defer it), and a leaf that
+/// cannot be followed (a loop, or a path through a file), deferred by every
+/// validation since it leads nowhere.
 fn leaf_symlink_in_vetted_parent<V: FsView>(view: &V, root: &V::Root, resolved: &Path) -> bool {
     if !view.is_symlink(resolved).unwrap_or(false) {
         return false;
@@ -485,6 +530,12 @@ fn leaf_symlink_in_vetted_parent<V: FsView>(view: &V, root: &V::Root, resolved: 
         Some(_) => true,
         None => false,
     }
+}
+
+/// Whether a canonicalize failure says where a symlink leads, a loop or a path
+/// through a file, rather than that the host could not look.
+fn is_following_verdict(error: &std::io::Error) -> bool {
+    is_filesystem_loop_error(error) || error.kind() == std::io::ErrorKind::NotADirectory
 }
 
 /// Whether a canonicalize failure is a name the host cannot resolve by path

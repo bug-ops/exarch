@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(feature = "encryption")]
 use std::sync::Arc;
 
 use common::RawEntry as SevenZEntry;
@@ -30,6 +31,7 @@ use exarch_core::ExtractionOptions;
 use exarch_core::ListRequest;
 use exarch_core::ListedExtractOptions;
 use exarch_core::NoopProgress;
+#[cfg(feature = "encryption")]
 use exarch_core::Password;
 use exarch_core::ReuseLimit;
 use exarch_core::SecurityConfig;
@@ -118,45 +120,26 @@ fn outcome(result: exarch_core::Result<exarch_core::ExtractionReport>, dest: &Pa
 }
 
 fn plain(archive: &Path, config: &SecurityConfig, reuse: DecodeReuse) -> Outcome {
-    plain_with(archive, config, reuse, None)
+    run_plain(ExtractRequest::new(config), archive, reuse)
 }
 
-fn plain_with(
-    archive: &Path,
-    config: &SecurityConfig,
-    reuse: DecodeReuse,
-    password: Option<Arc<Password>>,
-) -> Outcome {
+fn run_plain(request: ExtractRequest<'_>, archive: &Path, reuse: DecodeReuse) -> Outcome {
     let out = TempDir::new().unwrap();
     let dest = out.path().join("out");
     let options = ExtractionOptions::default().with_decode_reuse(reuse);
-    outcome(
-        ExtractRequest::new(config)
-            .with_password(password)
-            .with_options(options)
-            .extract(archive, &dest),
-        &dest,
-    )
+    outcome(request.with_options(options).extract(archive, &dest), &dest)
 }
 
 fn listed(archive: &Path, config: &SecurityConfig, reuse: DecodeReuse) -> Outcome {
-    listed_with(archive, config, reuse, None)
+    run_listed(ListRequest::new(config), archive, reuse)
 }
 
-fn listed_with(
-    archive: &Path,
-    config: &SecurityConfig,
-    reuse: DecodeReuse,
-    password: Option<Arc<Password>>,
-) -> Outcome {
+fn run_listed(request: ListRequest<'_>, archive: &Path, reuse: DecodeReuse) -> Outcome {
     let out = TempDir::new().unwrap();
     let dest = out.path().join("out");
-    let result = ListRequest::new(config)
-        .with_password(password)
-        .for_extraction(archive, reuse)
-        .and_then(|listed| {
-            listed.extract(&dest, &ListedExtractOptions::default(), &mut NoopProgress)
-        });
+    let result = request.for_extraction(archive, reuse).and_then(|listed| {
+        listed.extract(&dest, &ListedExtractOptions::default(), &mut NoopProgress)
+    });
     outcome(result, &dest)
 }
 
@@ -342,8 +325,16 @@ fn listed_extraction_of_an_encrypted_header_7z_equals_plain_extraction() {
         .filter(|(name, _)| matches!(*name, "default" | "all four"))
     {
         for (label, password) in [("right", &right), ("wrong", &wrong), ("none", &None)] {
-            let expected = plain_with(&archive, &config, DecodeReuse::Off, password.clone());
-            let actual = listed_with(&archive, &config, DecodeReuse::Off, password.clone());
+            let expected = run_plain(
+                ExtractRequest::new(&config).with_password(password.clone()),
+                &archive,
+                DecodeReuse::Off,
+            );
+            let actual = run_listed(
+                ListRequest::new(&config).with_password(password.clone()),
+                &archive,
+                DecodeReuse::Off,
+            );
             assert_eq!(actual, expected, "{config_name} / {label} password");
             assert_eq!(
                 expected.is_ok(),

@@ -399,7 +399,7 @@ impl<'a> HostTarget<'a> {
             request.size,
             request.mode,
             self.root.dest(),
-            &PinnedHostFs::new(&self.root),
+            &PinnedHostFs::new(&self.root, self.dirs),
             &ctx,
         )
     }
@@ -430,7 +430,7 @@ impl SealedRoute for HostTarget<'_> {
             path,
             shape,
             self.root.dest(),
-            &PinnedHostFs::new(&self.root),
+            &PinnedHostFs::new(&self.root, self.dirs),
             &ctx,
         )?;
         Sealed::of(gated, path, tally)
@@ -463,7 +463,7 @@ impl ExtractTarget for HostTarget<'_> {
             path,
             size,
             self.root.dest(),
-            &PinnedHostFs::new(&self.root),
+            &PinnedHostFs::new(&self.root, self.dirs),
             &ctx,
         )?;
         tally.admission(gated, path)
@@ -482,7 +482,7 @@ impl ExtractTarget for HostTarget<'_> {
             target,
             size,
             self.root.dest(),
-            &PinnedHostFs::new(&self.root),
+            &PinnedHostFs::new(&self.root, self.dirs),
             &ctx,
         )?;
         tally.admission(gated.map(|validated| validated.symlink), path)
@@ -501,7 +501,7 @@ impl ExtractTarget for HostTarget<'_> {
             target,
             size,
             self.root.dest(),
-            &PinnedHostFs::new(&self.root),
+            &PinnedHostFs::new(&self.root, self.dirs),
             &ctx,
         )?;
         tally.admission(gated, path)
@@ -765,7 +765,7 @@ impl HostTarget<'_> {
             Err(_) if self.has_symlink_parent(target) => {
                 return self.open_through_symlink(link, target);
             }
-            Err(err) => return Err(not_found_as(err, missing)),
+            Err(err) => return Err(absence_as(err, missing)),
         };
         match dir.open_read(leaf) {
             Ok(file) => Ok(file),
@@ -805,7 +805,7 @@ impl HostTarget<'_> {
             path: link.as_path().to_path_buf(),
         };
         let dest = self.root.dest();
-        let resolved = PinnedHostFs::new(&self.root)
+        let resolved = PinnedHostFs::new(&self.root, self.dirs)
             .resolve_link_target(
                 link.as_path(),
                 target.as_path(),
@@ -819,7 +819,7 @@ impl HostTarget<'_> {
         let (dir, leaf) = self
             .dirs
             .open_resolved_parent(&self.root, inside)
-            .map_err(|e| not_found_as(e, missing))?;
+            .map_err(|e| absence_as(e, missing))?;
         match dir.open_read(leaf) {
             Ok(file) => Ok(file),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(missing()),
@@ -837,10 +837,18 @@ struct OpenedTarget {
     mode: Option<u32>,
 }
 
-/// Replaces an I/O `NotFound` with `missing()`; any other error is unchanged.
-fn not_found_as(err: ArchiveError, missing: impl FnOnce() -> ArchiveError) -> ArchiveError {
+/// Replaces an I/O error that says nothing is there, `NotFound` or a path
+/// running through a file, with `missing()`; any other error is unchanged.
+fn absence_as(err: ArchiveError, missing: impl FnOnce() -> ArchiveError) -> ArchiveError {
     match err {
-        ArchiveError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => missing(),
+        ArchiveError::Io(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            missing()
+        }
         other => other,
     }
 }

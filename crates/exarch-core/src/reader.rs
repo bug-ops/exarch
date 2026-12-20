@@ -23,6 +23,7 @@ use crate::ReaderFormatError;
 use crate::Result;
 use crate::SecurityConfig;
 use crate::VerificationOptions;
+use crate::closed_enum::closed_enum;
 use crate::encryption::Credentials;
 use crate::formats::SevenZArchive;
 use crate::formats::TarArchive;
@@ -48,33 +49,25 @@ pub(crate) trait ReadSeek: Read + Seek + Send {}
 
 impl<T: Read + Seek + Send> ReadSeek for T {}
 
-/// A format that is read through a directory at the end of the archive, and
-/// so needs a seekable source.
-///
-/// # Examples
-///
-/// ```
-/// use exarch_core::SeekableFormat;
-///
-/// assert_eq!(SeekableFormat::Zip.as_str(), "zip");
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SeekableFormat {
-    /// A ZIP archive.
-    Zip,
-    /// A 7z archive.
-    SevenZ,
-}
-
-impl SeekableFormat {
-    /// The format's lower-case name.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Zip => "zip",
-            Self::SevenZ => "7z",
-        }
+closed_enum! {
+    /// A format that is read through a directory at the end of the archive, and
+    /// so needs a seekable source.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use exarch_core::SeekableFormat;
+    ///
+    /// assert_eq!(SeekableFormat::Zip.as_str(), "zip");
+    /// assert_eq!(SeekableFormat::SevenZ.to_string(), "7z");
+    /// ```
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum SeekableFormat {
+        /// A ZIP archive.
+        Zip => "zip",
+        /// A 7z archive.
+        SevenZ => "7z",
     }
 }
 

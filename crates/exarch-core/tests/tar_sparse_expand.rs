@@ -5,7 +5,7 @@
 //!
 //! The differential and error tests pin today's behaviour on every platform.
 //! The tests of `enabled_platforms` describe the map-guided write, which only
-//! Linux uses; elsewhere the streaming path keeps its 8 MiB polling interval.
+//! Linux uses. Every path polls for cancellation at the same 8 MiB interval.
 
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
@@ -219,8 +219,11 @@ mod enabled_platforms {
         }
     }
 
-    /// A 4 MiB file whose only archived bytes are 512 at the start.
-    const HOLE: u64 = 4 * 1024 * 1024;
+    /// Bytes between two cancellation polls of one entry.
+    const INTERVAL: u64 = 8 * 1024 * 1024;
+
+    /// A 32 MiB file whose only archived bytes are 512 at the start.
+    const HOLE: u64 = 4 * INTERVAL;
 
     fn mostly_hole() -> (TempDir, PathBuf) {
         let dir = TempDir::new().unwrap();
@@ -229,7 +232,7 @@ mod enabled_platforms {
     }
 
     #[test]
-    fn extract_with_expand_polls_for_cancellation_once_per_chunk_of_hole() {
+    fn extract_with_expand_polls_for_cancellation_once_per_interval_of_hole() {
         let (dir, archive) = mostly_hole();
         let mut progress = PollCounter::counting();
 
@@ -238,10 +241,12 @@ mod enabled_platforms {
             .extract(&archive, dir.path().join("out"))
             .unwrap();
 
-        let chunks_of_hole = usize::try_from(HOLE).unwrap() / CHUNK;
+        // The extraction also polls outside the entry's copy, so only a bound
+        // on either side of the interval count is pinned.
+        let intervals = usize::try_from(HOLE / INTERVAL).unwrap();
         assert!(
-            progress.polls >= chunks_of_hole,
-            "{} polls for {chunks_of_hole} chunks of hole",
+            (intervals - 1..=intervals + 4).contains(&progress.polls),
+            "{} polls for {intervals} intervals of hole",
             progress.polls
         );
     }
@@ -250,7 +255,7 @@ mod enabled_platforms {
     fn extract_with_expand_is_cancelled_inside_a_hole_and_leaves_no_file() {
         let (dir, archive) = mostly_hole();
         let out = dir.path().join("out");
-        let mut progress = PollCounter::cancelling_at(10);
+        let mut progress = PollCounter::cancelling_at(2);
 
         let error = ExtractRequest::new(&expand())
             .with_progress(&mut progress)
@@ -259,7 +264,7 @@ mod enabled_platforms {
 
         assert!(error.is_cancelled(), "{error:?}");
         assert!(
-            progress.polls <= 12,
+            progress.polls <= 3,
             "the cancellation is noticed within a poll or two, not at the end: {} polls",
             progress.polls
         );
@@ -303,6 +308,91 @@ mod enabled_platforms {
             "{} bytes allocated for {REAL} real bytes",
             meta.blocks() * 512
         );
+    }
+
+    /// Whether `tar` on the path is GNU tar. CI must have it, so there a
+    /// missing one fails instead of skipping the comparison.
+    fn has_gnu_tar() -> bool {
+        let gnu = std::process::Command::new("tar")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.stdout.starts_with(b"tar (GNU tar)"));
+        assert!(
+            gnu || std::env::var_os("CI").is_none(),
+            "GNU tar is required in CI"
+        );
+        gnu
+    }
+
+    fn gnu_tar(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("tar")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "tar {args:?}: {status}");
+    }
+
+    #[test]
+    fn extract_with_expand_matches_gnu_tar_on_archives_it_wrote() {
+        use std::os::unix::fs::FileExt;
+        use std::os::unix::fs::MetadataExt;
+
+        const MIB: u64 = 1024 * 1024;
+        type Layout = (&'static str, Vec<(u64, u64)>, u64);
+
+        if !has_gnu_tar() {
+            return;
+        }
+        // More than four regions need extension blocks in the header.
+        let many: Vec<(u64, u64)> = (0..30).map(|i| (i * MIB, 4096)).collect();
+        let layouts: [Layout; 4] = [
+            ("a leading hole", vec![(8 * MIB, 4096)], 8 * MIB + 4096),
+            ("a trailing hole", vec![(0, 100_000)], 16 * MIB),
+            ("many regions", many, 31 * MIB),
+            ("no data at all", vec![], 4 * MIB),
+        ];
+
+        for (label, regions, realsize) in layouts {
+            let dir = TempDir::new().unwrap();
+            let source = std::fs::File::create(dir.path().join("sparse.bin")).unwrap();
+            source.set_len(realsize).unwrap();
+            for (offset, len) in regions {
+                let data = filled(b'R', usize::try_from(len).unwrap());
+                source.write_all_at(&data, offset).unwrap();
+            }
+            drop(source);
+            gnu_tar(
+                dir.path(),
+                &["--format=gnu", "-S", "-cf", "a.tar", "sparse.bin"],
+            );
+            assert_eq!(
+                std::fs::read(dir.path().join("a.tar")).unwrap()[156],
+                b'S',
+                "{label}: GNU tar wrote a sparse entry"
+            );
+            let reference = dir.path().join("gnu");
+            std::fs::create_dir(&reference).unwrap();
+            gnu_tar(&reference, &["-xSf", "../a.tar"]);
+            let out = dir.path().join("out");
+
+            extract_archive(dir.path().join("a.tar"), &out, &expand()).unwrap();
+
+            let ours = out.join("sparse.bin");
+            let theirs = reference.join("sparse.bin");
+            assert_eq!(
+                std::fs::read(&ours).unwrap(),
+                std::fs::read(&theirs).unwrap(),
+                "{label}"
+            );
+            let blocks = |path: &Path| std::fs::metadata(path).unwrap().blocks();
+            assert!(
+                blocks(&ours) <= blocks(&theirs),
+                "{label}: {} blocks allocated, GNU tar allocates {}",
+                blocks(&ours),
+                blocks(&theirs)
+            );
+        }
     }
 
     #[test]
@@ -374,7 +464,7 @@ mod enabled_platforms {
     fn extract_with_expand_cancelled_under_atomic_staging_leaves_no_destination() {
         let (dir, archive) = mostly_hole();
         let out = dir.path().join("out");
-        let mut progress = PollCounter::cancelling_at(10);
+        let mut progress = PollCounter::cancelling_at(2);
 
         let error = ExtractRequest::new(&expand())
             .with_options(options(Staging::Atomic, ExistingFiles::default()))

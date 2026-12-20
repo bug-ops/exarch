@@ -191,7 +191,7 @@ THEN extraction runs on the libuv thread pool, files are extracted, and an Extra
 
 | ID | Requirement | Priority |
 |----|------------|----------|
-| FR-020 | WHEN an archive path has extension `.tar`, `.tgz`, `.tar.gz`, `.tar.bz2`, `.tbz`, `.tbz2`, `.tar.xz`, `.txz`, `.tar.zst`, `.tzst`, THE SYSTEM SHALL extract it as a TAR archive with the appropriate decompressor | must |
+| FR-020 | WHEN an archive path has extension `.tar`, `.tgz`, `.tar.gz`, `.tar.bz2`, `.tbz`, `.tbz2`, `.tar.xz`, `.txz`, `.tar.zst`, `.tzst`, THE SYSTEM SHALL extract it as a TAR archive with the appropriate decompressor; a bare `.gz`, `.bz2`, `.xz` or `.zst` without a `.tar` stem is `UnknownFormat` for detection by extension and as a creation output (#1428) | must |
 | FR-021 | WHEN an archive path has extension `.zip` or any ZIP-family alias (`.jar`, `.war`, `.apk`, `.whl`, etc.), THE SYSTEM SHALL extract it as a ZIP archive | must |
 | FR-022 | WHEN an archive path has extension `.7z`, THE SYSTEM SHALL extract it using the 7z handler (extraction only) | must |
 | FR-023 | WHEN format detection is ambiguous or the extension is unrecognized, THE SYSTEM SHALL return `ArchiveError::UnknownFormat { path }` | must |
@@ -306,7 +306,7 @@ THEN extraction runs on the libuv thread pool, files are extracted, and an Extra
 | Scenario | Expected Behavior |
 |----------|-------------------|
 | Archive path does not exist | `ArchiveError::Io` returned immediately |
-| Extension unrecognized or bare `.gz` without `.tar` stem | `ArchiveError::UnknownFormat { path }` |
+| Extension unrecognized or a bare `.gz`, `.bz2`, `.xz` or `.zst` without `.tar` stem | `ArchiveError::UnknownFormat { path }` |
 | ZIP-family alias (`.apk`, `.whl`) extraction | Proceeds as ZIP |
 | ZIP-family alias creation without format override | `ArchiveError::InvalidArchive` with explanation naming the alias and referencing `CreationConfig::format` override |
 | 7z creation | `ArchiveError::InvalidConfiguration` |

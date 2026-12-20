@@ -244,7 +244,12 @@ pub(crate) fn route_validated<V: FsView, P: ParentCheck>(
         return Ok(Gated::Admit(original));
     }
     match run.decide(original.as_path(), shape)? {
-        Decision::Skip(kind) => Ok(Gated::Skip(kind)),
+        Decision::Skip(kind) => {
+            if let Some(landing) = run.selection.landing_if_selected(original.as_path(), shape) {
+                view.vet_unwritten_parents(&landing, root)?;
+            }
+            Ok(Gated::Skip(kind))
+        }
         Decision::Extract(Placement::Unchanged) => Ok(Gated::Admit(original)),
         Decision::Extract(Placement::Rewritten(rewritten)) => {
             SafePath::validate_rewritten_in(&rewritten, root, config, ctx, view).map(Gated::Admit)
@@ -350,6 +355,7 @@ impl<'a> ValidatorCore<'a> {
             Gated::Skip(kind) => return Ok(Gated::Skip(kind)),
         };
         if !is_extension_allowed(safe_path.as_path(), self.config) {
+            view.vet_unwritten_parents(safe_path.as_path(), root)?;
             self.charge_skipped()?;
             return Ok(Gated::Skip(SkipKind::ExtensionNotAllowed));
         }
@@ -517,8 +523,9 @@ impl<'a> ValidatorCore<'a> {
         ctx: &ValidationContext<'_, V, P>,
     ) -> Result<EntryPath<SafePath<P>>> {
         let entry_path = EntryPath::of(path).require_directory_root(kind)?;
+        let selection = &self.config.selection;
         let validate =
-            |path| SafePath::validate_with_context_in(path, root, self.config, ctx, view);
+            |path| SafePath::validate_original_in(path, selection, root, self.config, ctx, view);
         match entry_path {
             EntryPath::Root(path) => validate(path).map(EntryPath::Root),
             EntryPath::Child(path) => validate(path).map(EntryPath::Child),

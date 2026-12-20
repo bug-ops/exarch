@@ -16,10 +16,6 @@ updates:
       # cargo-deny `multiple-versions`; move it together with the transitive users.
       - dependency-name: "windows-sys"
         versions: [">=0.62"]
-      # walkdir 3 returns its own Metadata type, which creation/walker.rs cannot
-      # feed to classify; migrate deliberately, not through a bump (#1419).
-      - dependency-name: "walkdir"
-        versions: [">=3"]
     labels:
       - "dependencies"
       - "rust"
@@ -55,10 +51,6 @@ updates:
       # through the exarch-core path dependency (#1416).
       - dependency-name: "windows-sys"
         versions: [">=0.62"]
-      # walkdir 3 returns its own Metadata type, which creation/walker.rs cannot
-      # feed to classify; migrate deliberately, not through a bump (#1419).
-      - dependency-name: "walkdir"
-        versions: [">=3"]
     labels:
       - "dependencies"
       - "rust"

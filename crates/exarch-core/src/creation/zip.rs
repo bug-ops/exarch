@@ -23,6 +23,7 @@ use crate::creation::progress::ProgressTracker;
 use crate::creation::progress::check_cancelled;
 use crate::creation::report::CreationReport;
 use crate::creation::report::CreationWarning;
+use crate::creation::source::SourceStat;
 use crate::creation::source::source_error;
 use crate::creation::staged::ExcludedOutput;
 use crate::creation::walker::Collected;
@@ -139,9 +140,9 @@ impl<W: Write + Seek> EntryWriter<'_, '_, W> {
                     guard.progress_mut(),
                     &mut buffer,
                 )?,
-                EntryType::Directory { metadata } => {
+                EntryType::Directory { stat } => {
                     let dir_path = format!("{}/", normalize_zip_path(&entry.archive_path)?);
-                    let dir_options = options_with_mode(self.options, self.config, metadata);
+                    let dir_options = options_with_mode(self.options, self.config, stat);
                     self.zip
                         .add_directory(&dir_path, dir_options)
                         .map_err(|e| zip_error("failed to add directory to zip archive", &e))?;
@@ -288,7 +289,7 @@ impl<'a, E: Executor> Staging<'a, E> {
             Err(error) => return Ok(Staged::Failed(error)),
         };
         let size = source.size();
-        let (metadata, reader) = source.into_exact();
+        let (stat, reader) = source.into_exact();
         let name = match normalize_zip_path(&entry.archive_path) {
             Ok(name) => name,
             Err(error) => return Ok(Staged::Failed(error)),
@@ -296,7 +297,7 @@ impl<'a, E: Executor> Staging<'a, E> {
         let job = PreparedJob {
             path: entry.path.clone(),
             name,
-            options: options_with_mode(self.options, self.config, &metadata),
+            options: options_with_mode(self.options, self.config, &stat),
             reader,
         };
         if size > PREPARED_ENTRY_LIMIT {
@@ -401,13 +402,12 @@ fn stream_file<W: Write + Seek>(
 fn options_with_mode(
     options: &SimpleFileOptions,
     config: &CreationConfig,
-    metadata: &std::fs::Metadata,
+    stat: &SourceStat,
 ) -> SimpleFileOptions {
-    let options = options.last_modified_time(modified_time(metadata));
+    let options = options.last_modified_time(modified_time(stat));
     #[cfg(unix)]
     if config.permissions.preserves() {
-        use std::os::unix::fs::PermissionsExt;
-        return options.unix_permissions(metadata.permissions().mode());
+        return options.unix_permissions(stat.mode());
     }
     #[cfg(not(unix))]
     let _ = config;
@@ -417,10 +417,8 @@ fn options_with_mode(
 /// The source modification time in the DOS range: the ZIP epoch when it is
 /// unavailable or before 1980, and the last representable second when it is
 /// after 2107, so the archive bytes do not depend on when it was created.
-fn modified_time(metadata: &std::fs::Metadata) -> zip::DateTime {
-    metadata
-        .modified()
-        .ok()
+fn modified_time(stat: &SourceStat) -> zip::DateTime {
+    stat.modified()
         .map_or_else(zip::DateTime::default, dos_time)
 }
 

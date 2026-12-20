@@ -15,18 +15,24 @@ use crate::creation::config::CreationConfig;
 use crate::creation::filters;
 use crate::creation::open::LinkPolicy;
 use crate::creation::open::WalkedSource;
+#[cfg(unix)]
+use crate::creation::open::differs;
+use crate::creation::source::SourceStat;
 use crate::creation::source::source_error;
 use crate::creation::source::walk_error;
 use crate::creation::staged::ExcludedOutput;
+#[cfg(unix)]
+use crate::formats::file_identity::FileIdentity;
 use crate::pattern::PatternList;
 use std::collections::HashMap;
-use std::fs::Metadata;
 use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
-use walkdir::WalkDir;
+use walkdir::cursor::Cursor;
+use walkdir::cursor::CursorEntry;
+use walkdir::cursor::Dir;
 
 /// Walks a directory tree with filtering based on `CreationConfig`.
 ///
@@ -83,35 +89,57 @@ impl<'a> FilteredWalker<'a> {
     /// - Path is not valid UTF-8 (platform-specific)
     /// - Symlink target cannot be read
     pub(crate) fn walk(&self) -> impl Iterator<Item = Result<WalkItem>> + '_ {
-        let mut walker = WalkDir::new(self.root)
+        let mut cursor = Cursor::builder()
             .follow_links(self.config.follow_symlinks)
             .sort_by_file_name()
-            .into_iter();
+            .build(self.root);
+        let mut binding = DirBinding::default();
 
         std::iter::from_fn(move || {
             loop {
-                let entry = match walker.next()? {
-                    Ok(entry) => entry,
-                    Err(e) => return Some(Err(walk_error(e, self.root))),
+                let step = match cursor.next()? {
+                    Ok(entry) => self.step(&entry, &mut binding),
+                    Err(e) => {
+                        binding.forget();
+                        Step::Yield(Err(walk_error(e, self.root)))
+                    }
                 };
-                if self.is_hidden_directory(&entry) {
-                    walker.skip_current_dir();
-                    let shown = entry
-                        .path()
-                        .strip_prefix(self.root)
-                        .unwrap_or_else(|_| entry.path());
-                    return Some(Ok(WalkItem::Skipped(Skip::new(SkipKind::Hidden, shown))));
-                }
-                if let Some(item) = self.visit(&entry).transpose() {
-                    return Some(item);
+                match step {
+                    Step::Yield(item) => return Some(item),
+                    Step::Prune(skip) => {
+                        cursor.skip_current_dir();
+                        return Some(Ok(WalkItem::Skipped(skip)));
+                    }
+                    Step::Continue => {}
                 }
             }
         })
     }
 
+    /// Judges one walked entry: binds it to the directory it was recorded
+    /// under, leaves a hidden directory out whole, and applies the filters.
+    fn step(&self, entry: &CursorEntry<'_>, binding: &mut DirBinding) -> Step {
+        if let Err(e) = binding.check(entry) {
+            return Step::Yield(Err(e));
+        }
+        let dent = entry.dir_entry();
+        if self.is_hidden_directory(dent) {
+            let shown = dent
+                .path()
+                .strip_prefix(self.root)
+                .unwrap_or_else(|_| dent.path());
+            return Step::Prune(Skip::new(SkipKind::Hidden, shown));
+        }
+        match self.visit(entry, binding) {
+            Ok(Some(item)) => Step::Yield(Ok(item)),
+            Ok(None) => Step::Continue,
+            Err(e) => Step::Yield(Err(e)),
+        }
+    }
+
     /// Whether `entry` is a hidden directory below the walk root that is to be
     /// left out whole. The root itself is named by the caller, so it is walked.
-    fn is_hidden_directory(&self, entry: &walkdir::DirEntry) -> bool {
+    fn is_hidden_directory(&self, entry: &walkdir::cursor::DirEntry<'_>) -> bool {
         !self.config.include_hidden
             && entry.depth() > 0
             && entry.file_type().is_dir()
@@ -121,45 +149,168 @@ impl<'a> FilteredWalker<'a> {
     /// Applies the filter rules to one walked entry.
     ///
     /// Returns `Ok(None)` for the walk root, which is no entry of the archive.
-    fn visit(&self, entry: &walkdir::DirEntry) -> Result<Option<WalkItem>> {
-        if self.excluded.excludes(entry.path()) {
+    fn visit(&self, entry: &CursorEntry<'_>, binding: &mut DirBinding) -> Result<Option<WalkItem>> {
+        let path = entry.dir_entry().path();
+        if self.excluded.excludes(path) {
             return Ok(None);
         }
-        let relative = filters::compute_archive_path(entry.path(), self.root, self.config)?;
+        let relative = filters::compute_archive_path(path, self.root, self.config)?;
         match ArchiveEntryName::from_relative(&relative) {
             Some(name) => filters::skip_reason(&name, self.config, &self.exclude_patterns)
                 .map_or_else(
-                    || self.build_filtered_entry(entry, &relative),
+                    || self.build_filtered_entry(entry, &relative, binding),
                     |kind| Ok(Some(WalkItem::Skipped(Skip::new(kind, name.to_path_buf())))),
                 ),
             // No name left: the walk root, or an entry `strip_prefix` emptied.
-            None if !self.config.include_hidden && filters::is_hidden(entry.path()) => Ok(None),
-            None => self.build_filtered_entry(entry, &relative),
+            None if !self.config.include_hidden && filters::is_hidden(path) => Ok(None),
+            None => self.build_filtered_entry(entry, &relative, binding),
         }
     }
 
-    /// Builds a `WalkItem` from a `walkdir::DirEntry` that passed the filter
-    /// rules, through the same [`classify`] a named source goes through.
+    /// Builds a `WalkItem` from a walked entry that passed the filter rules,
+    /// through the same [`classify`] a named source goes through.
+    ///
+    /// Below the root the entry is stat'ed relative to the handle of the
+    /// directory the walk is reading, so the stat is of the object the walk
+    /// listed even when a directory above was renamed since. The root is
+    /// named by the caller and stat'ed by path, following a link.
     fn build_filtered_entry(
         &self,
-        entry: &walkdir::DirEntry,
+        entry: &CursorEntry<'_>,
         relative: &Path,
+        binding: &mut DirBinding,
     ) -> Result<Option<WalkItem>> {
-        let metadata = entry.metadata().map_err(|e| walk_error(e, entry.path()))?;
+        let dent = entry.dir_entry();
+        let path = dent.path();
+        let stat = if dent.depth() == 0 {
+            SourceStat::stat(path)
+        } else {
+            let parent = entry.parent().ok_or_else(|| lost_handle(path))?;
+            SourceStat::at(parent, dent.file_name(), self.config.follow_symlinks)
+        }
+        .map_err(|e| source_error(path, e))?;
+        binding.expect_child_of(dent.depth(), &stat);
         #[cfg(windows)]
-        let metadata = current_directory_metadata(entry.path(), metadata)?;
-        classify(entry.path(), relative, &metadata, self.config)
+        let stat = current_directory_stat(path, stat)?;
+        classify(path, relative, &stat, entry.parent(), self.config)
+    }
+}
+
+/// What to do after judging one walked entry.
+enum Step {
+    /// Report this result.
+    Yield(Result<WalkItem>),
+
+    /// Report this skip and do not enter the directory it names.
+    Prune(Skip),
+
+    /// Nothing to report; take the next entry.
+    Continue,
+}
+
+/// The walk lost the handle of the directory it was reading, which only a
+/// descriptor budget smaller than the walk's depth can cause.
+fn lost_handle(path: &Path) -> ArchiveError {
+    source_error(
+        path,
+        std::io::Error::other("the directory handle of the walk was closed"),
+    )
+}
+
+/// Binds the stat taken of a directory to the handle the walk reads it
+/// through.
+///
+/// A directory is stat'ed before it is opened, so a directory swapped for
+/// another one in between would carry the stat of the first. The first entry
+/// found inside it names its parent handle, whose identity must be the one
+/// recorded.
+#[cfg(unix)]
+#[derive(Default)]
+struct DirBinding {
+    awaiting: Option<(usize, FileIdentity)>,
+}
+
+#[cfg(unix)]
+impl DirBinding {
+    /// Records the directory at `depth` that was just stat'ed; the next entry
+    /// one level below it is its first child.
+    fn expect_child_of(&mut self, depth: usize, stat: &SourceStat) {
+        self.awaiting = stat.is_dir().then(|| (depth, stat.identity()));
+    }
+
+    /// Drops the pending directory, when the walk failed before its child.
+    fn forget(&mut self) {
+        self.awaiting = None;
+    }
+
+    /// Verifies the handle `entry` was found through when it is the first
+    /// child of the pending directory.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::SourceChanged`] when the handle is another directory
+    /// than the recorded one; a source error when it cannot be inspected.
+    fn check(&mut self, entry: &CursorEntry<'_>) -> Result<()> {
+        let dent = entry.dir_entry();
+        let Some((depth, recorded)) = self.awaiting.take() else {
+            return Ok(());
+        };
+        if dent.depth().checked_sub(1) != Some(depth) {
+            return Ok(());
+        }
+        let directory = dent.path().parent().unwrap_or_else(|| dent.path());
+        let parent = entry.parent().ok_or_else(|| lost_handle(directory))?;
+        let observed = SourceStat::of_dir(parent)
+            .map_err(|e| source_error(directory, e))?
+            .identity();
+        if handle_is_recorded(recorded, observed) {
+            Ok(())
+        } else {
+            Err(ArchiveError::SourceChanged {
+                path: directory.to_path_buf(),
+            })
+        }
+    }
+}
+
+/// Whether the directory handle with identity `observed` is the directory
+/// recorded as `recorded`: two unknown identities pass, as for an opened
+/// source, since the regular checks are all that is left then.
+#[cfg(unix)]
+fn handle_is_recorded(recorded: FileIdentity, observed: FileIdentity) -> bool {
+    !differs(observed, recorded)
+}
+
+/// Without descriptors there is no handle to bind a directory to.
+#[cfg(not(unix))]
+#[derive(Default)]
+struct DirBinding(());
+
+#[cfg(not(unix))]
+#[expect(
+    clippy::unused_self,
+    clippy::needless_pass_by_ref_mut,
+    clippy::unnecessary_wraps,
+    reason = "the same calls as the Unix binding, which needs the state"
+)]
+impl DirBinding {
+    const fn expect_child_of(&mut self, _depth: usize, _stat: &SourceStat) {}
+
+    const fn forget(&mut self) {}
+
+    const fn check(&mut self, _entry: &CursorEntry<'_>) -> Result<()> {
+        Ok(())
     }
 }
 
 // NTFS updates the times in a directory listing lazily, so two walks of one
 // tree could disagree.
 #[cfg(windows)]
-fn current_directory_metadata(path: &Path, listed: Metadata) -> Result<Metadata> {
+fn current_directory_stat(path: &Path, listed: SourceStat) -> Result<SourceStat> {
     if !listed.is_dir() {
         return Ok(listed);
     }
-    let current = std::fs::symlink_metadata(path).map_err(|e| source_error(path, e))?;
+    let current = SourceStat::lstat(path).map_err(|e| source_error(path, e))?;
     Ok(if current.is_dir() { current } else { listed })
 }
 
@@ -167,11 +318,14 @@ fn current_directory_metadata(path: &Path, listed: Metadata) -> Result<Metadata>
 /// caller named it or a walk found it.
 ///
 /// `seen` is what the caller judged: `stat` of the target for a followed link,
-/// `lstat` otherwise. The rules apply in a fixed order, so a flag never changes
-/// the outcome of another: the archive name first (a nameless directory is
-/// dropped, a nameless file or link is refused), then special files, then the
-/// size limit, then a link kept as a link, a directory, or content. Every skip
-/// carries the archive name, never the source path.
+/// `lstat` otherwise. `parent` is the handle of the directory the walk found
+/// the entry in, through which a Unix source is identified and a link is read;
+/// a named source has none and is reached by path. The rules apply in a fixed
+/// order, so a flag never changes the outcome of another: the archive name
+/// first (a nameless directory is dropped, a nameless file or link is refused),
+/// then special files, then the size limit, then a link kept as a link, a
+/// directory, or content. Every skip carries the archive name, never the source
+/// path.
 ///
 /// # Errors
 ///
@@ -181,7 +335,8 @@ fn current_directory_metadata(path: &Path, listed: Metadata) -> Result<Metadata>
 fn classify(
     path: &Path,
     relative: &Path,
-    seen: &Metadata,
+    seen: &SourceStat,
+    parent: Option<&Dir>,
     config: &CreationConfig,
 ) -> Result<Option<WalkItem>> {
     let Some(archive_path) = entry_name(path, relative, seen.is_dir())? else {
@@ -194,17 +349,16 @@ fn classify(
         ))));
     }
     let entry_type = if seen.is_symlink() {
-        let target = std::fs::read_link(path).map_err(|e| source_error(path, e))?;
+        let target = read_link(path, parent).map_err(|e| source_error(path, e))?;
         EntryType::Symlink { target }
     } else if seen.is_dir() {
         EntryType::Directory {
-            metadata: Box::new(seen.clone()),
+            stat: Box::new(*seen),
         }
-    } else if let Some(skip) = over_limit(config.max_file_size, get_file_size(seen), &archive_path)
-    {
+    } else if let Some(skip) = over_limit(config.max_file_size, seen.size(), &archive_path) {
         return Ok(Some(WalkItem::Skipped(skip)));
     } else {
-        content_of(path, seen, config)?
+        content_of(path, seen, parent, config)?
     };
     Ok(Some(WalkItem::Entry(FilteredEntry {
         path: path.to_path_buf(),
@@ -351,13 +505,13 @@ pub(crate) enum EntryType {
         links: LinkPolicy,
     },
 
-    /// Directory with the metadata the walk used to classify it: `stat` of
+    /// Directory with the stat the walk used to classify it: `stat` of
     /// the object a followed link leads to, `lstat` otherwise (boxed to keep
     /// the entry small). Directory mode, owner and mtime are written from
     /// this, never re-read by path.
     Directory {
-        /// The walk's own metadata of the directory.
-        metadata: Box<Metadata>,
+        /// The walk's own stat of the directory.
+        stat: Box<SourceStat>,
     },
 
     /// A link archived as a link (`follow_symlinks` off).
@@ -396,7 +550,7 @@ pub(crate) fn collect_entries<P: AsRef<Path>>(
         // missing) is still treated as a present source; it is later
         // classified as EntryType::Symlink below. The result is reused
         // in the single-file branch to avoid a second lstat.
-        let metadata = path.symlink_metadata().map_err(|e| source_error(path, e))?;
+        let stat = SourceStat::lstat(path).map_err(|e| source_error(path, e))?;
 
         // `metadata.is_dir()` (from the lstat above) is required here instead
         // of `path.is_dir()` (stat, follows symlinks), so that a
@@ -411,7 +565,7 @@ pub(crate) fn collect_entries<P: AsRef<Path>>(
         // stat) to preserve the pre-existing dereferencing behavior for
         // that config — otherwise the single-entry branch would try to
         // open the symlink as a regular file and fail with an I/O error.
-        if metadata.is_dir() || (config.follow_symlinks && path.is_dir()) {
+        if stat.is_dir() || (config.follow_symlinks && path.is_dir()) {
             let walker = FilteredWalker::new(path, config).excluding(excluded);
             for item in walker.walk() {
                 match item? {
@@ -434,11 +588,11 @@ pub(crate) fn collect_entries<P: AsRef<Path>>(
             // A followed link is judged by its target, which the later open
             // must match.
             let followed;
-            let seen = if config.follow_symlinks && metadata.is_symlink() {
-                followed = path.metadata().map_err(|e| source_error(path, e))?;
+            let seen = if config.follow_symlinks && stat.is_symlink() {
+                followed = SourceStat::stat(path).map_err(|e| source_error(path, e))?;
                 &followed
             } else {
-                &metadata
+                &stat
             };
 
             let relative = if let Some(parent) = path.parent() {
@@ -457,7 +611,7 @@ pub(crate) fn collect_entries<P: AsRef<Path>>(
             if excluded.excludes(path) {
                 continue;
             }
-            match classify(path, &relative, seen, config)? {
+            match classify(path, &relative, seen, None, config)? {
                 Some(WalkItem::Entry(entry)) => {
                     names.claim(&entry)?;
                     collected.entries.push(entry);
@@ -472,31 +626,44 @@ pub(crate) fn collect_entries<P: AsRef<Path>>(
 }
 
 /// A content entry for the object at `path` that the walk described with
-/// `metadata`, with the link policy of `config` resolved once.
-fn content_of(path: &Path, metadata: &Metadata, config: &CreationConfig) -> Result<EntryType> {
+/// `stat`, with the link policy of `config` resolved once.
+fn content_of(
+    path: &Path,
+    stat: &SourceStat,
+    parent: Option<&Dir>,
+    config: &CreationConfig,
+) -> Result<EntryType> {
     Ok(EntryType::Content {
-        walked: WalkedSource::of(path, metadata)?,
+        walked: WalkedSource::of(path, stat, parent)?,
         links: LinkPolicy::of(config.follow_symlinks),
     })
 }
 
-/// Whether `metadata` describes a FIFO, socket or device, which creation
+/// Whether `stat` describes a FIFO, socket or device, which creation
 /// leaves out instead of reading.
-fn is_special_file(metadata: &Metadata) -> bool {
-    let kind = metadata.file_type();
-    !kind.is_file() && !kind.is_dir() && !kind.is_symlink()
+fn is_special_file(stat: &SourceStat) -> bool {
+    !stat.is_file() && !stat.is_dir() && !stat.is_symlink()
 }
 
-/// Gets the file size from metadata in a cross-platform way.
+/// The text of the link at `path`, read relative to the handle of its
+/// directory when the walk holds one.
 #[cfg(unix)]
-fn get_file_size(metadata: &Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    metadata.size()
+fn read_link(path: &Path, parent: Option<&Dir>) -> std::io::Result<PathBuf> {
+    use std::os::fd::AsFd;
+    use std::os::unix::ffi::OsStringExt;
+
+    let (Some(dir), Some(name)) = (parent, path.file_name()) else {
+        return std::fs::read_link(path);
+    };
+    let text = rustix::fs::readlinkat(dir.as_fd(), name, Vec::new())?;
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(
+        text.into_bytes(),
+    )))
 }
 
 #[cfg(not(unix))]
-fn get_file_size(metadata: &Metadata) -> u64 {
-    metadata.len()
+fn read_link(path: &Path, _parent: Option<&Dir>) -> std::io::Result<PathBuf> {
+    std::fs::read_link(path)
 }
 
 #[cfg(test)]
@@ -537,15 +704,15 @@ mod tests {
         let collected = collect_entries(&[temp.path()], &config, &ExcludedOutput::none()).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let metadata = collected
+        let stat = collected
             .entries
             .iter()
             .find_map(|e| match &e.entry_type {
-                EntryType::Directory { metadata } => Some(metadata),
+                EntryType::Directory { stat } => Some(stat),
                 _ => None,
             })
             .unwrap();
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        assert_eq!(stat.mode() & 0o777, 0o700);
     }
 
     /// #916: the root's own ancestors used to match the exclude patterns, so
@@ -768,6 +935,76 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_handle_of_another_directory_than_the_recorded_one_is_refused() {
+        use crate::formats::file_identity::IdentityKey;
+
+        let key = |ino| FileIdentity::Known(IdentityKey { dev: 1, ino });
+
+        assert!(handle_is_recorded(key(7), key(7)));
+        assert!(!handle_is_recorded(key(7), key(8)));
+        assert!(!handle_is_recorded(key(7), FileIdentity::Unknown));
+        assert!(!handle_is_recorded(FileIdentity::Unknown, key(7)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_unknown_directory_identities_pass_the_first_child_check() {
+        assert!(handle_is_recorded(
+            FileIdentity::Unknown,
+            FileIdentity::Unknown
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_first_child_of_a_swapped_directory_is_refused() {
+        use crate::formats::file_identity::IdentityKey;
+
+        let temp = TempDir::new().unwrap();
+        fs::write(temp.path().join("f"), "x").unwrap();
+        let mut cursor = Cursor::new(temp.path());
+        let root_stat = SourceStat::stat(temp.path()).unwrap();
+        let mut honest = DirBinding::default();
+        let mut swapped = DirBinding::default();
+        honest.expect_child_of(0, &root_stat);
+        swapped.awaiting = Some((0, FileIdentity::Known(IdentityKey { dev: 0, ino: 0 })));
+
+        assert!(cursor.next().unwrap().is_ok());
+        let child = cursor.next().unwrap().unwrap();
+
+        assert!(honest.check(&child).is_ok());
+        assert_matches!(
+            swapped.check(&child),
+            Err(ArchiveError::SourceChanged { .. })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_binds_every_directory_it_descends_to_its_handle() {
+        let temp = TempDir::new().unwrap();
+        fs::create_dir_all(temp.path().join("a/b")).unwrap();
+        fs::write(temp.path().join("a/b/f"), "x").unwrap();
+        let config = CreationConfig::default();
+        let walker = FilteredWalker::new(temp.path(), &config);
+
+        let names: Vec<_> = walked_entries(&walker)
+            .iter()
+            .map(|e| e.archive_path.to_path_buf())
+            .collect();
+
+        assert_eq!(
+            names,
+            [
+                PathBuf::from("a"),
+                PathBuf::from("a/b"),
+                PathBuf::from("a/b/f")
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn test_walker_detects_symlink_cycles() {
         let temp = TempDir::new().unwrap();
         let root = temp.path();
@@ -792,8 +1029,7 @@ mod tests {
         // Should detect the cycle and return an error
         let has_cycle_error = results.iter().any(|r| {
             if let Err(e) = r {
-                e.to_string().contains("File system loop")
-                    || e.to_string().contains("walkdir error")
+                e.to_string().contains("file system loop found")
             } else {
                 false
             }

@@ -110,6 +110,7 @@ pub use error::CentralRecordOrdinal;
 pub use error::CompressionRatio;
 pub use error::ConfigProblem;
 pub use error::ConfigSetting;
+pub use error::ConflictRole;
 pub use error::DestinationStep;
 pub use error::EncryptionRefusal;
 pub use error::EndRecordKind;

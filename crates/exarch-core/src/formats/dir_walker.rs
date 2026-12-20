@@ -1146,7 +1146,7 @@ mod tests {
             ArchiveError::DestinationOccupied { destination: Some(_), by: OccupiedBy::Existing, conflicts }
                 if matches!(
                     conflicts.iter().collect::<Vec<_>>().as_slice(),
-                    [OccupiedPath { path, occupant: Some(Occupant::File) }] if path == Path::new("f")
+                    [OccupiedPath { path, occupant: Some(Occupant::File), .. }] if path == Path::new("f")
                 ),
             "{err}"
         );

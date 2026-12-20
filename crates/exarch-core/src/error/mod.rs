@@ -50,6 +50,7 @@ pub use tar_trailer::TarTrailerRefusal;
 pub use tar_trailer::TrailerCorruption;
 pub use types::ArchiveError;
 pub use types::CompressionRatio;
+pub use types::ConflictRole;
 pub use types::DestinationStep;
 pub use types::OccupancyDetail;
 pub use types::OccupiedBy;

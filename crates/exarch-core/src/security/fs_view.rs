@@ -3325,7 +3325,7 @@ mod tests {
             ArchiveError::DestinationOccupied { destination: None, conflicts, by: OccupiedBy::Existing }
                 if matches!(
                     conflicts.iter().collect::<Vec<_>>().as_slice(),
-                    [OccupiedPath { path, occupant: Some(Occupant::File) }] if path == Path::new("x")
+                    [OccupiedPath { path, occupant: Some(Occupant::File), .. }] if path == Path::new("x")
                 )
         );
         let (kind, text) =
@@ -3370,7 +3370,7 @@ mod tests {
             ArchiveError::DestinationOccupied { destination: None, conflicts, by: OccupiedBy::Archive }
                 if matches!(
                     conflicts.iter().collect::<Vec<_>>().as_slice(),
-                    [OccupiedPath { path, occupant: Some(Occupant::File) }] if path == Path::new("x")
+                    [OccupiedPath { path, occupant: Some(Occupant::File), .. }] if path == Path::new("x")
                 )
         );
     }

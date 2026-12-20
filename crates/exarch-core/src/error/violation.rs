@@ -355,6 +355,9 @@ pub enum Violation {
     LinkTargetUnread(LinkKind),
     /// A link target could not be read, so it cannot be validated.
     LinkTargetUnreadable(LinkKind),
+    /// A link target cannot be resolved inside the destination, for example
+    /// because its chain of symlinks loops.
+    LinkTargetUnresolvable(LinkKind),
     /// A Windows reparse point, whose target cannot be read.
     ReparsePointTarget {
         /// The entry name.
@@ -550,6 +553,7 @@ impl Violation {
             | Self::LinkTargetMissing(_)
             | Self::LinkTargetUnread(_)
             | Self::LinkTargetUnreadable(_)
+            | Self::LinkTargetUnresolvable(_)
             | Self::ReparsePointTarget { .. }
             | Self::SymlinkParent { .. }
             | Self::ReplacesSymlink { .. }
@@ -599,6 +603,7 @@ impl Violation {
             | Self::LinkTargetMissing(_)
             | Self::LinkTargetUnread(_)
             | Self::LinkTargetUnreadable(_)
+            | Self::LinkTargetUnresolvable(_)
             | Self::HardlinkTargetNotExtracted { .. }
             | Self::HardlinkTargetAmbiguous { .. }
             | Self::ReparsePointTarget { .. } => C::LinkTarget,
@@ -719,6 +724,9 @@ impl fmt::Display for Violation {
                 f,
                 "{kind} target could not be read, so it cannot be validated"
             ),
+            Self::LinkTargetUnresolvable(kind) => {
+                write!(f, "{kind} target cannot be resolved")
+            }
             Self::ReparsePointTarget { name } => write!(
                 f,
                 "symlink detected in 7z archive: {name} (Windows reparse point attribute set). \
@@ -909,6 +917,7 @@ mod tests {
             (Violation::LinkTargetMissing(link), C::LinkTarget, None),
             (Violation::LinkTargetUnread(link), C::LinkTarget, None),
             (Violation::LinkTargetUnreadable(link), C::LinkTarget, None),
+            (Violation::LinkTargetUnresolvable(link), C::LinkTarget, None),
             (
                 Violation::ReparsePointTarget { name: text("n") },
                 C::LinkTarget,

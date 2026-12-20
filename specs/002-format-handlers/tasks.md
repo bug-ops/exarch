@@ -30,7 +30,7 @@ related:
 ## Progress
 
 - [x] T001: Improve ZIP-family alias creation error message
-- [ ] T002: Raise the `tar` floor to 0.4.47 (#1426), time-gated
+- [x] T002: Raise the `tar` floor to 0.4.47 (#1426)
 
 ---
 
@@ -74,9 +74,9 @@ criterion requires a message that names the alias and the override.
 **Spec reference**: [[spec#FR-051]]
 **Gate**: not before 2026-12-21 18:30 UTC, no bypass.
 **Acceptance criteria**:
-- [ ] `tar = "0.4.47"` in the workspace manifest; `cargo update -p tar --precise 0.4.47` in the root and `fuzz/`
-- [ ] `tar_minefield.rs` F06 expects `Ambiguous`; the three tar test groups pass
-- [ ] CHANGELOG entry and the FR-051 text updated through a delta
+- [x] `tar = "0.4.47"` in the workspace manifest; `cargo update -p tar --precise 0.4.47` in the root and `fuzz/`
+- [x] `tar_minefield.rs` F06 expects `Ambiguous`; the three tar test groups pass
+- [x] CHANGELOG entry and the FR-051 text updated through a delta
 **Dependencies**: none
 **Files**: `Cargo.toml`, `Cargo.lock`, `fuzz/Cargo.lock`, `crates/exarch-core/tests/tar_minefield.rs`
 **Complexity**: low

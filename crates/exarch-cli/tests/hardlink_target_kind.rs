@@ -8,9 +8,10 @@
 use assert_cmd::cargo::cargo_bin_cmd;
 use tempfile::TempDir;
 
-/// A TAR holding the hardlink `h` to a target past every host's path limit.
+/// A TAR holding the hardlink `h` to a target past every host's name limit.
+/// The excess is in one component, as the total path limit differs per host.
 fn over_long_hardlink_tar() -> Vec<u8> {
-    let target = vec!["p".repeat(200); 25].join("/");
+    let target = "p".repeat(256);
     let mut builder = tar::Builder::new(Vec::new());
     builder
         .append_pax_extensions([("linkpath", target.as_bytes())])

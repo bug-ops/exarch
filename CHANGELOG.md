@@ -9,37 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
-- Archive creation refuses a bare `.bz2`, `.xz` or `.zst` output name, as it already did for `.gz` (#1428).
-- Core: a hardlink target past the host limit is `Io`/`InvalidFilename` and one below a file is `InvalidArchive`/`LINK_TARGET`, in `verify` and in every `extract` mode; `list` reports the over-long one the same way (#1434).
-- Core: a hardlink whose target runs through a dangling symlink is reported as a missing target, not an escape (#1434).
-- Core: an entry that selection or the extension allowlist leaves out is refused when the place it would land lies below a file or dangling symlink; under `--strip-components` and `--flatten` only landings are judged, not the parent directories the rewrite removes (#1439).
-- Core: a symlink entry below a symlink is refused as `SymlinkParent`, not `SymlinkEscape` (#1445).
-- Core: entry patterns with leading or trailing Unicode whitespace or control characters are refused (#1440).
-- Core: a class cut off right after `-` (`[c-`) is `UnterminatedClass`, not `InvalidClassRange` (#1441).
+- Archive creation refuses a bare `.bz2`, `.xz` or `.zst` output name, as it already did for `.gz` (#1428, #1457).
+- Core: a hardlink target past the host limit is `Io`/`InvalidFilename` and one below a file is `InvalidArchive`/`LINK_TARGET`, in `verify` and in every `extract` mode; `list` reports the over-long one the same way (#1434, #1457).
+- Core: a hardlink whose target runs through a dangling symlink is reported as a missing target, not an escape (#1434, #1457).
+- Core: an entry that selection or the extension allowlist leaves out is refused when the place it would land lies below a file or dangling symlink; under `--strip-components` and `--flatten` only landings are judged, not the parent directories the rewrite removes (#1439, #1457).
+- Core: a symlink entry below a symlink is refused as `SymlinkParent`, not `SymlinkEscape` (#1445, #1457).
+- Core: entry patterns with leading or trailing Unicode whitespace or control characters are refused (#1440, #1457).
+- Core: a class cut off right after `-` (`[c-`) is `UnterminatedClass`, not `InvalidClassRange` (#1441, #1457).
 
 ### Added
 
-- Core: `SeekableFormat`, `TarPathKey` and `TarExtensionKind` implement `ClosedEnum`; `SeekableFormat` also `Display` (#1430).
-- Tests: `verify` and `extract` parity test (#1436).
+- Core: `SeekableFormat`, `TarPathKey` and `TarExtensionKind` implement `ClosedEnum`; `SeekableFormat` also `Display` (#1430, #1457).
+- Tests: `verify` and `extract` parity test (#1436, #1457).
 
 ### Changed
 
-- Core: 7z `max_decoder_memory` also covers the parsed header and charges a header dictionary only up to the size it decodes; `sevenz-rust2` 0.28 (#1427).
-- Core: on Linux, `expand` extraction of a sparse TAR entry checks for cancellation about every 8 MiB, as other entry copies do, instead of every 64 KiB (#1431).
+- Core: 7z `max_decoder_memory` also covers the parsed header and charges a header dictionary only up to the size it decodes; `sevenz-rust2` 0.28 (#1427, #1457).
+- Core: on Linux, `expand` extraction of a sparse TAR entry checks for cancellation about every 8 MiB, as other entry copies do, instead of every 64 KiB (#1431, #1457).
 - CI: Dependabot no longer proposes `windows-sys` 0.62+ through the `/fuzz` update entry (#1418).
 - CI: Dependabot is held below `walkdir` 3 until the walker migrates (#1423).
 
 ### Fixed
 
-- Core: a link whose target runs through a still-dangling archive symlink is no longer refused as an escape (#1443).
-- Core: an entry landing on a looping archive symlink gets the typed occupant outcome instead of an I/O error (#1444).
-- Core: `verify` and in-memory extraction refuse a symlink target component past the host limit, as `extract` does (#1433).
-- Core: a missing archive is reported as `SourceNotFound`, not `UnknownFormat`, when its name does not settle the format (#1428).
-- Core: compression ratio limits are compared exactly, also above 2^53 bytes (#1446).
-- Core: a listed ZIP or compressed TAR that has to be decoded again is read from the handle the listing opened (#1405).
-- Core: a valid ZIP with a 13-byte extended timestamp field and fewer than three flags is no longer refused; `zip` 9.10 (#1432).
-- Core: the typed TAR refusal for a global PAX header after an extension header no longer depends on the `tar` crate version (#1426).
-- Node: the README states what a `null` `args` field throws and which functions lack `maxBytes` (#1435).
+- Core: a link whose target runs through a still-dangling archive symlink is no longer refused as an escape (#1443, #1457).
+- Core: an entry landing on a looping archive symlink gets the typed occupant outcome instead of an I/O error (#1444, #1457).
+- Core: `verify` and in-memory extraction refuse a symlink target component past the host limit, as `extract` does (#1433, #1457).
+- Core: a missing archive is reported as `SourceNotFound`, not `UnknownFormat`, when its name does not settle the format (#1428, #1457).
+- Core: compression ratio limits are compared exactly, also above 2^53 bytes (#1446, #1457).
+- Core: a listed ZIP or compressed TAR that has to be decoded again is read from the handle the listing opened (#1405, #1457).
+- Core: a valid ZIP with a 13-byte extended timestamp field and fewer than three flags is no longer refused; `zip` 9.10 (#1432, #1457).
+- Core: the typed TAR refusal for a global PAX header after an extension header no longer depends on the `tar` crate version (#1426, #1457).
+- Node: the README states what a `null` `args` field throws and which functions lack `maxBytes` (#1435, #1457).
 
 ### Security
 

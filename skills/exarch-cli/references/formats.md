@@ -16,7 +16,7 @@ A TAR holding constructs that readers (`bsdtar`, Python `tarfile`) parse differe
 - a GNU sparse (`S`) entry, unless `--tar-sparse expand` accepts its map (see "GNU sparse entries");
 - a size or checksum field that is not plain octal (sign or control character) or is base-256, including in `x`, `L`, `K` headers;
 - a `prefix` field in a header without ustar magic;
-- a PAX header with duplicate records, an empty key, a record over 999999 bytes, a non-numeric `size`, a non-canonical record length, or any `SCHILY.realsize` / `SUN.holesdata` / `GNU.sparse.*` record;
+- a PAX header with duplicate records, an empty key, a record over 999999 bytes, a non-numeric `size`, a non-canonical record length, a key that starts with a space or tab or holds a NUL byte (`malformed PAX record`), or any `SCHILY.realsize` / `SUN.holesdata` / `GNU.sparse.*` record;
 - a PAX `path`/`linkpath` stacked with a GNU long-name record;
 - a global PAX header (`g`) carrying `path`, `linkpath`, or `size`, malformed framing, or following a local PAX header or GNU long record;
 - an extension-header typeflag without ustar/GNU magic;
@@ -27,7 +27,7 @@ The `TAR_AMBIGUITY` hint depends on the variant and says that no option relaxes 
 
 - a GNU sparse (`S`) entry under the default `--tar-sparse refuse`: well formed but refused by default; the hint names `--tar-sparse expand` and, otherwise, another trusted tool;
 - a sparse PAX record (`GNU.sparse.*` in every version, `SCHILY.realsize`, `SUN.holesdata`): well formed but unsupported under both policies (`PAX record "<key>" is not supported`); no flag changes that, so do not retry with another option; other tools may extract it;
-- a sparse map that readers read differently (see "GNU sparse entries"): ambiguous, no option relaxes it;
+- a sparse map that readers read differently (see "GNU sparse entries"): ambiguous, no option relaxes it; a map over the slot limit is unsupported instead (same hint as a sparse PAX record);
 - ambiguous constructs (duplicate PAX records, global (`g`) overrides, stacked PAX or GNU long records, payload on a directory or link, non-zero padding, prefix without ustar, oversized or duplicate extension headers): well formed but tools disagree about it; the hint says to ask the producer to re-create it and never suggests another tool (a different reader may be the one that sees a hidden member);
 - a global PAX header over `max_tar_metadata_bytes` (default 4 MiB): not necessarily damaged; the hint says `No CLI flag relaxes this. Rust API only: SecurityConfig::with_max_tar_metadata_bytes.`;
 - malformed headers (bad checksum, malformed or empty-key PAX record, non-numeric `size`, non-canonical number, extension header without magic, malformed GNU long body, window mismatch): `may be corrupted or malformed`, so treat the file as damaged.
@@ -41,6 +41,7 @@ Default `refuse`: an old GNU sparse (`S`) entry fails `InvalidArchive`, `sub_cod
 - a slot with only one empty field, a used slot after an unused one, a zero offset in an extension block, or a zero length before the last used slot;
 - an extended flag other than 0 or 1, or extension blocks that do not match the flags;
 - a map offset, length or real size that is not plain octal or base-256 (same wording as other non-canonical numbers);
+- more than 16384 used map slots, the zero-length end marker included (`GNU sparse map: more than 16384 map slots`, `tar_refusal` `UNSUPPORTED`; other tools may extract it);
 - a PAX `size` record on the sparse entry (`PAX record "size" is not supported`), and every PAX sparse record, also under `expand`;
 - a sparse entry named like a directory (ending in `/`) that has a payload.
 
@@ -61,6 +62,7 @@ Compressed TAR: the stream after the end marker is read to its end. A corrupt tr
 A ZIP stores entry metadata in a local header and in the central directory; different readers follow different copies. Under `--zip-consistency enforce` (default), `extract` and `list` fail with `ZipInconsistency` and `verify` reports `HIGH` issues when the archive:
 
 - has a local header disagreeing with the central record on name, Unicode Path extra field, method, encryption flag, data-descriptor flag, mtime, CRC-32, or sizes, or an unparseable local header (`Header Mismatch`);
+- has a Unicode Path (`0x7075`) extra field, in either header, whose version is not 1 (`Header Mismatch`);
 - repeats an entry name (`Duplicate Entry`; `total_entries` still counts every record);
 - has overlapping data ranges (`Overlapping Entries`);
 - has an `xl` (`0x6c78`) extra field giving a file type different from the central attributes (`Hidden Entry`; libarchive honours it);

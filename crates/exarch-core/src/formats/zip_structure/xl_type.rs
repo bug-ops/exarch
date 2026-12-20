@@ -25,7 +25,7 @@ use crate::formats::zip::ZipEntryKind;
 use crate::formats::zip::zip_entry_kind;
 
 const XL_EXTRA_ID: u16 = 0x6c78;
-const UNICODE_PATH_EXTRA_ID: u16 = 0x7075;
+pub(super) const UNICODE_PATH_EXTRA_ID: u16 = 0x7075;
 const UNICODE_PATH_HEAD_LEN: usize = 5;
 const XL_VERSION_MADE_BY: u8 = 1;
 const XL_INTERNAL_ATTRIBUTES: u8 = 2;

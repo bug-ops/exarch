@@ -213,3 +213,126 @@ fn the_crates_own_messages_map_to_their_fields() {
         HeaderFault::Uncomparable(ZipUncomparable::Unrecognized)
     );
 }
+
+/// A name whose replacement the reader accepts, so only the version decides.
+const RAW_NAME: &[u8] = b"\x82.txt";
+const REPLACEMENT: &[u8] = b"x.txt";
+
+fn versioned(version: u8) -> Vec<u8> {
+    let mut field = unicode_path_field(RAW_NAME, REPLACEMENT);
+    field[4] = version;
+    field
+}
+
+fn with_fields(local: Vec<u8>, central: Vec<u8>) -> BuiltZip {
+    let mut entry = RawEntry::stored("a.txt", b"hello");
+    entry.name = RAW_NAME.to_vec();
+    entry.local_extra = local;
+    entry.central_extra = central;
+    RawZip::new(vec![entry]).build()
+}
+
+fn version_finding() -> ZipInconsistency {
+    ZipInconsistency::HeaderMismatch {
+        entry: ZipEntryIndex::new(0),
+        field: ZipHeaderField::UnicodePathVersion,
+        name: crate::bytes_text(RAW_NAME),
+    }
+}
+
+#[test]
+fn version_one_is_accepted() {
+    let built = with_fields(versioned(1), versioned(1));
+    assert!(findings_of(&built).is_empty());
+    let temp = TempDir::new().unwrap();
+    open_bytes(built.bytes, &enforce())
+        .extract(
+            temp.path(),
+            &ExtractionOptions::default(),
+            &mut NoopProgress,
+        )
+        .unwrap();
+    assert!(temp.path().join("x.txt").exists());
+}
+
+#[test]
+fn every_operation_refuses_another_version() {
+    for version in [0, 2, u8::MAX] {
+        let built = with_fields(versioned(version), versioned(version));
+        assert_eq!(findings_of(&built), [version_finding()], "{version}");
+
+        let temp = TempDir::new().unwrap();
+        let dest = temp.path().join("out");
+        let listed = open_bytes(built.bytes.clone(), &enforce()).list();
+        let report = open_bytes(built.bytes.clone(), &enforce())
+            .verify(VerificationOptions::default())
+            .unwrap();
+        let extracted = open_bytes(built.bytes, &enforce()).extract(
+            &dest,
+            &ExtractionOptions::default(),
+            &mut NoopProgress,
+        );
+
+        assert_matches!(
+            listed,
+            Err(ArchiveError::ZipInconsistency(ref found)) if *found == version_finding()
+        );
+        assert_ne!(report.status(), VerificationStatus::Pass, "{version}");
+        assert_matches!(
+            extracted,
+            Err(ArchiveError::ZipInconsistency(ref found)) if *found == version_finding()
+        );
+        assert!(!dest.exists(), "{version}");
+    }
+}
+
+#[test]
+fn one_header_with_another_version_is_enough() {
+    for (local, central) in [(2, 1), (1, 2)] {
+        let built = with_fields(versioned(local), versioned(central));
+        assert_eq!(
+            findings_of(&built),
+            [version_finding()],
+            "{local} {central}"
+        );
+    }
+    for (local, central) in [(versioned(2), Vec::new()), (Vec::new(), versioned(2))] {
+        let found = findings_of(&with_fields(local, central));
+        assert!(found.contains(&version_finding()), "{found:?}");
+    }
+}
+
+#[test]
+fn every_field_of_a_header_is_checked() {
+    let fields = [versioned(1), versioned(2)].concat();
+    let found = findings_of(&with_fields(fields.clone(), fields));
+    assert!(found.contains(&version_finding()), "{found:?}");
+}
+
+#[test]
+fn a_field_the_reader_ignores_still_needs_version_one() {
+    let mut field = unicode_path_field(b"other", REPLACEMENT);
+    field[4] = 2;
+    let built = with_fields(field.clone(), field);
+    assert_eq!(findings_of(&built), [version_finding()]);
+}
+
+#[test]
+fn an_empty_or_short_field_is_refused() {
+    for body in [&[][..], &[2]] {
+        let field = crate::raw_zip::extra_field(0x7075, body);
+
+        let found = findings_of(&with_fields(field.clone(), Vec::new()));
+        assert!(found.contains(&version_finding()), "{body:?}: {found:?}");
+        assert!(
+            found
+                .iter()
+                .any(|f| matches!(f, ZipInconsistency::HeaderUncomparable { .. })),
+            "{body:?}: {found:?}"
+        );
+
+        let built = with_fields(Vec::new(), field);
+        let opened = ZipArchive::new(Cursor::new(built.bytes), &enforce()).map(drop);
+        assert_matches!(opened, Err(ArchiveError::InvalidArchive(_)), "{body:?}");
+    }
+}

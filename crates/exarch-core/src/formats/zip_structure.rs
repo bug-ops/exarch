@@ -85,6 +85,10 @@
 //! A local header with an empty name counts as hidden when its compressed size
 //! is not zero, since a streaming reader skips that many bytes after it.
 //!
+//! A Unicode Path extra field, in either header, that does not state version 1
+//! is reported as a header mismatch: the `zip` crate applies its name whatever
+//! it states, while some other readers ignore it.
+//!
 //! With duplicate names the local headers are not compared with the central
 //! directory and the gaps are not searched. Each kind of finding keeps a
 //! bounded number of entries; the rest are counted.
@@ -162,6 +166,7 @@ use resume::LocalFacts;
 use resume::streaming_resume;
 use xl_type::EntryKind;
 use xl_type::HostSystem;
+use xl_type::UNICODE_PATH_EXTRA_ID;
 use xl_type::XlScan;
 use xl_type::declared_kind;
 use xl_type::reader_kind;
@@ -182,6 +187,8 @@ pub(super) const ZIP64_END_SIGNATURE: [u8; 4] = *b"PK\x06\x06";
 const ZIP64_END_FIXED_LEN: usize = 56;
 const ZIP64_END_DIRECTORY_AT: usize = 48;
 const ZIP64_EXTRA_ID: u16 = 0x0001;
+/// The only Unicode Path extra field version the ZIP specification defines.
+const UNICODE_PATH_VERSION: u8 = 1;
 
 const HEADER_INCONSISTENCY_PREFIX: &str = "header inconsistency detected: ";
 
@@ -1523,7 +1530,7 @@ impl<'a, R: Read + Seek> GapChecker<'a, R> {
     fn run(&mut self, findings: &mut Findings) -> Result<()> {
         let mut order = self.layouts.to_vec();
         order.sort_unstable_by_key(|l| l.header_start);
-        self.check_xl_types(&order, findings)?;
+        self.check_extra_fields(&order, findings)?;
         let prefix_end = if self.map.archive_offset > 0 {
             self.map.archive_offset
         } else {
@@ -2058,25 +2065,18 @@ impl<'a, R: Read + Seek> GapChecker<'a, R> {
         Ok(())
     }
 
-    /// Reports every entry whose `xl` extra field, in its local header or its
-    /// central record, gives it a file type that differs from the one the
-    /// central attributes give.
+    /// Checks what only the extra blocks of each entry's two headers show: a
+    /// Unicode Path field of an unknown version, and the type the `xl` fields
+    /// give.
     ///
     /// Runs apart from the gap search, so a full retention limit there does
-    /// not hide these findings. The central records are read first and in
-    /// directory order, then the local headers in file order, so that the
-    /// reads stay sequential. The reads are not counted in `reads`, which
-    /// measures the gap search.
-    ///
-    /// Each record costs at most its fixed part, its extra field and, when an
-    /// `xl` field gives a type, its name: about 128 KiB at worst, which is also
-    /// what the `zip` crate's own header check reads per entry. Entries that
-    /// share a local header (overlapping entries) read it, name included, once,
-    /// so the total is bounded by the number of distinct headers and central
-    /// records.
-    fn check_xl_types(&mut self, order: &[EntryLayout], findings: &mut Findings) -> Result<()> {
-        let central = self.central_xl_scans()?;
-        let mut examined: Option<(u64, Option<LocalXl>)> = None;
+    /// not hide these findings. Central records are read first and in
+    /// directory order, then local headers in file order, once per distinct
+    /// header, so that the reads stay sequential and bounded. They are not
+    /// counted in `reads`, which measures the gap search.
+    fn check_extra_fields(&mut self, order: &[EntryLayout], findings: &mut Findings) -> Result<()> {
+        let central = self.central_extras()?;
+        let mut examined: Option<(u64, Option<LocalExtra>)> = None;
         for layout in order {
             if examined
                 .as_ref()
@@ -2084,26 +2084,56 @@ impl<'a, R: Read + Seek> GapChecker<'a, R> {
             {
                 examined = Some((
                     layout.header_start,
-                    self.read_local_xl(layout.header_start)?,
+                    self.read_local_extra(layout.header_start)?,
                 ));
             }
-            let Some((_, Some(local))) = &mut examined else {
-                continue;
-            };
-            let central_scan = central.get(layout.entry.get()).copied().flatten();
-            self.check_xl_type(
-                layout,
-                local,
-                central_scan.unwrap_or(XlScan::ABSENT),
-                findings,
-            )?;
+            let local = examined.as_mut().and_then(|(_, local)| local.as_mut());
+            let central = central.get(layout.entry.get()).copied().unwrap_or_default();
+            if central.unknown_upath_version
+                || local.as_ref().is_some_and(|l| l.unknown_upath_version)
+            {
+                self.report_upath_version(layout, findings)?;
+            }
+            if let Some(local) = local {
+                self.check_xl_type(
+                    layout,
+                    local,
+                    central.xl.unwrap_or(XlScan::ABSENT),
+                    findings,
+                )?;
+            }
         }
         Ok(())
     }
 
-    /// Scans the extra block of every central record, by entry index; `None`
-    /// where a reader would reject the record.
-    fn central_xl_scans(&mut self) -> Result<Vec<Option<XlScan>>> {
+    /// Records the entry under its central name as written, not under the name
+    /// the refused field would give it.
+    fn report_upath_version(
+        &mut self,
+        layout: &EntryLayout,
+        findings: &mut Findings,
+    ) -> Result<()> {
+        let start = *self
+            .map
+            .central_starts
+            .get(layout.entry.get())
+            .ok_or_else(invalid_data)?;
+        let Some(header) =
+            self.read_header::<CDFH_FIXED_LEN>(start, CDFH_LENGTHS, Reads::Uncounted)?
+        else {
+            return Err(census_disagreement());
+        };
+        let mut name = vec![0u8; header.name_len];
+        self.read_uncounted(header.name_start, &mut name)?;
+        findings.push_with(Slot::Mismatch, || {
+            HeaderFault::Mismatch(ZipHeaderField::UnicodePathVersion)
+                .finding(layout.entry, crate::bytes_text(&name))
+        });
+        Ok(())
+    }
+
+    /// Reads the extra block of every central record, by entry index.
+    fn central_extras(&mut self) -> Result<Vec<CentralExtra>> {
         let mut order: Vec<(usize, u64)> = self
             .map
             .central_starts
@@ -2112,29 +2142,31 @@ impl<'a, R: Read + Seek> GapChecker<'a, R> {
             .enumerate()
             .collect();
         order.sort_unstable_by_key(|&(_, start)| start);
-        let mut scans = vec![None; order.len()];
+        let mut extras = vec![CentralExtra::default(); order.len()];
         for (index, start) in order {
             let header =
                 self.read_header::<CDFH_FIXED_LEN>(start, CDFH_LENGTHS, Reads::Uncounted)?;
-            *scans.get_mut(index).ok_or_else(invalid_data)? =
-                header.and_then(|h| XlScan::parse(h.host(), &h.extra));
+            *extras.get_mut(index).ok_or_else(invalid_data)? =
+                header.map_or_else(CentralExtra::default, |h| CentralExtra {
+                    xl: XlScan::parse(h.host(), &h.extra),
+                    unknown_upath_version: has_unknown_upath_version(&h.extra),
+                });
         }
-        Ok(scans)
+        Ok(extras)
     }
 
-    /// Reads the local header at `header_start` for its `xl` fields, or `None`
-    /// when it cannot be read or a reader would reject it.
-    fn read_local_xl(&mut self, header_start: u64) -> Result<Option<LocalXl>> {
+    /// Reads the local header at `header_start` for its extra block, or `None`
+    /// when it cannot be read.
+    fn read_local_extra(&mut self, header_start: u64) -> Result<Option<LocalExtra>> {
         let header =
             self.read_header::<LFH_FIXED_LEN>(header_start, LFH_LENGTHS, Reads::Uncounted)?;
-        Ok(header.and_then(|h| {
-            Some(LocalXl {
-                scan: XlScan::parse(h.host(), &h.extra)?,
-                name_start: h.name_start,
-                name_len: h.name_len,
-                name: None,
-                extra: h.extra,
-            })
+        Ok(header.map(|h| LocalExtra {
+            scan: XlScan::parse(h.host(), &h.extra),
+            unknown_upath_version: has_unknown_upath_version(&h.extra),
+            name_start: h.name_start,
+            name_len: h.name_len,
+            name: None,
+            extra: h.extra,
         }))
     }
 
@@ -2146,11 +2178,15 @@ impl<'a, R: Read + Seek> GapChecker<'a, R> {
     fn check_xl_type(
         &mut self,
         layout: &EntryLayout,
-        local: &mut LocalXl,
+        local: &mut LocalExtra,
         central_scan: XlScan,
         findings: &mut Findings,
     ) -> Result<()> {
-        if local.scan.file_type.is_none() && central_scan.file_type.is_none() {
+        // A local header the reader rejects is not compared.
+        let Some(scan) = local.scan else {
+            return Ok(());
+        };
+        if scan.file_type.is_none() && central_scan.file_type.is_none() {
             return Ok(());
         }
         if local.name.is_none() {
@@ -2159,7 +2195,7 @@ impl<'a, R: Read + Seek> GapChecker<'a, R> {
             local.name = Some(name);
         }
         let name = local.name.as_deref().unwrap_or_default();
-        let derived = reader_kind(local.scan, central_scan, name, &local.extra);
+        let derived = reader_kind(scan, central_scan, name, &local.extra);
         if derived.is_some_and(|kind| kind != layout.kind) {
             findings.push_with(Slot::XlType, || ZipInconsistency::XlTypeDivergence {
                 entry: layout.entry,
@@ -2252,11 +2288,21 @@ enum Reads {
     Uncounted,
 }
 
-/// What the `xl` fields of a local header say, with what is needed to decide
-/// the final name. The name is read on first use, so entries that share the
-/// header share the read.
-struct LocalXl {
-    scan: XlScan,
+/// What a central record's extra block says.
+#[derive(Debug, Clone, Copy, Default)]
+struct CentralExtra {
+    /// `None` when a reader would reject the record.
+    xl: Option<XlScan>,
+    unknown_upath_version: bool,
+}
+
+/// What a local header's extra block says, with what is needed to decide the
+/// final name. The name is read on first use, so entries that share the header
+/// share the read.
+struct LocalExtra {
+    /// `None` when a reader would reject the header.
+    scan: Option<XlScan>,
+    unknown_upath_version: bool,
     extra: Vec<u8>,
     name_start: u64,
     name_len: usize,
@@ -2436,6 +2482,16 @@ fn extra_fields(block: &[u8]) -> impl Iterator<Item = std::result::Result<(u16, 
             Some(Err(Overrun))
         }
     })
+}
+
+/// Whether `block` holds a Unicode Path field that does not state version 1.
+/// The `zip` crate applies such a field's name whatever it states.
+fn has_unknown_upath_version(block: &[u8]) -> bool {
+    extra_fields(block)
+        .map_while(std::result::Result::ok)
+        .any(|(id, body)| {
+            id == UNICODE_PATH_EXTRA_ID && body.first() != Some(&UNICODE_PATH_VERSION)
+        })
 }
 
 /// A record that stops a streaming reader when it sits between entries.

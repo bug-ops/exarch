@@ -1698,9 +1698,14 @@ mod tests {
         use exarch_core::TarExtensionKind;
 
         let ambiguous_key = || "path".to_owned();
-        let sparse = [TarAmbiguity::UnsupportedRecord {
-            key: ambiguous_key(),
-        }];
+        let sparse = [
+            TarAmbiguity::UnsupportedRecord {
+                key: ambiguous_key(),
+            },
+            TarAmbiguity::SparseMap {
+                defect: exarch_core::SparseMapDefect::TooManySegments,
+            },
+        ];
         let ambiguous = [
             TarAmbiguity::DuplicateRecord {
                 key: ambiguous_key(),

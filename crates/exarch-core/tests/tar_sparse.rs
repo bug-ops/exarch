@@ -585,3 +585,25 @@ fn extract_refuses_realistic_pax_sparse_0_1_and_1_0_record_sets() {
         }
     }
 }
+
+#[test]
+fn a_sparse_map_uses_at_most_16384_slots() {
+    let member = |count: u64| {
+        let regions: Vec<(u64, Vec<u8>)> =
+            (0..count).map(|i| (i * 1024, filled(b'A', 512))).collect();
+        let real = (count - 1) * 1024 + 512;
+        with_follower(&Sparse::well_formed("sparse.bin", &regions, real))
+    };
+    let count_at_limit = 16_384;
+
+    let (_dest, out) = extract_to(&member(count_at_limit), &expand()).unwrap();
+    assert_eq!(
+        std::fs::metadata(out.join("sparse.bin")).unwrap().len(),
+        (count_at_limit - 1) * 1024 + 512
+    );
+    assert_refused_everywhere(
+        "one over the limit",
+        &member(count_at_limit + 1),
+        defect!(TooManySegments),
+    );
+}

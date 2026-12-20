@@ -35,6 +35,9 @@ const CHAIN_EXTENDED_AT: usize = 504;
 const SLOT_BYTES: usize = 24;
 const FIELD_BYTES: usize = 12;
 
+/// Most used map slots one sparse entry may have; a longer map is refused.
+const MAX_SLOTS: usize = 16_384;
+
 fn defect(defect: SparseMapDefect) -> ArchiveError {
     TarAmbiguity::SparseMap { defect }.into()
 }
@@ -87,6 +90,7 @@ struct Scan {
     ended: bool,
     /// The last used slot has no bytes, so it must be the last of the map.
     last_was_empty: bool,
+    used: usize,
 }
 
 impl Scan {
@@ -123,6 +127,7 @@ impl Scan {
             return Err(defect(SparseMapDefect::InteriorZeroLength));
         }
         self.last_was_empty = length == 0;
+        self.used = self.used.saturating_add(1);
         Ok(())
     }
 }
@@ -143,7 +148,7 @@ fn number(field: &[u8], name: TarHeaderField) -> Result<u64> {
 /// flag must be 0 or 1 and the blocks must be exactly those the flags announce,
 /// a used slot of an extension block must not start at offset zero, and only
 /// the last used slot of the whole map may be empty (the marker of a trailing
-/// hole).
+/// hole). At most [`MAX_SLOTS`] slots may be used.
 ///
 /// # Errors
 ///
@@ -160,6 +165,10 @@ pub(super) fn check_map(header: &[u8; BLOCK], chain: &[u8]) -> Result<usize> {
     for block in chain.as_chunks::<BLOCK>().0 {
         let slots = &block[..CHAIN_SLOTS * SLOT_BYTES];
         scan.block(slots, Place::Extension, block[CHAIN_EXTENDED_AT] == 1)?;
+    }
+    // Checked last, so a defective map is never reported as merely too long.
+    if scan.used > MAX_SLOTS {
+        return Err(defect(SparseMapDefect::TooManySegments));
     }
     Ok(blocks)
 }
@@ -554,6 +563,49 @@ mod tests {
         refused(
             check_map(&block, &chain),
             &sparse(SparseMapDefect::ExtensionChain),
+        );
+    }
+
+    /// A header and chain that use `count` slots of 512 bytes, 1024 apart.
+    fn map_of_slots(count: usize) -> ([u8; BLOCK], Vec<u8>) {
+        let slots: Vec<_> = (0..count as u64).map(|i| slot(i * 1024, 512)).collect();
+        let (in_header, in_chain) = slots.split_at(HEADER_SLOTS);
+        let blocks = in_chain.chunks(CHAIN_SLOTS);
+        let last = blocks.len() - 1;
+        let chain = blocks
+            .enumerate()
+            .flat_map(|(i, block)| extension(block, u8::from(i < last)))
+            .collect();
+        (header(in_header, 1), chain)
+    }
+
+    #[test]
+    fn a_map_uses_at_most_the_slot_limit() {
+        let (block, chain) = map_of_slots(MAX_SLOTS);
+        assert!(check_map(&block, &chain).is_ok());
+
+        let (block, chain) = map_of_slots(MAX_SLOTS + 1);
+        refused(
+            check_map(&block, &chain),
+            &sparse(SparseMapDefect::TooManySegments),
+        );
+    }
+
+    #[test]
+    fn a_defect_past_the_slot_limit_is_reported_before_the_limit() {
+        let (block, mut chain) = map_of_slots(MAX_SLOTS + 1);
+        let last = chain.len() - BLOCK;
+        let used = (MAX_SLOTS + 1 - HEADER_SLOTS) % CHAIN_SLOTS;
+        assert!(
+            used > 0,
+            "the last block needs a free slot after the used ones"
+        );
+        let at = last + used * SLOT_BYTES + FIELD_BYTES;
+        chain[at..at + FIELD_BYTES].copy_from_slice(&octal(512));
+
+        refused(
+            check_map(&block, &chain),
+            &sparse(SparseMapDefect::PartialSlot),
         );
     }
 

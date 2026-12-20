@@ -16,9 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bump `serde_json` to 1.0.157 (RUSTSEC-2026-0649) (#1410).
 - Replace the yanked `serde` 1.0.229 with 1.0.228 (#1417).
-- Core: TAR `list`, `verify` and `extract` refuse a PAX record whose key starts with a space or tab or holds a NUL byte.
-- Core: under `tar_sparse = expand`, a GNU sparse map with more than 16384 map slots is refused (new `SparseMapDefect::TooManySegments`).
-- Core: ZIP entries whose Unicode Path extra field states a version other than 1 are refused as inconsistent (new `ZipHeaderField::UnicodePathVersion`).
+- Core: TAR `list`, `verify` and `extract` refuse a PAX record whose key starts with a space or tab or holds a NUL byte (#1449).
+- Core: under `tar_sparse = expand`, a GNU sparse map with more than 16384 map slots is refused (new `SparseMapDefect::TooManySegments`) (#1449).
+- Core: ZIP entries whose Unicode Path extra field states a version other than 1 are refused as inconsistent (new `ZipHeaderField::UnicodePathVersion`) (#1449).
 
 ## [0.13.0] - 2026-12-06
 

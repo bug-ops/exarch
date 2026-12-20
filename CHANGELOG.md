@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Core: a class cut off right after `-` (`[c-`) is `UnterminatedClass`, not `InvalidClassRange` (#1441, #1457).
 - Core: a link whose target runs through a symlink loop or cannot be resolved is `SecurityViolation`/`LINK_TARGET` (new `Violation::LinkTargetUnresolvable`), not `SymlinkEscape`; `verify` reports it as HIGH, not CRITICAL (#1453, #PR).
 - Core: archive creation fails closed on a source tree deeper than the process descriptor limit (about 250 levels at the macOS default) (#1423, #PR).
+- Core: an entry below, or a directory over, a symlink whose target has a component past the host name limit is refused as `SecurityViolation`/`EXISTING_SYMLINK` instead of `IoError` (#1450, #PR).
 - Core: an over-long link target is `IoError`/`InvalidFilename` in `list` and in ZIP and 7z extraction; `Malformation::LinkTargetTooLong` and `Violation::LinkTargetTooLarge` are removed (#1450, #PR).
 - Core: a hardlink to the destination root is `InvalidArchive`/`LINK_TARGET` in `extract`, as in `verify` (#1452, #PR).
 - Core: `OccupiedPath` has a new `role` field (`ConflictRole`) telling a conflict at the landing from one at a parent (#1456, #PR).

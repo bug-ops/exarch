@@ -1077,6 +1077,11 @@ pub(crate) fn refuse_unadmitted_symlink_landing(
                 ..
             },
         ) => Err(replaces_symlink(rel, maker())),
+        // A link whose target the host cannot even look up does not resolve
+        // to a directory: the same refusal `verify` and the sinks give.
+        Err(ArchiveError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidFilename => {
+            Err(replaces_symlink(rel, maker()))
+        }
         Ok(()) | Err(_) => Ok(()),
     }
 }

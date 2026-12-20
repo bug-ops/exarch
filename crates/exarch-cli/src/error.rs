@@ -625,17 +625,21 @@ impl Unreplaced {
 }
 
 impl ConflictAdvice {
-    /// `--force` never replaces a parent, so a refusal that advises `--force`
-    /// or names no subset is narrowed to the parents that block the entries.
+    /// `--force` never replaces a parent, so a refusal that blocks on one is
+    /// not advised `--force`: with `--force` already on, every refused path
+    /// is named; without it, only the parents, as the landings may yield.
     fn naming_blocking_parents(&self, conflicts: &exarch_core::OccupiedPaths) -> Self {
-        let parents: Vec<_> = conflicts
-            .iter()
-            .filter(|conflict| conflict.role == exarch_core::ConflictRole::Parent)
-            .cloned()
-            .collect();
-        match (self, exarch_core::OccupiedPaths::from_vec(parents)) {
-            (Self::UseForce | Self::ForceCannotReplace(Unreplaced::All), Some(parents)) => {
-                Self::ForceCannotReplace(Unreplaced::Only(parents))
+        let parents = exarch_core::OccupiedPaths::from_vec(
+            conflicts
+                .iter()
+                .filter(|conflict| conflict.role == exarch_core::ConflictRole::Parent)
+                .cloned()
+                .collect(),
+        );
+        match (self, parents) {
+            (Self::UseForce, Some(parents)) => Self::ForceCannotReplace(Unreplaced::Only(parents)),
+            (Self::ForceCannotReplace(Unreplaced::All), Some(_)) => {
+                Self::ForceCannotReplace(Unreplaced::Only(conflicts.clone()))
             }
             _ => self.clone(),
         }
@@ -2727,7 +2731,7 @@ mod tests {
     }
 
     #[test]
-    fn blocking_parents_replace_a_force_advice_with_their_own_names() {
+    fn blocking_parents_narrow_the_force_advice_to_named_paths() {
         let landing = exarch_core::OccupiedPath::new(PathBuf::from("a"), Some(PathOccupant::File));
         let mut parent = landing.clone();
         parent.role = exarch_core::ConflictRole::Parent;
@@ -2739,11 +2743,16 @@ mod tests {
             exarch_core::OccupiedPaths::one(parent),
         ));
 
-        for advice in [
-            ConflictAdvice::UseForce,
-            ConflictAdvice::ForceCannotReplace(Unreplaced::All),
-        ] {
-            assert_eq!(advice.naming_blocking_parents(&mixed), only_parent);
+        let all = ConflictAdvice::ForceCannotReplace(Unreplaced::All);
+        assert_eq!(
+            ConflictAdvice::UseForce.naming_blocking_parents(&mixed),
+            only_parent
+        );
+        assert_eq!(
+            all.naming_blocking_parents(&mixed),
+            ConflictAdvice::ForceCannotReplace(Unreplaced::Only(mixed.clone()))
+        );
+        for advice in [ConflictAdvice::UseForce, all] {
             assert_eq!(advice.naming_blocking_parents(&landings), advice);
         }
         assert_eq!(

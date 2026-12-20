@@ -16,6 +16,8 @@
 | `--preserve-permissions[=true\|false]` | true | `=false` gives a portable archive. |
 | `--threads <N>` | 1 | ZIP only, other formats ignore it. Compresses entries on up to `N` worker threads, capped at the number of available cores; `0` or a non-number is a usage error (exit `2`). The archive is byte-identical for every `N`. Files over 8 MiB are streamed on the main thread. |
 
+On Unix the walk of a source directory is descriptor-relative. A source tree nested deeper than the process descriptor limit fails closed with `SourceNotAccessible` (`Too many open files`) and no archive is left behind; raise `ulimit -n`. A source spelled `.` or `..` works (`create x.tar .` archives the directory's contents).
+
 Missing or unreadable sources fail with `SourceNotFound` / `SourceNotAccessible` (message names the path and OS error); no archive is left behind.
 
 FIFOs, sockets and devices in a source are not archived and not opened: each is counted in `skipped_by_kind.special_file`; `skipped_sample` paths name the archive entry (after `--strip-prefix`), not the source path (with `--follow-symlinks`, also a link to one). A source that stops matching what the walk saw (replaced by a link or another file type, or grown or shrunk while copied) fails the run with `SourceChanged`; no archive is left behind. A link is never followed to open a source unless `--follow-symlinks` is set.

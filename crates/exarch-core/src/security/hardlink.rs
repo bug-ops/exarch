@@ -531,6 +531,21 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_target_is_not_tracked() {
+        let (_temp, dest) = create_test_dest();
+        let mut config = SecurityConfig::default();
+        config.allowed.hardlinks = crate::Admit::Allow;
+        let mut tracker = HardlinkTracker::new();
+        let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
+
+        let refused = tracker.validate_hardlink(&link, &PathBuf::from("../out"), &dest, &config);
+
+        assert!(refused.is_err());
+        assert_eq!(tracker.count(), 0);
+        assert!(!tracker.has_target(&dest.as_path().join("../out")));
+    }
+
+    #[test]
     fn test_hardlink_tracker_relative_safe() {
         let (_temp, dest) = create_test_dest();
         let mut config = SecurityConfig::default();

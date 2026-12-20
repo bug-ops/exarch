@@ -528,6 +528,13 @@ impl<'c> DirWalker<'c> {
         }
         match (Followed::of(root, site), self.links) {
             (Followed::Blocked(blocker), _) => Err(blocker.error(entry, walked, made_by())),
+            // A target the host cannot look up leads nowhere, like a dangling
+            // one.
+            (Followed::Failed(ArchiveError::Io(error)), _)
+                if error.kind() == std::io::ErrorKind::InvalidFilename =>
+            {
+                Err(ParentBlocker::Symlink.error(entry, walked, made_by()))
+            }
             (Followed::Failed(error), _) => Err(error),
             (Followed::Inside { .. }, LinkPolicy::Refuse) => {
                 Err(ArchiveError::from(Violation::SymlinkComponent {

@@ -24,7 +24,10 @@ use common::solid_copy_7z;
 use exarch_core::ArchiveError;
 use exarch_core::ArchiveManifest;
 use exarch_core::CheckStatus;
+use exarch_core::ConfigSetting;
 use exarch_core::DecompressionBudget;
+use exarch_core::EntryPattern;
+use exarch_core::EntrySelection;
 use exarch_core::ErrorCode;
 use exarch_core::ExistingFiles;
 use exarch_core::ExtractRequest;
@@ -329,6 +332,49 @@ fn list_rejects_empty_and_oversized_targets_like_zip() {
     assert_matches!(
         list_archive(&path, &SecurityConfig::default()),
         Err(ArchiveError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidFilename
+    );
+}
+
+#[test]
+fn an_oversized_stored_target_is_one_io_refusal_in_extract_and_verify() {
+    let dir = TempDir::new().unwrap();
+    let oversized = vec![b'a'; 70_000];
+    let path = stored_archive_of(&dir, &[Item::File("f", b"x"), Item::Link("l", &oversized)]);
+
+    assert_matches!(
+        extract_archive(&path, TempDir::new().unwrap().path(), &allow_symlinks()),
+        Err(ArchiveError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidFilename
+    );
+    let report = verify_archive(&path, &allow_symlinks()).unwrap();
+    assert_eq!(report.status(), VerificationStatus::Fail);
+    assert!(
+        report
+            .issues()
+            .iter()
+            .any(|issue| issue.message().contains("file name too long")),
+        "{:?}",
+        report.issues()
+    );
+}
+
+#[test]
+fn an_oversized_stored_target_of_a_left_out_link_is_never_read() {
+    let dir = TempDir::new().unwrap();
+    let oversized = vec![b'a'; 70_000];
+    let path = stored_archive_of(&dir, &[Item::File("f", b"x"), Item::Link("l", &oversized)]);
+    let config = allow_symlinks().with_selection(
+        EntrySelection::default()
+            .with_exclude(EntryPattern::parse_for(ConfigSetting::EntryExclude, "l").unwrap()),
+    );
+    let out = TempDir::new().unwrap();
+
+    list_archive(&path, &config).unwrap();
+    let report = extract_archive(&path, out.path(), &config).unwrap();
+
+    assert_eq!(report.files_extracted, 1);
+    assert_eq!(
+        verify_archive(&path, &config).unwrap().status(),
+        VerificationStatus::Pass
     );
 }
 

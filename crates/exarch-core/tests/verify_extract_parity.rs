@@ -35,6 +35,7 @@ use exarch_core::ConfigSetting;
 use exarch_core::DecompressionBudget;
 use exarch_core::EntryPattern;
 use exarch_core::EntrySelection;
+use exarch_core::ErrorCode;
 use exarch_core::ExtractRequest;
 use exarch_core::IntegrityCheck;
 use exarch_core::SecurityConfig;
@@ -300,8 +301,15 @@ fn listed(items: &[Item], v: &Verdicts) -> Option<Divergence> {
     if v.extract.is_none() && v.verify.iter().all(|r| sub_code(r, "OUTPUT_CONFLICT")) {
         return Some(Divergence::RepeatedLandingWarning);
     }
-    let name_too_long = |r: &Refusal| r.io_kind == Some(std::io::ErrorKind::InvalidFilename);
-    (has_over_long_entry_name(items) && v.verify.iter().any(name_too_long))
+    let name_too_long = |r: &Refusal| {
+        r.code == ErrorCode::IoError && r.io_kind == Some(std::io::ErrorKind::InvalidFilename)
+    };
+    // Both refuse: `verify` only for the name, extraction first for a policy
+    // the selection decides. Any other extraction outcome is a real mismatch.
+    let routed_first = v.extract.as_ref().is_some_and(|r| {
+        r.code == ErrorCode::SecurityViolation && r.sub_code == Some("LINK_POLICY")
+    });
+    (has_over_long_entry_name(items) && routed_first && v.verify.iter().all(name_too_long))
         .then_some(Divergence::OverLongEntryName)
 }
 

@@ -162,9 +162,28 @@ impl<'a> FilteredWalker<'a> {
                     |kind| Ok(Some(WalkItem::Skipped(Skip::new(kind, name.to_path_buf())))),
                 ),
             // No name left: the walk root, or an entry `strip_prefix` emptied.
-            None if !self.config.include_hidden && filters::is_hidden(path) => Ok(None),
+            None if !self.config.include_hidden && filters::is_hidden(path) => {
+                // Left out, but still walked: its children must be bound to it.
+                let stat = self.stat_of(entry)?;
+                binding.expect_child_of(entry.dir_entry().depth(), &stat);
+                Ok(None)
+            }
             None => self.build_filtered_entry(entry, &relative, binding),
         }
+    }
+
+    /// The stat of a walked entry: relative to the handle of its directory
+    /// below the root, by path (following a link) for the root.
+    fn stat_of(&self, entry: &CursorEntry<'_>) -> Result<SourceStat> {
+        let dent = entry.dir_entry();
+        let path = dent.path();
+        if dent.depth() == 0 {
+            SourceStat::stat(path)
+        } else {
+            let parent = entry.parent().ok_or_else(|| lost_handle(path))?;
+            SourceStat::at(parent, dent.file_name(), self.config.follow_symlinks)
+        }
+        .map_err(|e| source_error(path, e))
     }
 
     /// Builds a `WalkItem` from a walked entry that passed the filter rules,
@@ -182,13 +201,7 @@ impl<'a> FilteredWalker<'a> {
     ) -> Result<Option<WalkItem>> {
         let dent = entry.dir_entry();
         let path = dent.path();
-        let stat = if dent.depth() == 0 {
-            SourceStat::stat(path)
-        } else {
-            let parent = entry.parent().ok_or_else(|| lost_handle(path))?;
-            SourceStat::at(parent, dent.file_name(), self.config.follow_symlinks)
-        }
-        .map_err(|e| source_error(path, e))?;
+        let stat = self.stat_of(entry)?;
         binding.expect_child_of(dent.depth(), &stat);
         #[cfg(windows)]
         let stat = current_directory_stat(path, stat)?;
@@ -976,6 +989,49 @@ mod tests {
         assert_matches!(
             swapped.check(&child),
             Err(ArchiveError::SourceChanged { .. })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hidden_named_root_is_bound_to_its_handle_like_any_directory() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join(".hidden");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("f"), "x").unwrap();
+        let config = CreationConfig::default();
+        let walker = FilteredWalker::new(&root, &config);
+        let mut cursor = Cursor::new(&root);
+        let mut binding = DirBinding::default();
+
+        let entry = cursor.next().unwrap().unwrap();
+        let item = walker.visit(&entry, &mut binding).unwrap();
+
+        assert!(item.is_none());
+        assert_matches!(binding.awaiting, Some((0, FileIdentity::Known(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_swapped_after_it_was_listed_is_refused_at_its_first_child() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("d")).unwrap();
+        fs::write(root.join("d/real"), "x").unwrap();
+        fs::create_dir(temp.path().join("other")).unwrap();
+        fs::write(temp.path().join("other/fake"), "y").unwrap();
+        let config = CreationConfig::default();
+        let walker = FilteredWalker::new(&root, &config);
+        let mut walk = walker.walk();
+
+        let listed = walk.next().unwrap().unwrap();
+        assert_matches!(&listed, WalkItem::Entry(e) if e.archive_path.as_os_str() == "d");
+        fs::rename(root.join("d"), temp.path().join("moved")).unwrap();
+        fs::rename(temp.path().join("other"), root.join("d")).unwrap();
+
+        assert_matches!(
+            walk.next().unwrap(),
+            Err(ArchiveError::SourceChanged { path }) if path == root.join("d")
         );
     }
 

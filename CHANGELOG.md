@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI: Dependabot no longer proposes `windows-sys` 0.62+ through the `/fuzz` update entry (#1418).
 - Core: archive creation walks sources with `walkdir` 3 through parent descriptors on Unix; the symlink loop error text changes (#1423, #1464).
 - CI: Dependabot no longer ignores `walkdir` 3 (#1423, #1464).
+- Core: `tar` floor is 0.4.47; a TAR header checksum summed as signed bytes is refused as ambiguous (#1426, #1464).
 
 ### Fixed
 

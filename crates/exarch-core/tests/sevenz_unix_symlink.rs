@@ -341,6 +341,7 @@ fn an_oversized_stored_target_is_one_io_refusal_in_extract_and_verify() {
     let oversized = vec![b'a'; 70_000];
     let path = stored_archive_of(&dir, &[Item::File("f", b"x"), Item::Link("l", &oversized)]);
 
+    #[cfg(unix)]
     assert_matches!(
         extract_archive(&path, TempDir::new().unwrap().path(), &allow_symlinks()),
         Err(ArchiveError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidFilename

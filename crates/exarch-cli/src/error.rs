@@ -625,6 +625,22 @@ impl Unreplaced {
 }
 
 impl ConflictAdvice {
+    /// `--force` never replaces a parent, so a refusal that advises `--force`
+    /// or names no subset is narrowed to the parents that block the entries.
+    fn naming_blocking_parents(&self, conflicts: &exarch_core::OccupiedPaths) -> Self {
+        let parents: Vec<_> = conflicts
+            .iter()
+            .filter(|conflict| conflict.role == exarch_core::ConflictRole::Parent)
+            .cloned()
+            .collect();
+        match (self, exarch_core::OccupiedPaths::from_vec(parents)) {
+            (Self::UseForce | Self::ForceCannotReplace(Unreplaced::All), Some(parents)) => {
+                Self::ForceCannotReplace(Unreplaced::Only(parents))
+            }
+            _ => self.clone(),
+        }
+    }
+
     fn hint(&self, total: NonZeroUsize) -> Vec<Part> {
         match self {
             Self::UseForce => vec![Part::Text(format!(
@@ -736,9 +752,9 @@ fn occupied_message(
             .lit(" more");
     }
     let advice = if from_archive {
-        &ConflictAdvice::ArchiveConflict
+        ConflictAdvice::ArchiveConflict
     } else {
-        advice
+        advice.naming_blocking_parents(conflicts)
     };
     message.hint_parts(advice.hint(count))
 }
@@ -2708,6 +2724,32 @@ mod tests {
     fn occupied_message_escapes_hostile_paths() {
         let msg = occupied_text(&[PathBuf::from("a\x1b[2J\nforged")]);
         assert!(msg.ends_with("  a\\x1b[2J\\x0aforged"), "{msg:?}");
+    }
+
+    #[test]
+    fn blocking_parents_replace_a_force_advice_with_their_own_names() {
+        let landing = exarch_core::OccupiedPath::new(PathBuf::from("a"), Some(PathOccupant::File));
+        let mut parent = landing.clone();
+        parent.role = exarch_core::ConflictRole::Parent;
+        parent.path = PathBuf::from("d/f");
+        let mixed = exarch_core::OccupiedPaths::from_vec(vec![landing.clone(), parent.clone()])
+            .expect("non-empty");
+        let landings = exarch_core::OccupiedPaths::one(landing);
+        let only_parent = ConflictAdvice::ForceCannotReplace(Unreplaced::Only(
+            exarch_core::OccupiedPaths::one(parent),
+        ));
+
+        for advice in [
+            ConflictAdvice::UseForce,
+            ConflictAdvice::ForceCannotReplace(Unreplaced::All),
+        ] {
+            assert_eq!(advice.naming_blocking_parents(&mixed), only_parent);
+            assert_eq!(advice.naming_blocking_parents(&landings), advice);
+        }
+        assert_eq!(
+            ConflictAdvice::ForceCannotReplace(Unreplaced::Unknown).naming_blocking_parents(&mixed),
+            ConflictAdvice::ForceCannotReplace(Unreplaced::Unknown)
+        );
     }
 
     #[test]

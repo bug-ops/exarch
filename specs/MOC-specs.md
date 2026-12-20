@@ -6,7 +6,7 @@ tags:
   - moc
   - sdd
 created: 2026-05-20
-updated: 2026-12-06
+updated: 2026-12-20
 status: moc
 ---
 
@@ -43,7 +43,11 @@ status: moc
 | 025 | [[025-cli-landlock-sandbox/spec\|CLI Landlock Sandbox]] | tasks | implemented (#1025, 0.11.0; Linux only, opt-in `--sandbox`, `Enforced` from ABI v3, `SandboxNotEnforced`; Linux backend first runs on CI; synced for the #1255 batch: #1259 typed preflight, `rule_path` and optional errno) | [[025-cli-landlock-sandbox/tasks\|6 done]] |
 | 026 | [[026-mark-of-the-web-propagation/spec\|Download-Origin Mark Propagation]] | specify | implemented (#1026; opt-in `MarkPropagation`, macOS verified, Windows runs on CI only; `MarkState` tokens, #1158; no-stream volume, #1150; last synced for #1165, `mark_incomplete` JSON warning #1165; synced through #1372: #1308 deferred mode under `Normalize` (FR-007)) | n/a (specify-only) |
 | 027 | [[027-zip-parallel-compression/spec\|ZIP Parallel Compression]] | tasks | implemented (#1027, 0.11.0; byte identity across thread counts, sorted walk and source mtime, `create --threads`; synced for the #1255 batch: #1263 mtime clamp) | [[027-zip-parallel-compression/tasks\|6 done]] |
+| 028 | [[028-sevenz-deflate-admission-mismatch/spec\|7z Admission Set Equals Decodable Set]] | specify | implemented (#1091, PR #1114; Deflate refused at admission, see [[002-format-handlers/spec]] FR-073; the error does not name the method) | n/a (specify-only, historical) |
+| 029 | [[029-release-profile-test-timeout/spec\|Release-Profile Test Job Timeout]] | specify | implemented (#1156, PR #1170; cheaper codegen for `test-release`, 30 minute timeout) | n/a (specify-only, historical) |
 | 030 | [[030-duplicate-entry-repeated-paths/spec\|Opt-in Refusal of Repeated Archive Paths]] | tasks | implemented (#1201, 0.11.0; opt-in `RepeatedPaths::Refuse`, default unchanged, fail-closed maker; synced for the #1255 batch: #1258 list agrees with extract and verify) | [[030-duplicate-entry-repeated-paths/tasks\|7 done]] |
+| 031 | [[031-sevenz-unix-mode-restore/spec\|7z Unix Mode Restore]] | specify | implemented (#1296; merged into [[002-format-handlers/spec]] FR-078) | n/a (specify-only, historical) |
+| 032 | [[032-lean4-conformance-oracle/spec\|Lean 4 Conformance Oracle]] | plan | draft (#1442) | n/a (no tasks file) |
 
 
 ## Completed Specs

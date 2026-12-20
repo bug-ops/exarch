@@ -15,7 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Core: an entry that selection or the extension allowlist leaves out is refused when the place it would land lies below a file or dangling symlink; under `--strip-components` and `--flatten` only landings are judged, not the parent directories the rewrite removes (#1439, #1457).
 - Core: a symlink entry below a symlink is refused as `SymlinkParent`, not `SymlinkEscape` (#1445, #1457).
 - Core: entry patterns with leading or trailing Unicode whitespace or control characters are refused (#1440, #1457).
-- Core: a link whose target runs through a loop, a file or an unresolvable name is `SecurityViolation`/`LINK_TARGET` (new `Violation::LinkTargetUnresolvable`), not `SymlinkEscape`; `verify` reports it as HIGH, not CRITICAL (#1453, #PR).
+- Core: a class cut off right after `-` (`[c-`) is `UnterminatedClass`, not `InvalidClassRange` (#1441, #1457).
+- Core: a link whose target runs through a symlink loop or cannot be resolved is `SecurityViolation`/`LINK_TARGET` (new `Violation::LinkTargetUnresolvable`), not `SymlinkEscape`; `verify` reports it as HIGH, not CRITICAL (#1453, #PR).
+- Core: archive creation fails closed on a source tree deeper than the process descriptor limit (about 250 levels at the macOS default) (#1423, #PR).
 - Core: an over-long link target is `IoError`/`InvalidFilename` in `list` and in ZIP and 7z extraction; `Malformation::LinkTargetTooLong` and `Violation::LinkTargetTooLarge` are removed (#1450, #PR).
 - Core: a hardlink to the destination root is `InvalidArchive`/`LINK_TARGET` in `extract`, as in `verify` (#1452, #PR).
 - Core: `OccupiedPath` has a new `role` field (`ConflictRole`) telling a conflict at the landing from one at a parent (#1456, #PR).
@@ -32,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Core: 7z `max_decoder_memory` also covers the parsed header and charges a header dictionary only up to the size it decodes; `sevenz-rust2` 0.28 (#1427, #1457).
 - Core: on Linux, `expand` extraction of a sparse TAR entry checks for cancellation about every 8 MiB, as other entry copies do, instead of every 64 KiB (#1431, #1457).
 - CI: Dependabot no longer proposes `windows-sys` 0.62+ through the `/fuzz` update entry (#1418).
-- Core: archive creation walks sources with `walkdir` 3 through parent descriptors on Unix; a tree deeper than the descriptor limit fails closed; the symlink loop error text changes (#1423, #PR).
+- Core: archive creation walks sources with `walkdir` 3 through parent descriptors on Unix; the symlink loop error text changes (#1423, #PR).
 - CI: Dependabot no longer ignores `walkdir` 3 (#1423, #PR).
 
 ### Fixed

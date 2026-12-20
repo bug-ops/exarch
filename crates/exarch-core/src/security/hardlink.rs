@@ -19,11 +19,12 @@ use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::ModelRoot;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
+use crate::security::fs_view::relative_below;
 #[cfg(any(test, feature = "testing"))]
 use crate::types::DestDir;
+#[cfg(any(test, feature = "testing"))]
 use crate::types::SafePath;
 use crate::types::dest_dir::ProbePath;
-use crate::types::safe_path::ParentCheck;
 use crate::types::safe_symlink::check_target_components;
 use crate::types::safe_symlink::has_root_or_prefix;
 
@@ -73,6 +74,13 @@ pub(crate) fn require_target_present(
         .into());
     }
     Ok(())
+}
+
+/// A hardlink target that passed its checks and is not tracked yet.
+#[derive(Debug)]
+pub(crate) struct CheckedHardlink {
+    resolved: PathBuf,
+    target: HardlinkTarget,
 }
 
 /// A hardlink target that passed `HardlinkTracker` validation.
@@ -249,18 +257,46 @@ impl HardlinkTracker {
         dest: &DestDir,
         config: &SecurityConfig,
     ) -> Result<HardlinkTarget> {
-        self.validate_hardlink_in(link_path, target, dest, config, &HostFs)
+        self.validate_hardlink_in(link_path.as_path(), target, dest, config, &HostFs)
     }
 
     /// Validates against `view` instead of the real filesystem.
-    pub(crate) fn validate_hardlink_in<V: FsView, P: ParentCheck>(
+    pub(crate) fn validate_hardlink_in<V: FsView>(
         &mut self,
-        link_path: &SafePath<P>,
+        link_path: &Path,
         target: &Path,
         root: &V::Root,
         config: &SecurityConfig,
         view: &V,
     ) -> Result<HardlinkTarget> {
+        let checked = Self::check_target_in(link_path, target, root, config, view)?;
+        Ok(self.record(checked, link_path))
+    }
+
+    /// Tracks a checked target for the link at `link_path`, whose parents were
+    /// vetted.
+    pub(crate) fn record(&mut self, checked: CheckedHardlink, link_path: &Path) -> HardlinkTarget {
+        // H-PERF-6: use entry API
+        self.seen_targets
+            .entry(checked.resolved)
+            .or_insert_with(|| link_path.to_path_buf());
+        checked.target
+    }
+
+    /// Checks the target of a hardlink at `link_path` without vetting the
+    /// link's own parents, so every front end reports the target's refusal
+    /// first, and without tracking it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the target.
+    pub(crate) fn check_target_in<V: FsView>(
+        link_path: &Path,
+        target: &Path,
+        root: &V::Root,
+        config: &SecurityConfig,
+        view: &V,
+    ) -> Result<CheckedHardlink> {
         require_hardlinks_allowed(config)?;
 
         // Reject empty targets: they do not point anywhere.
@@ -283,12 +319,12 @@ impl HardlinkTracker {
         // C:\ or \\server\share
         if has_root_or_prefix(target) {
             return Err(ArchiveError::HardlinkEscape {
-                path: link_path.as_path().to_path_buf(),
+                path: link_path.to_path_buf(),
             });
         }
 
         let site = LinkSite {
-            link: link_path.as_path(),
+            link: link_path,
             kind: LinkKind::Hardlink,
         };
         check_target_components(target, site, view.path_model(), config)?;
@@ -300,7 +336,7 @@ impl HardlinkTracker {
         // existing check)
         if target.is_absolute() {
             return Err(ArchiveError::HardlinkEscape {
-                path: link_path.as_path().to_path_buf(),
+                path: link_path.to_path_buf(),
             });
         }
 
@@ -313,19 +349,23 @@ impl HardlinkTracker {
         // normalization would pass (two-hop chain bypass,
         // GHSA-83g3-92jg-28cx variant — #116).
         let resolved = view
-            .resolve_link_target(link_path.as_path(), target, LinkBase::Destination, root)
-            .map_err(|refusal| refusal.into_link_error(link_path.as_path(), LinkKind::Hardlink))?;
+            .resolve_link_target(link_path, target, LinkBase::Destination, root)
+            .map_err(|refusal| refusal.into_link_error(link_path, LinkKind::Hardlink))?;
 
         // The literal target passed above; the location it resolves to may run
         // through a symlink already on disk, so it is checked too.
         config.check_landing(&resolved, root.as_path(), Landing::Link(site))?;
+        if relative_below(&resolved, root.as_path()).is_some_and(Path::is_empty) {
+            return Err(Malformation::HardlinkTargetDirectory {
+                target: target.to_path_buf(),
+            }
+            .into());
+        }
 
-        // Track this hardlink target (H-PERF-6: use entry API)
-        self.seen_targets
-            .entry(resolved)
-            .or_insert_with(|| link_path.as_path().to_path_buf());
-
-        Ok(HardlinkTarget(target.to_path_buf()))
+        Ok(CheckedHardlink {
+            resolved,
+            target: HardlinkTarget(target.to_path_buf()),
+        })
     }
 
     /// Validates a hardlink target against the final tree: the escape checks
@@ -342,15 +382,16 @@ impl HardlinkTracker {
     /// Returns the validation error, [`Malformation::HardlinkTargetAbsent`]
     /// when nothing lands at the target, or
     /// [`Malformation::HardlinkTargetDirectory`] when a directory does.
-    pub(crate) fn check_hardlink_target<P: ParentCheck>(
+    pub(crate) fn check_hardlink_target(
         &mut self,
-        link_path: &SafePath<P>,
+        link_path: &Path,
         target: &Path,
         root: &VirtualRoot,
         config: &SecurityConfig,
         tree: &VirtualTree,
     ) -> Result<()> {
-        self.validate_hardlink_in(link_path, target, root, config, tree)?;
+        let checked = Self::check_target_in(link_path, target, root, config, tree)?;
+        self.record(checked, link_path);
         require_target_present(target, root, tree)
     }
 
@@ -819,7 +860,7 @@ mod tests {
         config.allowed.hardlinks = crate::Admit::Allow;
         let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
         HardlinkTracker::new().validate_hardlink_in(
-            &link,
+            link.as_path(),
             Path::new("target"),
             &dest,
             &config,

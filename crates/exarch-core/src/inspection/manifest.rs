@@ -238,6 +238,11 @@ impl ArchiveManifest {
         }
     }
 
+    /// The entry at `position`, once listing added it.
+    pub(crate) fn entry_at(&self, position: EntryPosition) -> Option<&ArchiveEntry> {
+        self.entries.get(position.0)
+    }
+
     /// Returns all entries in the archive (files, dirs, symlinks, hardlinks).
     #[must_use]
     pub fn entries(&self) -> &[ArchiveEntry] {

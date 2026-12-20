@@ -345,7 +345,7 @@ fn sevenz_policy_and_target_errors_win_over_the_file_count() {
     assert!(names_in(out.path()).is_empty());
 
     let cases = [
-        (vec![b'a'; 70_000], "symlink target too large"),
+        (vec![b'a'; 70_000], "file name too long"),
         (Vec::new(), "symlink target is empty"),
     ];
     for (target, expect) in cases {

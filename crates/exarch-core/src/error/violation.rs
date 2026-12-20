@@ -342,13 +342,6 @@ pub enum Violation {
         /// The component.
         component: Box<str>,
     },
-    /// A symlink target stored as entry data is above the host limit.
-    LinkTargetTooLarge {
-        /// Size of the stored target in bytes.
-        size: u64,
-        /// The limit in bytes.
-        max: u64,
-    },
     /// A link entry has no target.
     LinkTargetMissing(LinkKind),
     /// A link target was not read, so it cannot be validated.
@@ -549,7 +542,6 @@ impl Violation {
             | Self::StreamSeparator { .. }
             | Self::LinkTargetEmpty(_)
             | Self::LinkTargetNul(_)
-            | Self::LinkTargetTooLarge { .. }
             | Self::LinkTargetMissing(_)
             | Self::LinkTargetUnread(_)
             | Self::LinkTargetUnreadable(_)
@@ -599,7 +591,6 @@ impl Violation {
             Self::LinkTargetEmpty(_)
             | Self::LinkTargetNul(_)
             | Self::LinkTargetBannedComponent { .. }
-            | Self::LinkTargetTooLarge { .. }
             | Self::LinkTargetMissing(_)
             | Self::LinkTargetUnread(_)
             | Self::LinkTargetUnreadable(_)
@@ -712,9 +703,6 @@ impl fmt::Display for Violation {
             Self::LinkTargetNul(kind) => write!(f, "{kind} target contains null bytes"),
             Self::LinkTargetBannedComponent { kind, component } => {
                 write!(f, "{kind} target contains banned component: {component}")
-            }
-            Self::LinkTargetTooLarge { size, max } => {
-                write!(f, "symlink target too large: {size} bytes (max {max})")
             }
             Self::LinkTargetMissing(kind) => write!(f, "{kind} target is missing"),
             Self::LinkTargetUnread(kind) => {
@@ -908,11 +896,6 @@ mod tests {
                 },
                 C::LinkTarget,
                 Some(PolicySetting::BannedComponents),
-            ),
-            (
-                Violation::LinkTargetTooLarge { size: 2, max: 1 },
-                C::LinkTarget,
-                None,
             ),
             (Violation::LinkTargetMissing(link), C::LinkTarget, None),
             (Violation::LinkTargetUnread(link), C::LinkTarget, None),
@@ -1120,7 +1103,7 @@ mod tests {
     /// The text of each `one_of_each` row, in order; byte-identical to the
     /// pre-typing messages (verified by the security audit), and callers match
     /// on them, so a wording change must be a deliberate edit here.
-    const EXPECTED_TEXT: [&str; 50] = [
+    const EXPECTED_TEXT: [&str; 49] = [
         "empty path not allowed",
         "path contains null bytes: p",
         "path contains null bytes - potential security issue",
@@ -1136,7 +1119,6 @@ mod tests {
         "symlink target is empty",
         "symlink target contains null bytes",
         "symlink target contains banned component: c",
-        "symlink target too large: 2 bytes (max 1)",
         "symlink target is missing",
         "symlink target was not read, so it cannot be validated",
         "symlink target could not be read, so it cannot be validated",

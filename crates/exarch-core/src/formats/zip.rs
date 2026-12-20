@@ -112,6 +112,7 @@
 //! // ... extract with config
 //! ```
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::io::Seek;
@@ -163,6 +164,7 @@ use crate::inspection::integrity::Slot;
 use crate::security::admitted::EntrySize;
 use crate::security::fs_view::LinkKind;
 use crate::security::validator::EntryPath;
+use crate::security::validator::Lazily;
 use crate::security::validator::NodeKind;
 use crate::security::validator::require_non_empty_name;
 use crate::security::zipbomb::DeclaredCompressedBudget;
@@ -980,11 +982,16 @@ impl<R: Read + Seek> ZipArchive<R> {
                 target.directory(&safe_path, &mut ctx.tally)?;
             }
         } else if entry_kind == ZipEntryKind::Symlink {
-            let link_target = ZipEntryAdapter::read_symlink_target(&mut zip_file, faults)?;
+            let admitted = target.validate_symlink(
+                &path,
+                Lazily(|| {
+                    ZipEntryAdapter::read_symlink_target(&mut zip_file, faults).map(Cow::Owned)
+                }),
+                size,
+                &mut ctx.tally,
+            )?;
             drop(zip_file);
-            if let Admission::Admit(safe_symlink) =
-                target.validate_symlink(&path, &link_target, size, &mut ctx.tally)?
-            {
+            if let Admission::Admit(safe_symlink) = admitted {
                 target.symlink(&safe_symlink, &mut ctx.tally)?;
             }
         } else {
@@ -1415,7 +1422,7 @@ impl ZipEntryAdapter {
         // Reading past the declared size reaches the entry's end, so the CRC or
         // the AES authentication code is checked even for a full-length target.
         if target_bytes.len() as u64 > size {
-            return Err(common::symlink_target_too_large(target_bytes.len() as u64));
+            return Err(common::stored_target_too_long());
         }
 
         common::symlink_target_from_bytes(&target_bytes)
@@ -2560,9 +2567,8 @@ mod tests {
                 .unwrap_err();
             assert_matches!(
                 err,
-                ArchiveError::SecurityViolation { ref kind }
-                    if kind.to_string().contains("symlink target too large"),
-                "expected SecurityViolation(symlink target too large), got: {err:?}"
+                ArchiveError::Io(ref error) if error.kind() == std::io::ErrorKind::InvalidFilename,
+                "expected the name-too-long refusal, got: {err:?}"
             );
         }
     }

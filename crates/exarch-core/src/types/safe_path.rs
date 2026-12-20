@@ -18,8 +18,6 @@ use crate::security::fs_view::PathModel;
 use crate::security::fs_view::blocked_parent_error;
 use crate::security::fs_view::first_blocking_ancestor;
 use crate::security::fs_view::paths_start_with;
-use crate::selection::EntrySelection;
-use crate::selection::PathRewrite;
 use crate::selection::Rewritten;
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -246,28 +244,23 @@ impl<P: ParentCheck> SafePath<P> {
         Self::validate_with_context_in(path, dest, config, ctx, &HostFs)
     }
 
-    /// Validates an entry's own name under `selection`.
+    /// Checks an entry's own name, as the archive spells it, without vetting
+    /// its parents.
     ///
     /// Where the selection rewrites names, only the name itself is judged: the
     /// parents it names are not where anything lands, and the rewritten name
-    /// is validated in full by [`Self::validate_rewritten_in`].
+    /// is checked by [`Self::rewritten_name`]. Whoever admits the entry vets
+    /// the landing with [`Unvetted::vet_in`].
     ///
     /// # Errors
     ///
     /// Returns the validation error of the name.
-    pub(crate) fn validate_original_in<V: FsView>(
-        path: &Path,
-        selection: &EntrySelection,
-        root: &V::Root,
+    pub(crate) fn original_name<'a>(
+        path: &'a Path,
         config: &SecurityConfig,
-        ctx: &ValidationContext<'_, V, P>,
-        view: &V,
-    ) -> Result<Self> {
-        if selection.rewrite() == PathRewrite::Keep {
-            return Self::validate_with_context_in(path, root, config, ctx, view);
-        }
-        let name = Self::checked_name(path, config, view.path_model())?;
-        Ok(Self::new_unchecked(name.into_owned()))
+        model: PathModel,
+    ) -> Result<Unvetted<'a, P>> {
+        Unvetted::of(path, config, model)
     }
 
     /// The checks a name must pass wherever it would land, returning it
@@ -382,110 +375,24 @@ impl<P: ParentCheck> SafePath<P> {
         ctx: &ValidationContext<'_, V, P>,
         view: &V,
     ) -> Result<Self> {
-        let dest = root.as_path();
-        let final_path = Self::checked_name(path, config, view.path_model())?;
-        if final_path.is_empty() {
-            return Ok(Self::new_unchecked(PathBuf::new()));
-        }
-
-        // Verify resolved path stays within destination
-        let resolved = dest.join(final_path.as_ref());
-
-        // The root is already canonical, so a direct child needs no parent
-        // probe; a walker-backed target vets the parent at write time instead.
-        if let Some(parent) = resolved
-            .parent()
-            .filter(|parent| *parent != dest && matches!(P::VETTING, ParentVetting::Validator))
-        {
-            match view.canonicalize(parent, root) {
-                Ok(Containment::Within(canonical)) => {
-                    config.check_landing(&canonical, dest, Landing::Entry(path))?;
-                }
-                Ok(Containment::Escapes) => {
-                    return Err(escape_refusal(view, root, &final_path, path));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(
-                        blocked_parent_error(view, root, &final_path).unwrap_or_else(|| {
-                            ArchiveError::Io(std::io::Error::new(
-                                e.kind(),
-                                crate::IoContext::new(
-                                    "failed to canonicalize parent",
-                                    e.to_string(),
-                                ),
-                            ))
-                        }),
-                    );
-                }
-            }
-        }
-
-        // Full path canonicalization: skip when symlinks are impossible
-        if ctx.needs_full_canonicalize() {
-            let target = canonical_target(dest, &final_path, &resolved);
-            match view.canonicalize(&target, root) {
-                Ok(Containment::Within(_)) => {}
-                Ok(Containment::Escapes)
-                    if ctx.leaf_symlink() == LeafSymlink::Defer
-                        && leaf_symlink_in_vetted_parent(view, root, &resolved) => {}
-                Ok(Containment::Escapes) => {
-                    return Err(escape_refusal(view, root, &final_path, path));
-                }
-                // A leaf symlink that cannot be followed is an occupant like
-                // any other: nothing is ever written through it.
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::NotFound
-                        || (is_following_verdict(&e)
-                            && leaf_symlink_in_vetted_parent(view, root, &target))
-                        || defers_to_walker::<P>(&e)
-                        || parent_left_to_walker::<P, _>(view, root, &final_path) =>
-                {
-                    if !paths_start_with(&resolved, dest) {
-                        return Err(ArchiveError::PathTraversal {
-                            path: path.to_path_buf(),
-                        });
-                    }
-                }
-                Err(e) => {
-                    return Err(
-                        blocked_parent_error(view, root, &final_path).unwrap_or_else(|| {
-                            ArchiveError::Io(std::io::Error::new(
-                                e.kind(),
-                                crate::IoContext::new("failed to canonicalize path", e.to_string()),
-                            ))
-                        }),
-                    );
-                }
-            }
-        } else {
-            // Symlinks impossible -- prefix check is still mandatory
-            if !paths_start_with(&resolved, dest) {
-                return Err(ArchiveError::PathTraversal {
-                    path: path.to_path_buf(),
-                });
-            }
-        }
-
-        Ok(Self::new_unchecked(final_path.into_owned()))
+        Unvetted::of(path, config, view.path_model())?.vet_in(root, config, ctx, view)
     }
 
-    /// Validates a path a selection rewrite produced as a landing.
+    /// Checks a path a selection rewrite produced as a landing, without
+    /// vetting its parents.
     ///
-    /// The one way a [`Rewritten`] becomes a `SafePath`, with every check an
-    /// archive name gets.
+    /// The one way a [`Rewritten`] becomes an [`Unvetted`] landing, with every
+    /// name check an archive name gets.
     ///
     /// # Errors
     ///
     /// Returns the validation error of the rewritten name.
-    pub(crate) fn validate_rewritten_in<V: FsView>(
+    pub(crate) fn rewritten_name(
         rewritten: &Rewritten,
-        root: &V::Root,
         config: &SecurityConfig,
-        ctx: &ValidationContext<'_, V, P>,
-        view: &V,
-    ) -> Result<Self> {
-        Self::validate_with_context_in(rewritten.as_path(), root, config, ctx, view)
+        model: PathModel,
+    ) -> Result<Unvetted<'static, P>> {
+        Unvetted::of(rewritten.as_path(), config, model).map(Unvetted::into_owned)
     }
 
     /// The result of this module's own validation; no other module builds a
@@ -506,6 +413,148 @@ impl<P: ParentCheck> SafePath<P> {
     #[must_use]
     pub fn into_path_buf(self) -> PathBuf {
         self.0
+    }
+}
+
+/// An entry name that passed the name checks and the selection, whose parents
+/// are not vetted yet.
+///
+/// A link entry checks its target between the two steps, so every front end
+/// reports the same first refusal for it. [`Self::vet_in`] is the only way to
+/// a [`SafePath`] from here.
+#[derive(Debug)]
+pub(crate) struct Unvetted<'a, P: ParentCheck> {
+    /// The name as the archive spells it, for refusals that quote it.
+    raw: Cow<'a, Path>,
+    /// The name normalized; the archive root is the empty path.
+    name: Cow<'a, Path>,
+    parent: PhantomData<fn() -> P>,
+}
+
+impl<'a, P: ParentCheck> Unvetted<'a, P> {
+    fn of(path: &'a Path, config: &SecurityConfig, model: PathModel) -> Result<Self> {
+        Ok(Self {
+            raw: Cow::Borrowed(path),
+            name: SafePath::<P>::checked_name(path, config, model)?,
+            parent: PhantomData,
+        })
+    }
+
+    /// The normalized name.
+    pub(crate) fn as_path(&self) -> &Path {
+        &self.name
+    }
+
+    /// Detaches the name from the archive's path.
+    pub(crate) fn into_owned(self) -> Unvetted<'static, P> {
+        Unvetted {
+            raw: Cow::Owned(self.raw.into_owned()),
+            name: Cow::Owned(self.name.into_owned()),
+            parent: PhantomData,
+        }
+    }
+
+    /// Vets the parents of the landing the way `P` asks, leaving the name
+    /// available to the caller's error mapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of a parent that blocks the entry or leaves the
+    /// destination.
+    pub(crate) fn vet_in<V: FsView>(
+        &self,
+        root: &V::Root,
+        config: &SecurityConfig,
+        ctx: &ValidationContext<'_, V, P>,
+        view: &V,
+    ) -> Result<SafePath<P>> {
+        let dest = root.as_path();
+        let path: &Path = &self.raw;
+        let final_path: &Path = &self.name;
+        if final_path.is_empty() {
+            return Ok(SafePath::new_unchecked(PathBuf::new()));
+        }
+
+        // Verify resolved path stays within destination
+        let resolved = dest.join(final_path);
+
+        // The root is already canonical, so a direct child needs no parent
+        // probe; a walker-backed target vets the parent at write time instead.
+        if let Some(parent) = resolved
+            .parent()
+            .filter(|parent| *parent != dest && matches!(P::VETTING, ParentVetting::Validator))
+        {
+            match view.canonicalize(parent, root) {
+                Ok(Containment::Within(canonical)) => {
+                    config.check_landing(&canonical, dest, Landing::Entry(path))?;
+                }
+                Ok(Containment::Escapes) => {
+                    return Err(escape_refusal(view, root, final_path, path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(blocked_parent_error(view, root, final_path).unwrap_or_else(
+                        || {
+                            ArchiveError::Io(std::io::Error::new(
+                                e.kind(),
+                                crate::IoContext::new(
+                                    "failed to canonicalize parent",
+                                    e.to_string(),
+                                ),
+                            ))
+                        },
+                    ));
+                }
+            }
+        }
+
+        // Full path canonicalization: skip when symlinks are impossible
+        if ctx.needs_full_canonicalize() {
+            let target = canonical_target(dest, final_path, &resolved);
+            match view.canonicalize(&target, root) {
+                Ok(Containment::Within(_)) => {}
+                Ok(Containment::Escapes)
+                    if ctx.leaf_symlink() == LeafSymlink::Defer
+                        && leaf_symlink_in_vetted_parent(view, root, &resolved) => {}
+                Ok(Containment::Escapes) => {
+                    return Err(escape_refusal(view, root, final_path, path));
+                }
+                // A leaf symlink that cannot be followed is an occupant like
+                // any other: nothing is ever written through it.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || (is_following_verdict(&e)
+                            && leaf_symlink_in_vetted_parent(view, root, &target))
+                        || defers_to_walker::<P>(&e)
+                        || parent_left_to_walker::<P, _>(view, root, final_path) =>
+                {
+                    if !paths_start_with(&resolved, dest) {
+                        return Err(ArchiveError::PathTraversal {
+                            path: path.to_path_buf(),
+                        });
+                    }
+                }
+                Err(e) => {
+                    return Err(blocked_parent_error(view, root, final_path).unwrap_or_else(
+                        || {
+                            ArchiveError::Io(std::io::Error::new(
+                                e.kind(),
+                                crate::IoContext::new("failed to canonicalize path", e.to_string()),
+                            ))
+                        },
+                    ));
+                }
+            }
+        } else {
+            // Symlinks impossible -- prefix check is still mandatory
+            if !paths_start_with(&resolved, dest) {
+                return Err(ArchiveError::PathTraversal {
+                    path: path.to_path_buf(),
+                });
+            }
+        }
+
+        Ok(SafePath::new_unchecked(final_path.to_path_buf()))
     }
 }
 

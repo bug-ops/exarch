@@ -5,6 +5,7 @@
 //! extraction target (the host directory, a sink, a listing) drives it and
 //! receives one proof token per entry kind from [`crate::security::admitted`].
 
+use std::borrow::Cow;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -43,18 +44,18 @@ use crate::selection::SelectionRun;
 use crate::types::SafePath;
 use crate::types::SafeSymlink;
 use crate::types::safe_path::ParentCheck;
+use crate::types::safe_path::Unvetted;
 use crate::types::safe_symlink::require_symlinks_allowed;
 
 /// Refuses an entry name `view`'s path model cannot hold, so `extract` agrees
 /// with `list` and `verify` on an overlong path.
-fn check_name_limits<V: FsView, P: ParentCheck>(
+fn check_name_limits<V: FsView>(
     view: &V,
-    path: &SafePath<P>,
+    path: &Path,
     regular_file: bool,
     config: &SecurityConfig,
 ) -> Result<()> {
-    check_entry_name_limits(view.path_model(), path.as_path(), regular_file, config)
-        .map_err(ArchiveError::Io)
+    check_entry_name_limits(view.path_model(), path, regular_file, config).map_err(ArchiveError::Io)
 }
 
 /// The refusal of a directory entry over a symlink that existed before the run
@@ -147,6 +148,14 @@ impl<'a> EntryPath<&'a Path> {
 }
 
 impl<P> EntryPath<P> {
+    /// Applies the fallible `f` to the path, keeping the variant.
+    pub(crate) fn try_map<U>(self, f: impl FnOnce(P) -> Result<U>) -> Result<EntryPath<U>> {
+        match self {
+            Self::Root(path) => f(path).map(EntryPath::Root),
+            Self::Child(path) => f(path).map(EntryPath::Child),
+        }
+    }
+
     /// Whether this is the root; for tests and callers that only need to know
     /// that, not to act on the path.
     pub(crate) const fn is_root(&self) -> bool {
@@ -188,6 +197,33 @@ pub(crate) fn require_non_empty_name(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Where the target of a symlink entry comes from: text at hand, or a read
+/// that runs only once the entry is admitted, so an entry the selection leaves
+/// out never reads (and never refuses on) its target.
+pub(crate) trait LinkTargetSource<'t> {
+    /// Produces the target.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of reading the stored target.
+    fn read(self) -> Result<Cow<'t, Path>>;
+}
+
+impl<'t> LinkTargetSource<'t> for &'t Path {
+    fn read(self) -> Result<Cow<'t, Path>> {
+        Ok(Cow::Borrowed(self))
+    }
+}
+
+/// A [`LinkTargetSource`] that reads its target on demand.
+pub(crate) struct Lazily<F>(pub(crate) F);
+
+impl<'t, F: FnOnce() -> Result<Cow<'t, Path>>> LinkTargetSource<'t> for Lazily<F> {
+    fn read(self) -> Result<Cow<'t, Path>> {
+        (self.0)()
+    }
+}
+
 /// What the entry gate decides about an entry before any quota is charged:
 /// extract it, or leave it out for a stated reason.
 ///
@@ -221,9 +257,9 @@ impl<T> Gated<T> {
 }
 
 /// Applies the entry selection to a name that passed path validation: patterns
-/// first, then the rewrite, and validates a rewritten name again as a landing.
+/// first, then the rewrite, and checks a rewritten name again as a landing.
 ///
-/// This is the one place a rewritten name becomes a [`SafePath`]; `extract`,
+/// This is the one place a rewritten name becomes a landing; `extract`,
 /// `list`, `verify` and every sink reach it, so they agree on every landing.
 /// `hits` records which include patterns matched, for the end-of-scan check.
 ///
@@ -231,15 +267,14 @@ impl<T> Gated<T> {
 ///
 /// Returns the validation error of the rewritten name, or the refusal a
 /// rewrite raises.
-pub(crate) fn route_validated<V: FsView, P: ParentCheck>(
+pub(crate) fn route_validated<'a, V: FsView, P: ParentCheck>(
     run: SelectionRun<'_>,
-    original: SafePath<P>,
+    original: Unvetted<'a, P>,
     shape: EntryShape,
     root: &V::Root,
     config: &SecurityConfig,
-    ctx: &ValidationContext<'_, V, P>,
     view: &V,
-) -> Result<Gated<SafePath<P>>> {
+) -> Result<Gated<Unvetted<'a, P>>> {
     if run.selection.is_default() {
         return Ok(Gated::Admit(original));
     }
@@ -252,7 +287,7 @@ pub(crate) fn route_validated<V: FsView, P: ParentCheck>(
         }
         Decision::Extract(Placement::Unchanged) => Ok(Gated::Admit(original)),
         Decision::Extract(Placement::Rewritten(rewritten)) => {
-            SafePath::validate_rewritten_in(&rewritten, root, config, ctx, view).map(Gated::Admit)
+            SafePath::<P>::rewritten_name(&rewritten, config, view.path_model()).map(Gated::Admit)
         }
     }
 }
@@ -359,7 +394,6 @@ impl<'a> ValidatorCore<'a> {
             self.charge_skipped()?;
             return Ok(Gated::Skip(SkipKind::ExtensionNotAllowed));
         }
-        check_name_limits(view, &safe_path, true, self.config)?;
         self.claims
             .claim(&self.config.selection, safe_path.as_path());
         Ok(Gated::Admit(PendingFile::new(safe_path, size, mode)))
@@ -387,7 +421,6 @@ impl<'a> ValidatorCore<'a> {
             Gated::Admit(entry) => entry.into_inner(),
             Gated::Skip(kind) => return Ok(Gated::Skip(kind)),
         };
-        check_name_limits(view, &safe_path, false, self.config)?;
         size.check_ratio(self.config)?;
         Ok(Gated::Admit(safe_path))
     }
@@ -397,25 +430,30 @@ impl<'a> ValidatorCore<'a> {
     ///
     /// The target text is never rewritten: it is validated at the rewritten
     /// landing as the archive recorded it.
-    pub(crate) fn validate_symlink_in<V: FsView, P: ParentCheck>(
+    pub(crate) fn validate_symlink_in<'t, V: FsView, P: ParentCheck>(
         &mut self,
         path: &Path,
-        target: &Path,
+        target: impl LinkTargetSource<'t>,
         size: EntrySize,
         root: &V::Root,
         view: &V,
         ctx: &ValidationContext<'_, V, P>,
     ) -> Result<Gated<ValidatedSymlink<P>>> {
         let shape = EntryShape::Link(LinkKind::Symlink);
-        let safe_path = match self.route_entry_in(path, shape, root, view, ctx)? {
+        let link = match self.route_unvetted_in(path, shape, root, view)? {
             Gated::Admit(entry) => entry.into_inner(),
             Gated::Skip(kind) => return Ok(Gated::Skip(kind)),
         };
-        check_name_limits(view, &safe_path, false, self.config)?;
         size.check_ratio(self.config)?;
         require_symlinks_allowed(self.config)?;
         self.reserve_symlink(size.uncompressed().0)?;
-        let symlink = SafeSymlink::validate_in(&safe_path, target, root, self.config, view)?;
+        let target = target.read()?;
+        let symlink = SafeSymlink::check_in(link, &target, root, self.config, view)?.vet_in(
+            root,
+            self.config,
+            ctx,
+            view,
+        )?;
         self.symlink_seen = true;
         Ok(Gated::Admit(ValidatedSymlink { symlink }))
     }
@@ -433,14 +471,12 @@ impl<'a> ValidatorCore<'a> {
         size: EntrySize,
         root: &V::Root,
         view: &V,
-        ctx: &ValidationContext<'_, V, P>,
     ) -> Result<Gated<ValidatedHardlink<P>>> {
         let shape = EntryShape::Link(LinkKind::Hardlink);
-        let safe_path = match self.route_entry_in(path, shape, root, view, ctx)? {
+        let link = match self.route_unvetted_in(path, shape, root, view)? {
             Gated::Admit(entry) => entry.into_inner(),
             Gated::Skip(kind) => return Ok(Gated::Skip(kind)),
         };
-        check_name_limits(view, &safe_path, false, self.config)?;
         size.check_ratio(self.config)?;
         require_hardlinks_allowed(self.config)?;
         let target = self.config.selection.mapped_link_target(
@@ -450,26 +486,23 @@ impl<'a> ValidatorCore<'a> {
         )?;
         let counted = self.quota_tracker.reserve_count(self.config)?;
 
-        let target = self.hardlink_tracker.validate_hardlink_in(
-            &safe_path,
-            &target,
-            root,
-            self.config,
-            view,
-        )?;
+        let checked =
+            HardlinkTracker::check_target_in(link.as_path(), &target, root, self.config, view)?;
+        let target = self.hardlink_tracker.record(checked, link.as_path());
 
         Ok(Gated::Admit(ValidatedHardlink {
-            link: safe_path,
+            link: link.into_owned(),
             target,
             counted,
         }))
     }
 
-    /// Validates an entry's path as the archive names it, then applies the
-    /// selection: the entry is skipped, or admitted at its landing.
+    /// Validates an entry's path as the archive names it, applies the
+    /// selection, then vets the parents of the landing: the entry is skipped,
+    /// or admitted at its landing.
     ///
     /// The landing is the validated path itself, or, when the selection
-    /// rewrites paths, the rewritten path validated again.
+    /// rewrites paths, the rewritten path checked again.
     ///
     /// Every entry counts once against `max_file_count`: a skipped entry and
     /// an admitted directory are charged here, files and links by their own
@@ -488,20 +521,60 @@ impl<'a> ValidatorCore<'a> {
         view: &V,
         ctx: &ValidationContext<'_, V, P>,
     ) -> Result<Gated<EntryPath<SafePath<P>>>> {
-        let original = self
-            .validate_entry_path_in(path, shape.node_kind(), root, view, ctx)?
-            .into_inner();
+        let landing = match self.route_unvetted_in(path, shape, root, view)? {
+            Gated::Admit(landing) => landing,
+            Gated::Skip(kind) => return Ok(Gated::Skip(kind)),
+        };
+        let landing = landing.try_map(|unvetted| {
+            unvetted
+                .vet_in(root, self.config, ctx, view)
+                .map_err(|error| {
+                    directory_over_existing_symlink(
+                        error,
+                        unvetted.as_path(),
+                        shape.node_kind(),
+                        root,
+                        view,
+                    )
+                })
+        })?;
+        if matches!(shape, EntryShape::Directory) {
+            self.charge_skipped()?;
+        }
+        Ok(Gated::Admit(landing))
+    }
+
+    /// [`Self::route_entry_in`] up to the vetting of the landing's parents,
+    /// which a link entry does after it checked its target.
+    ///
+    /// The landing's name lengths are checked here, before any parent is
+    /// vetted. A skipped entry is charged here; an admitted one is not.
+    ///
+    /// # Errors
+    ///
+    /// Returns the validation error of the name, or the count error of a
+    /// skipped entry.
+    pub(crate) fn route_unvetted_in<'p, V: FsView, P: ParentCheck>(
+        &mut self,
+        path: &'p Path,
+        shape: EntryShape,
+        root: &V::Root,
+        view: &V,
+    ) -> Result<Gated<EntryPath<Unvetted<'p, P>>>> {
+        let original = self.entry_name(path, shape.node_kind(), view)?.into_inner();
         let run = SelectionRun {
             selection: &self.config.selection,
             hits: Some(&self.include_hits),
         };
-        let routed = route_validated(run, original, shape, root, self.config, ctx, view)?;
-        let charged = match (&routed, shape) {
-            (Gated::Skip(_), _) | (Gated::Admit(_), EntryShape::Directory) => true,
-            (Gated::Admit(_), _) => false,
-        };
-        if charged {
-            self.charge_skipped()?;
+        let routed = route_validated(run, original, shape, root, self.config, view)?;
+        match &routed {
+            Gated::Admit(landing) => check_name_limits(
+                view,
+                landing.as_path(),
+                matches!(shape, EntryShape::File),
+                self.config,
+            )?,
+            Gated::Skip(_) => self.charge_skipped()?,
         }
         Ok(routed.map(|landing| {
             if landing.as_path().is_empty() {
@@ -512,25 +585,20 @@ impl<'a> ValidatorCore<'a> {
         }))
     }
 
-    /// Validates an entry's path, which must be a directory if it names the
+    /// Checks an entry's name, which must be a directory if it names the
     /// archive root.
-    pub(crate) fn validate_entry_path_in<V: FsView, P: ParentCheck>(
+    pub(crate) fn entry_name<'p, V: FsView, P: ParentCheck>(
         &self,
-        path: &Path,
+        path: &'p Path,
         kind: NodeKind,
-        root: &V::Root,
         view: &V,
-        ctx: &ValidationContext<'_, V, P>,
-    ) -> Result<EntryPath<SafePath<P>>> {
+    ) -> Result<EntryPath<Unvetted<'p, P>>> {
         let entry_path = EntryPath::of(path).require_directory_root(kind)?;
-        let selection = &self.config.selection;
-        let validate =
-            |path| SafePath::validate_original_in(path, selection, root, self.config, ctx, view);
+        let name = |path| SafePath::<P>::original_name(path, self.config, view.path_model());
         match entry_path {
-            EntryPath::Root(path) => validate(path).map(EntryPath::Root),
-            EntryPath::Child(path) => validate(path).map(EntryPath::Child),
+            EntryPath::Root(path) => name(path).map(EntryPath::Root),
+            EntryPath::Child(path) => name(path).map(EntryPath::Child),
         }
-        .map_err(|error| directory_over_existing_symlink(error, path, kind, root, view))
     }
 
     /// Charges an entry the extraction skips after validation, such as a
@@ -647,15 +715,13 @@ mod tests {
         }
 
         fn hardlink(&mut self, path: &str) -> Result<ValidatedHardlink> {
-            let ctx = self.core.context::<HostFs>();
             self.core
-                .validate_hardlink_in(
+                .validate_hardlink_in::<HostFs, crate::types::safe_path::Resolved>(
                     Path::new(path),
                     Path::new("target.txt"),
                     sizes(0),
                     &self.dest,
                     &HostFs,
-                    &ctx,
                 )
                 .admitted()
         }

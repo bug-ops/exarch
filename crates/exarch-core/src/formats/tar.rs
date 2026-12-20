@@ -120,8 +120,8 @@ use crate::security::validator::NodeKind;
 use crate::security::validator::check_root_entry_is_directory;
 use crate::security::validator::require_non_empty_name;
 use crate::types::EntryType;
-use crate::types::SafePath;
 use crate::types::safe_path::ParentCheck;
+use crate::types::safe_path::Unvetted;
 
 use super::common::EntryCompleteGuard;
 use super::common::open_archive;
@@ -317,7 +317,7 @@ impl<R: Read> TarArchive<R> {
 
             EntryType::Symlink {
                 target: link_target,
-            } => match target.validate_symlink(&path, link_target, entry_size, tally)? {
+            } => match target.validate_symlink(&path, link_target.as_path(), entry_size, tally)? {
                 Admission::Admit(safe_symlink) => {
                     target.symlink(&safe_symlink, tally)?;
                     Ok(EntryOutcome::Done)
@@ -523,7 +523,7 @@ enum EntryOutcome<P: ParentCheck> {
 }
 
 struct HardlinkInfo<P: ParentCheck> {
-    link_path: SafePath<P>,
+    link_path: Unvetted<'static, P>,
     target_path: HardlinkTarget,
     counted: EntryCount,
 }

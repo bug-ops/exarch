@@ -441,7 +441,8 @@ closed_enum! {
     /// the last slot is refused as `TarAmbiguity::SparseMap` or
     /// `TarAmbiguity::NonCanonicalNumber`. A PAX `size` record on a sparse
     /// entry and the PAX sparse forms (`GNU.sparse.*`, `SCHILY.realsize`,
-    /// `SUN.holesdata`) stay refused under both policies.
+    /// `SUN.holesdata`) stay refused under both policies. A map of more than
+    /// 16384 used slots is refused as `TarAmbiguity::SparseMap` under `Expand`.
     ///
     /// Under `Expand` the real size counts against `max_file_size` and
     /// `max_total_size`, and against nothing else: a TAR entry carries no

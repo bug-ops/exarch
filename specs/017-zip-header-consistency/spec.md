@@ -10,7 +10,7 @@ tags:
   - rust
   - typestate
 created: 2026-10-19
-updated: 2026-11-25
+updated: 2026-12-20
 status: implemented
 related:
   - "[[constitution]]"
@@ -151,6 +151,7 @@ THEN behavior matches today's (central-directory interpretation) with no new rej
 | FR-017 | WHEN a ZIP is opened under `Enforce`, THE SYSTEM SHALL run the entry-data checks once at open with a decode budget of 256 MiB per archive and a recheck allowance of `max_total_size` when that exceeds 256 MiB (else 256 MiB), and `--zip-consistency ignore` SHALL skip these checks and their decode (v0.8.0, #837) | must |
 | FR-018 | The suite SHALL carry regression tests for the open-time advisories of the `zip` crate, so a dependency move cannot reintroduce them: GHSA-m3j8 (many EOCD records pointing at different entries of one central directory made `ZipArchive::new` allocate memory quadratic in file size; the test checks the allocation stays bounded) and GHSA-w2w4 (an EOCD64 locator offset above the record position underflowed a subtraction and panicked, and multi-disk fields were not validated; the test checks a typed refusal, no panic); both live in `tests/zip_eocd_open.rs`, a binary of its own because the dhat allocator is process-wide (#1028) | must |
 | FR-019 | THE SYSTEM SHALL identify the ZIP entry named by `Malformation::EntryNameUnreadable`, `ZipEntryUnreadable`, `ZipEntryOpenFailed` and `ZipEntryRereadFailed` by `ZipEntryIndex` (an `Option` for `EntryNameUnreadable`, which may not know it; the public index newtype of the `zip` crate's entry map, the same one `ZipInconsistency::HeaderMismatch` carries) and never by a bare `usize` (#1306) | must |
+| FR-020 | WHEN a ZIP is opened under `Enforce`, THE SYSTEM SHALL refuse a Unicode Path (`0x7075`) extra field, in the local or the central header, whose version is not 1 (in the local header, a field with no version byte included; a central field too short to parse fails the archive open as `InvalidArchive`), whatever its CRC-32, as `ZipInconsistency::HeaderMismatch` with `ZipHeaderField::UnicodePathVersion`, naming the entry by its central directory name as written; `extract` and `list` return the error and `verify` reports a `Header Mismatch` issue. `Ignore` raises no such finding | must |
 
 ## 4. Non-Functional Requirements
 
@@ -172,7 +173,7 @@ THEN behavior matches today's (central-directory interpretation) with no new rej
 |--------|-------------|----------------|
 | `ZipConsistencyPolicy` | Two-state, `Copy` policy enum stored as `SecurityConfig::zip_consistency`; `Enforce` (default, also in `permissive()`) runs the checks, `Ignore` preserves central-directory-only behavior | `Enforce`, `Ignore`; `as_str()` is `enforce` / `ignore`; plain data |
 | `ZipInconsistency` | Typed finding carried by `ArchiveError::ZipInconsistency(ZipInconsistency)` and by verify issues | `HeaderMismatch`, `HeaderUncomparable`, `DuplicateName`, `OverlappingEntries`, `HiddenLocalHeader`, `StrayCentralRecord`, `StrayEndRecord`, `DescriptorOverrun`, `XlTypeDivergence`, `NonRegularPayload`, `StreamEndUnknown`, `UncountedCentralRecords`, `IgnoredEndRecord` (see section 11) |
-| `ZipHeaderField` | Typed name of the header field that disagreed in a `HeaderMismatch` (replaces the working name `HeaderInconsistencyKind`) | `FileName`, `UnicodePath`, `CompressionMethod`, `EncryptionFlag`, `DataDescriptorFlag`, `ModifiedTime`, `Crc32`, `CompressedSize`, `UncompressedSize` and the zip 9.4 refusals of [[002-format-handlers/spec]] FR-064 |
+| `ZipHeaderField` | Typed name of the header field that disagreed in a `HeaderMismatch` (replaces the working name `HeaderInconsistencyKind`) | `FileName`, `UnicodePath`, `UnicodePathVersion` (FR-020), `CompressionMethod`, `EncryptionFlag`, `DataDescriptorFlag`, `ModifiedTime`, `Crc32`, `CompressedSize`, `UncompressedSize` and the zip 9.4 refusals of [[002-format-handlers/spec]] FR-064 |
 | `IssueCategory` additions | `inspection::report::IssueCategory` variants for verify findings | `HeaderMismatch`, `DuplicateEntry`, `OverlappingEntries`, `HiddenEntry` (and `NameCollision`); display text follows the `=> "Title Case"` convention of `closed_enum!` |
 | `SecurityConfig::zip_consistency` | Public field holding the policy | Default `Enforce` in `SecurityConfig::default()` |
 
@@ -181,6 +182,7 @@ THEN behavior matches today's (central-directory interpretation) with no new rej
 | Scenario | Expected Behavior |
 |----------|-------------------|
 | LFH name differs from CDFH name (reproduction 1) | Enforce: `extract`/`list` return the typed error with `NameMismatch`; `verify` records an issue and continues. Ignore: unchanged behavior |
+| Unicode Path extra field with a version other than 1, in either header | Enforce: error / issue with `UnicodePathVersion` (FR-020). A central field too short to parse fails the open as `InvalidArchive` |
 | Duplicate names (reproduction 2) | Enforce: error / issue with `DuplicateName`. All policies: `verify` reports total entries = 2 |
 | Overlapping entry data ranges | Enforce: error / issue with `OverlappingEntries` |
 | Legitimate archive whose LFH mtime differs from CDFH mtime (some producers write a different timestamp in each header) | Risk of false positive under Enforce; see section 9 default decision and compatibility-corpus gate |

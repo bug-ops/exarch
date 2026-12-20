@@ -636,6 +636,57 @@ fn raw_extension(typeflag: u8, body: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn pax_keys_that_start_with_a_blank_or_tab_are_refused() {
+    for typeflag in [PAX_LOCAL, PAX_GLOBAL] {
+        for (key, value) in [
+            (" size", "512"),
+            ("\tsize", "512"),
+            (" path", "other.txt"),
+            ("\tpath", "other.txt"),
+            (" \tlinkpath", "other.txt"),
+            (" GNU.sparse.major", "1"),
+            (" comment", "x"),
+        ] {
+            let bytes = tar_of(&[
+                extension(typeflag, &[(key, value)]),
+                entry("plain.txt", REGULAR, b"data"),
+            ]);
+            assert_refused_everywhere(&bytes, TarAmbiguity::MalformedRecord);
+        }
+    }
+}
+
+#[test]
+fn pax_keys_that_hold_a_nul_are_refused() {
+    for typeflag in [PAX_LOCAL, PAX_GLOBAL] {
+        for key in ["a\0b", "\0x", "ab\0"] {
+            let bytes = tar_of(&[
+                extension(typeflag, &[(key, "1")]),
+                entry("plain.txt", REGULAR, b"data"),
+            ]);
+            assert_refused_everywhere(&bytes, TarAmbiguity::MalformedRecord);
+        }
+    }
+}
+
+#[test]
+fn a_nul_inside_a_pax_value_is_accepted() {
+    for typeflag in [PAX_LOCAL, PAX_GLOBAL] {
+        let bytes = tar_of(&[
+            extension(typeflag, &[("SCHILY.xattr.user.bin", "a\0b\0")]),
+            entry("plain.txt", REGULAR, b"data"),
+        ]);
+        let dir = TempDir::new().unwrap();
+        let archive = write_archive(&dir, &bytes);
+        let out = dir.path().join("out");
+
+        list_archive(&archive, &config()).unwrap();
+        extract_archive(&archive, &out, &config()).unwrap();
+        assert_eq!(std::fs::read(out.join("plain.txt")).unwrap(), b"data");
+    }
+}
+
+#[test]
 fn pax_records_with_an_empty_key_are_refused() {
     let body = [
         pax_record("", "v").into_bytes(),

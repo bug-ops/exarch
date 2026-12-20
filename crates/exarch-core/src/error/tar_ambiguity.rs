@@ -96,6 +96,8 @@ closed_enum! {
         ZeroOffsetExtension => "zero offset in an extension block",
         /// A zero-length slot is not the last one.
         InteriorZeroLength => "zero-length slot before the end",
+        /// The map uses more than 16384 slots, which this crate does not read.
+        TooManySegments => "more than 16384 map slots",
     }
 }
 
@@ -352,7 +354,8 @@ pub enum TarAmbiguity {
 
     /// The map of a GNU sparse entry breaks a rule that
     /// [`TarSparsePolicy::Expand`](crate::TarSparsePolicy) enforces: readers
-    /// would interpret it differently, or it is malformed.
+    /// would interpret it differently, or it is malformed, or it uses more
+    /// map slots than this crate reads.
     SparseMap {
         /// What is wrong with the map.
         defect: SparseMapDefect,
@@ -393,7 +396,8 @@ closed_enum! {
         /// `max_tar_metadata_bytes` raises (the Rust API only).
         MetadataLimit => "METADATA_LIMIT",
         /// A GNU sparse entry, refused by default; `tar_sparse = expand`
-        /// reads it when its map is unambiguous.
+        /// reads it when its map is unambiguous
+        /// and within the slot limit.
         SparseOptIn => "SPARSE_OPT_IN",
     }
 }
@@ -419,7 +423,10 @@ impl TarAmbiguity {
     pub const fn refusal_kind(&self) -> TarRefusalKind {
         match self {
             Self::SparseEntry => TarRefusalKind::SparseOptIn,
-            Self::UnsupportedRecord { .. } => TarRefusalKind::Unsupported,
+            Self::UnsupportedRecord { .. }
+            | Self::SparseMap {
+                defect: SparseMapDefect::TooManySegments,
+            } => TarRefusalKind::Unsupported,
             Self::GlobalTooLarge { .. } => TarRefusalKind::MetadataLimit,
             Self::OversizedRecord { .. }
             | Self::DuplicateRecord { .. }

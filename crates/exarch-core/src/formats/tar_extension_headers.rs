@@ -241,7 +241,10 @@ fn parse_records(body: &[u8]) -> Result<Vec<PaxRecord<'_>>> {
                 .position(|&b| b == b'=')
                 .ok_or(TarAmbiguity::MalformedRecord)?;
             let (key, tail) = text.split_at(equals);
-            if key.contains(&b'\n') {
+            // Readers disagree on such keys: GNU tar skips blanks and tabs
+            // after the length, and C string readers end a key at a NUL.
+            if key.contains(&b'\n') || key.contains(&0) || matches!(key.first(), Some(b' ' | b'\t'))
+            {
                 return Err(TarAmbiguity::MalformedRecord.into());
             }
             Ok(PaxRecord {

@@ -134,6 +134,9 @@ closed_enum! {
 
         /// Unicode Path whose file extension differs from that of the file name
         UnicodePathExtension => "unicode path (file extension)",
+
+        /// Unicode Path extra field, in either header, whose version is not 1
+        UnicodePathVersion => "unicode path (version)",
     }
 }
 
@@ -407,6 +410,15 @@ pub enum ZipInconsistency {
 impl std::fmt::Display for ZipInconsistency {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            // Both headers can agree and still be refused for this field.
+            Self::HeaderMismatch {
+                entry,
+                field: ZipHeaderField::UnicodePathVersion,
+                name,
+            } => write!(
+                f,
+                "unicode path field of entry {entry} ({name:?}) does not state version 1"
+            ),
             Self::HeaderMismatch { entry, field, name } => write!(
                 f,
                 "local header disagrees with central directory on {field} for entry {entry} \

@@ -1704,6 +1704,9 @@ mod tests {
             A::SparseMap {
                 defect: Defect::PartialSlot,
             },
+            A::SparseMap {
+                defect: Defect::TooManySegments,
+            },
             A::NonCanonicalNumber {
                 field: Field::SparseOffset,
             },

@@ -16,14 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Core: a symlink entry below a symlink is refused as `SymlinkParent`, not `SymlinkEscape` (#1445, #1457).
 - Core: entry patterns with leading or trailing Unicode whitespace or control characters are refused (#1440, #1457).
 - Core: a class cut off right after `-` (`[c-`) is `UnterminatedClass`, not `InvalidClassRange` (#1441, #1457).
-- Core: a link whose target runs through a symlink loop or cannot be resolved is `SecurityViolation`/`LINK_TARGET` (new `Violation::LinkTargetUnresolvable`), not `SymlinkEscape`; `verify` reports it as HIGH, not CRITICAL (#1453, #PR).
-- Core: archive creation fails closed on a source tree deeper than the process descriptor limit (about 250 levels at the macOS default) (#1423, #PR).
-- Core: an entry below, or a directory over, a symlink whose target has a component past the host name limit is refused as `SecurityViolation`/`EXISTING_SYMLINK` instead of `IoError` (#1450, #PR).
-- Core: an over-long link target is `IoError`/`InvalidFilename` in `list` and in ZIP and 7z extraction; `Malformation::LinkTargetTooLong` and `Violation::LinkTargetTooLarge` are removed (#1450, #PR).
-- Core: a hardlink to the destination root is `InvalidArchive`/`LINK_TARGET` in `extract`, as in `verify` (#1452, #PR).
-- Core: `OccupiedPath` has a new `role` field (`ConflictRole`) telling a conflict at the landing from one at a parent (#1456, #PR).
-- Core: on Windows a symlink entry below an escaping destination symlink is `EXISTING_SYMLINK`, not `SymlinkEscape`, as on Unix (#1451, #PR).
-- Core: `verify` and the in-memory sinks check a link before the occupancy of its parents, so a link entry may report a link refusal where it reported a parent conflict (#1451, #PR).
+- Core: a link whose target runs through a symlink loop or cannot be resolved is `SecurityViolation`/`LINK_TARGET` (new `Violation::LinkTargetUnresolvable`), not `SymlinkEscape`; `verify` reports it as HIGH, not CRITICAL (#1453, #1464).
+- Core: archive creation fails closed on a source tree deeper than the process descriptor limit (about 250 levels at the macOS default) (#1423, #1464).
+- Core: an entry below, or a directory over, a symlink whose target has a component past the host name limit is refused as `SecurityViolation`/`EXISTING_SYMLINK` instead of `IoError` (#1450, #1464).
+- Core: an over-long link target is `IoError`/`InvalidFilename` in `list` and in ZIP and 7z extraction; `Malformation::LinkTargetTooLong` and `Violation::LinkTargetTooLarge` are removed (#1450, #1464).
+- Core: a hardlink to the destination root is `InvalidArchive`/`LINK_TARGET` in `extract`, as in `verify` (#1452, #1464).
+- Core: `OccupiedPath` has a new `role` field (`ConflictRole`) telling a conflict at the landing from one at a parent (#1456, #1464).
+- Core: on Windows a symlink entry below an escaping destination symlink is `EXISTING_SYMLINK`, not `SymlinkEscape`, as on Unix (#1451, #1464).
+- Core: `verify` and the in-memory sinks check a link before the occupancy of its parents, so a link entry may report a link refusal where it reported a parent conflict (#1451, #1464).
 
 ### Added
 
@@ -35,14 +35,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Core: 7z `max_decoder_memory` also covers the parsed header and charges a header dictionary only up to the size it decodes; `sevenz-rust2` 0.28 (#1427, #1457).
 - Core: on Linux, `expand` extraction of a sparse TAR entry checks for cancellation about every 8 MiB, as other entry copies do, instead of every 64 KiB (#1431, #1457).
 - CI: Dependabot no longer proposes `windows-sys` 0.62+ through the `/fuzz` update entry (#1418).
-- Core: archive creation walks sources with `walkdir` 3 through parent descriptors on Unix; the symlink loop error text changes (#1423, #PR).
-- CI: Dependabot no longer ignores `walkdir` 3 (#1423, #PR).
+- Core: archive creation walks sources with `walkdir` 3 through parent descriptors on Unix; the symlink loop error text changes (#1423, #1464).
+- CI: Dependabot no longer ignores `walkdir` 3 (#1423, #1464).
 
 ### Fixed
 
-- CLI: the `--force` hint is no longer given for a conflict at a parent of the entry (#1456, #PR).
-- Core: `verify`, the sinks and every `extract` mode report the same first refusal for an entry with an occupied landing and a faulty link (#1451, #PR).
-- Core: `extract --allow-symlinks` no longer fails on a left-out entry below an unreadable directory (#1455, #PR).
+- CLI: the `--force` hint is no longer given for a conflict at a parent of the entry (#1456, #1464).
+- Core: `verify`, the sinks and every `extract` mode report the same first refusal for an entry with an occupied landing and a faulty link (#1451, #1464).
+- Core: `extract --allow-symlinks` no longer fails on a left-out entry below an unreadable directory (#1455, #1464).
 - Core: a link whose target runs through a still-dangling archive symlink is no longer refused as an escape (#1443, #1457).
 - Core: an entry landing on a looping archive symlink gets the typed occupant outcome instead of an I/O error (#1444, #1457).
 - Core: `verify` and in-memory extraction refuse a symlink target component past the host limit, as `extract` does (#1433, #1457).

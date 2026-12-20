@@ -1,15 +1,21 @@
-//! Classification of failures to read a creation source.
+//! Classification of failures to read a creation source, and the one stat a
+//! creation takes of it.
 
 use crate::ArchiveError;
 use crate::IoContext;
 use crate::Result;
 use crate::creation::open::SourceChangedMidRead;
 use crate::creation::progress::CancelledMidEntry;
+#[cfg(unix)]
+use crate::formats::file_identity::FileIdentity;
 use crate::formats::io_marker::IoMarker;
+use std::fs::File;
 use std::io;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::SystemTime;
+use walkdir::cursor::Dir;
 
 /// Classifies an I/O failure on the creation source `path`.
 ///
@@ -53,6 +59,241 @@ pub(crate) fn walk_error(error: walkdir::Error, fallback: &Path) -> ArchiveError
         },
         |cause| source_error(&path, cause),
     )
+}
+
+/// What creation knows of one filesystem object: the one stat that
+/// classification, the entry kinds and the header writers share.
+///
+/// On Unix it is a `stat` result taken relative to the directory handle the
+/// walk holds, so a directory renamed after it was opened is never consulted
+/// by path. Elsewhere it holds the portable facts of the platform's metadata.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SourceStat(rustix::fs::Stat);
+
+#[cfg(unix)]
+impl SourceStat {
+    /// The stat of `path`, without following a link at its end.
+    pub(crate) fn lstat(path: &Path) -> io::Result<Self> {
+        rustix::fs::lstat(path).map(Self).map_err(Into::into)
+    }
+
+    /// The stat of `path`, following links.
+    pub(crate) fn stat(path: &Path) -> io::Result<Self> {
+        rustix::fs::stat(path).map(Self).map_err(Into::into)
+    }
+
+    /// The stat of an open file, read from its descriptor.
+    pub(crate) fn of_file(file: &File) -> io::Result<Self> {
+        rustix::fs::fstat(file).map(Self).map_err(Into::into)
+    }
+
+    /// The stat of the directory `dir` itself, read from its descriptor.
+    pub(crate) fn of_dir(dir: &Dir) -> io::Result<Self> {
+        use std::os::fd::AsFd;
+
+        rustix::fs::fstat(dir.as_fd()).map(Self).map_err(Into::into)
+    }
+
+    /// The stat of `name` inside `dir`, following a link at its end only when
+    /// `follow` is set.
+    pub(crate) fn at(dir: &Dir, name: &std::ffi::OsStr, follow: bool) -> io::Result<Self> {
+        use rustix::fs::AtFlags;
+        use std::os::fd::AsFd;
+
+        let flags = if follow {
+            AtFlags::empty()
+        } else {
+            AtFlags::SYMLINK_NOFOLLOW
+        };
+        rustix::fs::statat(dir.as_fd(), name, flags)
+            .map(Self)
+            .map_err(Into::into)
+    }
+
+    fn file_type(&self) -> rustix::fs::FileType {
+        rustix::fs::FileType::from_raw_mode(self.0.st_mode)
+    }
+
+    /// Whether the object is a directory.
+    pub(crate) fn is_dir(&self) -> bool {
+        self.file_type().is_dir()
+    }
+
+    /// Whether the object is a regular file.
+    pub(crate) fn is_file(&self) -> bool {
+        self.file_type().is_file()
+    }
+
+    /// Whether the object is a symbolic link.
+    pub(crate) fn is_symlink(&self) -> bool {
+        self.file_type().is_symlink()
+    }
+
+    /// The size in bytes.
+    pub(crate) fn size(&self) -> u64 {
+        u64::try_from(self.0.st_size).unwrap_or_default()
+    }
+
+    /// The raw mode, file type bits included.
+    pub(crate) fn mode(&self) -> u32 {
+        mode_bits(self.0.st_mode)
+    }
+
+    /// The owning user id.
+    pub(crate) const fn uid(&self) -> u32 {
+        self.0.st_uid
+    }
+
+    /// The owning group id.
+    pub(crate) const fn gid(&self) -> u32 {
+        self.0.st_gid
+    }
+
+    /// The modification time in whole seconds since the epoch, negative before
+    /// it.
+    pub(crate) fn mtime(&self) -> i64 {
+        widen(self.0.st_mtime)
+    }
+
+    /// The modification time, or `None` when it is not representable.
+    pub(crate) fn modified(&self) -> Option<SystemTime> {
+        let secs = self.mtime();
+        let nanos = u32::try_from(widen(self.0.st_mtime_nsec).clamp(0, 999_999_999)).ok()?;
+        if secs >= 0 {
+            SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(secs.unsigned_abs(), nanos))
+        } else {
+            let before = std::time::Duration::from_secs(secs.unsigned_abs())
+                .saturating_sub(std::time::Duration::new(0, nanos));
+            SystemTime::UNIX_EPOCH.checked_sub(before)
+        }
+    }
+
+    /// The device and inode, [`Unknown`](FileIdentity::Unknown) when the
+    /// device number is not representable.
+    pub(crate) fn identity(&self) -> FileIdentity {
+        FileIdentity::of_stat(&self.0)
+    }
+}
+
+/// A platform integer as `i64`; the native widths are never wider.
+#[cfg(unix)]
+fn widen<T: TryInto<i64>>(value: T) -> i64 {
+    value.try_into().unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn mode_bits<T: Into<u32>>(mode: T) -> u32 {
+    mode.into()
+}
+
+/// What creation knows of one filesystem object where there are no
+/// descriptors to stat through: the portable facts of the platform's metadata.
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SourceStat {
+    kind: StatKind,
+    len: u64,
+    readonly: bool,
+    modified: Option<SystemTime>,
+}
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+#[cfg(not(unix))]
+impl StatKind {
+    const fn of(is_file: bool, is_dir: bool, is_symlink: bool) -> Self {
+        if is_file {
+            Self::File
+        } else if is_dir {
+            Self::Dir
+        } else if is_symlink {
+            Self::Symlink
+        } else {
+            Self::Other
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl SourceStat {
+    /// The stat of `path`, without following a link at its end.
+    pub(crate) fn lstat(path: &Path) -> io::Result<Self> {
+        walkdir::symlink_metadata(path).map(|metadata| Self::of_walkdir(&metadata))
+    }
+
+    /// The stat of `path`, following links.
+    pub(crate) fn stat(path: &Path) -> io::Result<Self> {
+        walkdir::metadata(path).map(|metadata| Self::of_walkdir(&metadata))
+    }
+
+    /// The stat of an open file.
+    pub(crate) fn of_file(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            kind: StatKind::of(metadata.is_file(), metadata.is_dir(), metadata.is_symlink()),
+            len: metadata.len(),
+            readonly: metadata.permissions().readonly(),
+            modified: metadata.modified().ok(),
+        })
+    }
+
+    /// The stat of `name` inside `dir`, following a link at its end only when
+    /// `follow` is set.
+    pub(crate) fn at(dir: &Dir, name: &std::ffi::OsStr, follow: bool) -> io::Result<Self> {
+        if follow {
+            dir.metadata(name)
+        } else {
+            dir.symlink_metadata(name)
+        }
+        .map(|metadata| Self::of_walkdir(&metadata))
+    }
+
+    fn of_walkdir(metadata: &walkdir::Metadata) -> Self {
+        Self {
+            kind: StatKind::of(metadata.is_file(), metadata.is_dir(), metadata.is_symlink()),
+            len: metadata.len(),
+            readonly: metadata.permissions().readonly(),
+            modified: metadata.modified().ok(),
+        }
+    }
+
+    /// Whether the object is a directory.
+    pub(crate) fn is_dir(&self) -> bool {
+        self.kind == StatKind::Dir
+    }
+
+    /// Whether the object is a regular file.
+    pub(crate) fn is_file(&self) -> bool {
+        self.kind == StatKind::File
+    }
+
+    /// Whether the object is a symbolic link.
+    pub(crate) fn is_symlink(&self) -> bool {
+        self.kind == StatKind::Symlink
+    }
+
+    /// The size in bytes.
+    pub(crate) const fn size(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the object is read-only.
+    pub(crate) const fn readonly(&self) -> bool {
+        self.readonly
+    }
+
+    /// The modification time, when the platform reports one.
+    pub(crate) const fn modified(&self) -> Option<SystemTime> {
+        self.modified
+    }
 }
 
 fn duplicate(error: &io::Error) -> io::Error {

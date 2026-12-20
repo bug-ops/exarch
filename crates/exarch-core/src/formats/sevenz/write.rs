@@ -258,7 +258,7 @@ pub(super) fn refuse_undecoded_target_in<V: FsView>(
         LinkStorage::Empty => {
             SafeSymlink::validate_in(link, Path::new(""), root, config, view).map(drop)
         }
-        LinkStorage::Oversized(bytes) => Err(common::symlink_target_too_large(bytes)),
+        LinkStorage::Oversized(_) => Err(common::stored_target_too_long()),
         LinkStorage::Stream => Ok(()),
     }
 }

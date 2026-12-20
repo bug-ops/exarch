@@ -17,6 +17,7 @@ use crate::creation::progress::ProgressReader;
 use crate::creation::progress::ProgressTracker;
 use crate::creation::report::CreationReport;
 use crate::creation::source::FaultSlotReader;
+use crate::creation::source::SourceStat;
 use crate::creation::source::copy_outcome;
 use crate::creation::staged::ExcludedOutput;
 use crate::creation::walker::Collected;
@@ -94,13 +95,9 @@ fn create_tar_internal_with_progress<W: Write, P: AsRef<Path>>(
                     Opened::OverLimit(skip) => report.skipped.record(skip)?,
                 }
             }
-            EntryType::Directory { metadata } => add_directory_to_tar(
-                &mut builder,
-                metadata,
-                &entry.archive_path,
-                config,
-                &mut report,
-            )?,
+            EntryType::Directory { stat } => {
+                add_directory_to_tar(&mut builder, stat, &entry.archive_path, config, &mut report)?;
+            }
             EntryType::Symlink { target } => {
                 add_symlink_to_tar(&mut builder, &entry.archive_path, target, &mut report)?;
             }
@@ -125,7 +122,7 @@ fn create_tar_internal_with_progress<W: Write, P: AsRef<Path>>(
 /// Adds a directory entry to the TAR archive.
 fn add_directory_to_tar<W: Write>(
     builder: &mut Builder<W>,
-    metadata: &std::fs::Metadata,
+    stat: &SourceStat,
     archive_path: &Path,
     config: &CreationConfig,
     report: &mut CreationReport,
@@ -135,7 +132,7 @@ fn add_directory_to_tar<W: Write>(
     header.set_size(0);
 
     if config.permissions.preserves() {
-        set_permissions(&mut header, metadata);
+        set_permissions(&mut header, stat);
     } else {
         // Deterministic, traversable default (mirrors tar-rs's
         // `HeaderMode::Deterministic` and the `zip` crate's directory
@@ -167,14 +164,14 @@ fn add_file_to_tar_with_progress_impl<W: Write>(
 ) -> Result<()> {
     let file_path = entry.path.as_path();
     let size = source.size();
-    let (metadata, file) = source.into_exact();
+    let (stat, file) = source.into_exact();
 
     let mut header = Header::new_gnu();
     header.set_size(size);
     header.set_cksum();
 
     if config.permissions.preserves() {
-        set_permissions(&mut header, &metadata);
+        set_permissions(&mut header, &stat);
     }
 
     let mut fault = None;
@@ -224,34 +221,24 @@ fn add_symlink_to_tar<W: Write>(
         .record(Skip::new(SkipKind::SymlinkUnsupported, link_path))
 }
 
-/// Sets file permissions in TAR header from metadata.
+/// Sets file permissions in TAR header from the stat.
 #[cfg(unix)]
-fn set_permissions(header: &mut Header, metadata: &std::fs::Metadata) {
-    use std::os::unix::fs::MetadataExt;
-    header.set_mode(metadata.mode() & 0o7777);
-    header.set_uid(u64::from(metadata.uid()));
-    header.set_gid(u64::from(metadata.gid()));
+fn set_permissions(header: &mut Header, stat: &SourceStat) {
+    header.set_mode(stat.mode() & 0o7777);
+    header.set_uid(u64::from(stat.uid()));
+    header.set_gid(u64::from(stat.gid()));
     // mtime can be negative for dates before epoch, clamp to 0
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "the value is non-negative at this point"
-    )]
-    let mtime = metadata.mtime().max(0) as u64;
-    header.set_mtime(mtime);
+    header.set_mtime(u64::try_from(stat.mtime()).unwrap_or_default());
 }
 
 #[cfg(not(unix))]
-fn set_permissions(header: &mut Header, metadata: &std::fs::Metadata) {
+fn set_permissions(header: &mut Header, stat: &SourceStat) {
     // On non-Unix platforms, set basic permissions
-    let mode = if metadata.permissions().readonly() {
-        0o444
-    } else {
-        0o644
-    };
+    let mode = if stat.readonly() { 0o444 } else { 0o644 };
     header.set_mode(mode);
 
     // Set modification time
-    if let Ok(modified) = metadata.modified()
+    if let Some(modified) = stat.modified()
         && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
     {
         header.set_mtime(duration.as_secs());

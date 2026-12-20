@@ -22,6 +22,7 @@ use crate::types::SafePath;
 use crate::types::SafeSymlink;
 use crate::types::safe_path::ParentCheck;
 use crate::types::safe_path::Resolved;
+use crate::types::safe_path::Unvetted;
 
 /// The declared sizes of one entry, as the validators consume them.
 #[derive(Debug, Clone, Copy)]
@@ -139,8 +140,9 @@ pub(crate) struct ValidatedSymlink<P: ParentCheck = Resolved> {
 /// A hardlink entry that passed first-pass validation.
 #[derive(Debug)]
 pub(crate) struct ValidatedHardlink<P: ParentCheck = Resolved> {
-    /// Validated location of the link.
-    pub link: SafePath<P>,
+    /// The link's name; its parents are vetted when the link is written, after
+    /// the target is known to exist.
+    pub link: Unvetted<'static, P>,
     /// Validated target of the link.
     pub target: HardlinkTarget,
     /// Proof the hardlink was counted against `max_file_count`.
@@ -270,15 +272,13 @@ mod tests {
         assert_eq!(symlink.symlink.link().as_path(), Path::new("s"));
         assert_eq!(symlink.symlink.target_path(), Path::new("d"));
 
-        let ctx = core.context::<HostFs>();
         let hardlink = core
-            .validate_hardlink_in(
+            .validate_hardlink_in::<HostFs, Resolved>(
                 Path::new("h"),
                 Path::new("t"),
                 sizes(0),
                 &dest,
                 &HostFs,
-                &ctx,
             )
             .unwrap()
             .into_admitted();

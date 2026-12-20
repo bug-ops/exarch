@@ -19,7 +19,7 @@ related:
 > [!info] References
 > **Spec**: [[spec]]
 > **Plan**: [[001-exarch-system/plan]]
-> **Total tasks**: 1
+> **Total tasks**: 2
 
 > [!note] Completed in v0.4.0
 > All format handler work is complete. The ZIP-family alias creation error
@@ -30,6 +30,7 @@ related:
 ## Progress
 
 - [x] T001: Improve ZIP-family alias creation error message
+- [x] T002: Raise the `tar` floor to 0.4.47 (#1426)
 
 ---
 
@@ -63,6 +64,21 @@ criterion requires a message that names the alias and the override.
 **Dependencies**: none
 **Files**:
 - `crates/exarch-core/src/api.rs` — `reject_zip_family_creation()` function (line ~611)
+**Complexity**: low
+
+---
+
+### T002: Raise the `tar` floor to 0.4.47
+
+**Context**: #1426 moves the minimum `tar` to 0.4.47, after which the checksum-signed header (F06 in `tar_minefield.rs`) is read as `Ambiguous`. It is time-gated and not implemented in the link verdict parity PR.
+**Spec reference**: [[spec#FR-051]]
+**Gate**: not before 2026-12-21 18:30 UTC, no bypass.
+**Acceptance criteria**:
+- [x] `tar = "0.4.47"` in the workspace manifest; `cargo update -p tar --precise 0.4.47` in the root and `fuzz/`
+- [x] `tar_minefield.rs` F06 expects `Ambiguous`; the three tar test groups pass
+- [x] CHANGELOG entry and the FR-051 text updated through a delta
+**Dependencies**: none
+**Files**: `Cargo.toml`, `Cargo.lock`, `fuzz/Cargo.lock`, `crates/exarch-core/tests/tar_minefield.rs`
 **Complexity**: low
 
 ---

@@ -853,7 +853,7 @@ impl ParentBlocker {
     pub(crate) fn error(self, entry: &Path, parent: &Path, by: OccupiedBy) -> ArchiveError {
         let parent: PathBuf = parent.components().collect();
         match self {
-            Self::File => OccupiedSite::Detached.refuse(&parent, Some(Occupant::File), by),
+            Self::File => OccupiedSite::Detached.refuse_parent(&parent, Some(Occupant::File), by),
             Self::Symlink => ArchiveError::from(Violation::SymlinkParent {
                 entry: normalized_display(entry).into(),
                 parent: normalized_display(&parent).into(),
@@ -3325,7 +3325,7 @@ mod tests {
             ArchiveError::DestinationOccupied { destination: None, conflicts, by: OccupiedBy::Existing }
                 if matches!(
                     conflicts.iter().collect::<Vec<_>>().as_slice(),
-                    [OccupiedPath { path, occupant: Some(Occupant::File) }] if path == Path::new("x")
+                    [OccupiedPath { path, occupant: Some(Occupant::File), .. }] if path == Path::new("x")
                 )
         );
         let (kind, text) =
@@ -3370,7 +3370,7 @@ mod tests {
             ArchiveError::DestinationOccupied { destination: None, conflicts, by: OccupiedBy::Archive }
                 if matches!(
                     conflicts.iter().collect::<Vec<_>>().as_slice(),
-                    [OccupiedPath { path, occupant: Some(Occupant::File) }] if path == Path::new("x")
+                    [OccupiedPath { path, occupant: Some(Occupant::File), .. }] if path == Path::new("x")
                 )
         );
     }

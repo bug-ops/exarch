@@ -6,6 +6,7 @@
 //! short-circuit and the decode loop are the same for the host filesystem and
 //! for an entry sink; only the [`SevenZTarget`] hooks differ.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io;
@@ -56,6 +57,7 @@ use crate::security::Uncompressed;
 use crate::security::admitted::EntrySize;
 use crate::security::validator::EntryPath;
 use crate::security::validator::Gated;
+use crate::security::validator::Lazily;
 use crate::security::zipbomb::validate_entry_compression;
 use crate::selection::EntryShape;
 use crate::types::SafePath;
@@ -428,14 +430,12 @@ pub(super) fn process_entry<T: ExtractTarget>(
     match kind {
         SevenZKind::ReparsePoint => Err(reparse_point_refusal(&entry.name)),
         SevenZKind::UnixSymlink => {
-            let link_target = match read_sevenz_link_target(reader, entry.size)? {
-                Ok(StoredLinkTarget::Read(link_target)) => link_target,
-                Ok(StoredLinkTarget::Oversized { bytes }) => {
-                    return Err(common::symlink_target_too_large(bytes));
-                }
-                Err(failure) => return Err(failure.into_extract_error(&entry.name)),
+            let read = || match read_sevenz_link_target(reader, entry.size)? {
+                Ok(StoredLinkTarget::Read(link_target)) => Ok(Cow::Owned(link_target)),
+                Ok(StoredLinkTarget::Oversized { .. }) => Err(common::stored_target_too_long()),
+                Err(failure) => Err(failure.into_extract_error(&entry.name)),
             };
-            match target.validate_symlink(path, &link_target, size, tally)? {
+            match target.validate_symlink(path, Lazily(read), size, tally)? {
                 Admission::Admit(symlink) => target.symlink(&symlink, tally),
                 Admission::Skipped(_) => Ok(()),
             }

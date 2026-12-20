@@ -51,7 +51,7 @@ const PINNED: &[(&str, Outcome)] = &[
     ("F03-end-lone-zero-block", Extracted),
     ("F04-end-missing", Extracted),
     ("F05-magic-version-nuls", Extracted),
-    ("F06-checksum-signed", Malformed),
+    ("F06-checksum-signed", Ambiguous),
     ("F07-end-archive-after", Extracted),
     ("F08-end-truncated-in-member", Malformed),
     ("F09-end-zero-block-then-member", Extracted),

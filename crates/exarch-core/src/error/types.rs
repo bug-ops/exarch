@@ -1788,19 +1788,57 @@ pub struct OccupiedPath {
     pub path: PathBuf,
     /// The kind of occupant the refusal observed.
     pub occupant: Option<crate::PathOccupant>,
+    /// Whether `path` is the entry's own landing or a parent of it.
+    pub role: ConflictRole,
+}
+
+/// Where a conflicting path sits relative to the entry that was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConflictRole {
+    /// The path is the entry's own landing.
+    Landing,
+    /// The path is a strict ancestor of the entry's landing and a
+    /// non-directory there blocked it.
+    Parent,
 }
 
 impl OccupiedPath {
     /// Creates a conflict at `path` with the `occupant` the refusal observed.
+    ///
+    /// The conflict is the landing of the refused entry:
+    /// [`role`](Self::role) is [`ConflictRole::Landing`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use exarch_core::ConflictRole;
+    /// use exarch_core::OccupiedPath;
+    ///
+    /// let conflict = OccupiedPath::new("a".into(), None);
+    /// assert_eq!(conflict.role, ConflictRole::Landing);
+    /// ```
     #[must_use]
     pub const fn new(path: PathBuf, occupant: Option<crate::PathOccupant>) -> Self {
-        Self { path, occupant }
+        Self {
+            path,
+            occupant,
+            role: ConflictRole::Landing,
+        }
     }
 
     /// A conflict at the entry `rel`, spelled by its components so `x/` and
     /// `./x` both read `x`.
     pub(crate) fn at(rel: &std::path::Path, occupant: Option<crate::PathOccupant>) -> Self {
         Self::new(rel.components().collect(), occupant)
+    }
+
+    /// [`Self::at`] for a path that blocks the entry as one of its parents.
+    pub(crate) fn parent_at(rel: &std::path::Path, occupant: Option<crate::PathOccupant>) -> Self {
+        Self {
+            role: ConflictRole::Parent,
+            ..Self::at(rel, occupant)
+        }
     }
 }
 

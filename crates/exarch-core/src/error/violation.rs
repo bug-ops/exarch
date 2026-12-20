@@ -342,19 +342,15 @@ pub enum Violation {
         /// The component.
         component: Box<str>,
     },
-    /// A symlink target stored as entry data is above the host limit.
-    LinkTargetTooLarge {
-        /// Size of the stored target in bytes.
-        size: u64,
-        /// The limit in bytes.
-        max: u64,
-    },
     /// A link entry has no target.
     LinkTargetMissing(LinkKind),
     /// A link target was not read, so it cannot be validated.
     LinkTargetUnread(LinkKind),
     /// A link target could not be read, so it cannot be validated.
     LinkTargetUnreadable(LinkKind),
+    /// A link target cannot be resolved inside the destination, for example
+    /// because its chain of symlinks loops.
+    LinkTargetUnresolvable(LinkKind),
     /// A Windows reparse point, whose target cannot be read.
     ReparsePointTarget {
         /// The entry name.
@@ -546,10 +542,10 @@ impl Violation {
             | Self::StreamSeparator { .. }
             | Self::LinkTargetEmpty(_)
             | Self::LinkTargetNul(_)
-            | Self::LinkTargetTooLarge { .. }
             | Self::LinkTargetMissing(_)
             | Self::LinkTargetUnread(_)
             | Self::LinkTargetUnreadable(_)
+            | Self::LinkTargetUnresolvable(_)
             | Self::ReparsePointTarget { .. }
             | Self::SymlinkParent { .. }
             | Self::ReplacesSymlink { .. }
@@ -595,10 +591,10 @@ impl Violation {
             Self::LinkTargetEmpty(_)
             | Self::LinkTargetNul(_)
             | Self::LinkTargetBannedComponent { .. }
-            | Self::LinkTargetTooLarge { .. }
             | Self::LinkTargetMissing(_)
             | Self::LinkTargetUnread(_)
             | Self::LinkTargetUnreadable(_)
+            | Self::LinkTargetUnresolvable(_)
             | Self::HardlinkTargetNotExtracted { .. }
             | Self::HardlinkTargetAmbiguous { .. }
             | Self::ReparsePointTarget { .. } => C::LinkTarget,
@@ -708,9 +704,6 @@ impl fmt::Display for Violation {
             Self::LinkTargetBannedComponent { kind, component } => {
                 write!(f, "{kind} target contains banned component: {component}")
             }
-            Self::LinkTargetTooLarge { size, max } => {
-                write!(f, "symlink target too large: {size} bytes (max {max})")
-            }
             Self::LinkTargetMissing(kind) => write!(f, "{kind} target is missing"),
             Self::LinkTargetUnread(kind) => {
                 write!(f, "{kind} target was not read, so it cannot be validated")
@@ -719,6 +712,9 @@ impl fmt::Display for Violation {
                 f,
                 "{kind} target could not be read, so it cannot be validated"
             ),
+            Self::LinkTargetUnresolvable(kind) => {
+                write!(f, "{kind} target cannot be resolved")
+            }
             Self::ReparsePointTarget { name } => write!(
                 f,
                 "symlink detected in 7z archive: {name} (Windows reparse point attribute set). \
@@ -901,14 +897,10 @@ mod tests {
                 C::LinkTarget,
                 Some(PolicySetting::BannedComponents),
             ),
-            (
-                Violation::LinkTargetTooLarge { size: 2, max: 1 },
-                C::LinkTarget,
-                None,
-            ),
             (Violation::LinkTargetMissing(link), C::LinkTarget, None),
             (Violation::LinkTargetUnread(link), C::LinkTarget, None),
             (Violation::LinkTargetUnreadable(link), C::LinkTarget, None),
+            (Violation::LinkTargetUnresolvable(link), C::LinkTarget, None),
             (
                 Violation::ReparsePointTarget { name: text("n") },
                 C::LinkTarget,
@@ -1127,10 +1119,10 @@ mod tests {
         "symlink target is empty",
         "symlink target contains null bytes",
         "symlink target contains banned component: c",
-        "symlink target too large: 2 bytes (max 1)",
         "symlink target is missing",
         "symlink target was not read, so it cannot be validated",
         "symlink target could not be read, so it cannot be validated",
+        "symlink target cannot be resolved",
         "symlink detected in 7z archive: n (Windows reparse point attribute set). Its target cannot be read due to sevenz-rust2 API limitations.",
         "symlinks not allowed",
         "hardlinks not allowed",

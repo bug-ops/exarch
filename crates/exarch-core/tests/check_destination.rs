@@ -16,6 +16,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use exarch_core::ArchiveError;
+use exarch_core::ConflictRole;
 use exarch_core::DecodeReuse;
 use exarch_core::DestinationCheck;
 use exarch_core::ExistingFiles;
@@ -93,6 +94,36 @@ fn a_vacant_check_lists_every_conflict_including_those_below_a_file_parent() {
 
         assert_eq!(conflicts(&error), [Path::new("x"), Path::new("z")]);
     }
+}
+
+#[test]
+fn a_conflict_names_whether_it_is_the_landing_or_a_parent_of_the_entry() {
+    let (_dir, _, listed) = listed(
+        &[tar_file("x/a", b"x"), tar_file("z", b"y")],
+        &SecurityConfig::default(),
+    );
+    let dest = TempDir::new().unwrap();
+    std::fs::write(dest.path().join("x"), b"keep").unwrap();
+    std::fs::write(dest.path().join("z"), b"keep").unwrap();
+
+    let error = listed
+        .check_destination(dest.path(), DestinationCheck::Vacant)
+        .unwrap_err();
+
+    let ArchiveError::DestinationOccupied { conflicts, .. } = &error else {
+        panic!("expected DestinationOccupied, got {error}");
+    };
+    let roles: Vec<_> = conflicts
+        .iter()
+        .map(|c| (c.path.as_path(), c.role))
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            (Path::new("x"), ConflictRole::Parent),
+            (Path::new("z"), ConflictRole::Landing),
+        ]
+    );
 }
 
 #[test]

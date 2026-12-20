@@ -97,13 +97,6 @@ pub enum Malformation {
     },
     /// A symlink target is not valid UTF-8.
     SymlinkTargetNotUtf8,
-    /// A link target is longer than the host allows.
-    LinkTargetTooLong {
-        /// The kind of link.
-        kind: LinkKind,
-        /// The length of the target in bytes.
-        bytes: usize,
-    },
     /// A hardlink target does not exist when the link is created.
     HardlinkTargetAbsent {
         /// The target path.
@@ -287,7 +280,6 @@ impl Malformation {
             | Self::SymlinkTargetUnreadable { .. }
             | Self::SevenZipSymlinkTargetUnreadable { .. }
             | Self::SymlinkTargetNotUtf8
-            | Self::LinkTargetTooLong { .. }
             | Self::HardlinkTargetAbsent { .. }
             | Self::HardlinkTargetDirectory { .. }
             | Self::HardlinkTargetNotRegular { .. } => Some(C::LinkTarget),
@@ -343,9 +335,6 @@ impl fmt::Display for Malformation {
                 write!(f, "failed to read 7z symlink target {name}: {detail}")
             }
             Self::SymlinkTargetNotUtf8 => f.write_str("symlink target is not valid UTF-8"),
-            Self::LinkTargetTooLong { kind, bytes } => {
-                write!(f, "{kind} target too long: {bytes} bytes")
-            }
             Self::HardlinkTargetAbsent { target } => {
                 write!(
                     f,
@@ -519,14 +508,6 @@ mod tests {
             (
                 Malformation::SymlinkTargetNotUtf8,
                 "symlink target is not valid UTF-8",
-                Some(C::LinkTarget),
-            ),
-            (
-                Malformation::LinkTargetTooLong {
-                    kind: LinkKind::Hardlink,
-                    bytes: 100_000,
-                },
-                "hardlink target too long: 100000 bytes",
                 Some(C::LinkTarget),
             ),
             (

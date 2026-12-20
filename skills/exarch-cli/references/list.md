@@ -34,7 +34,7 @@ Under any selection flag `list` shows what extraction would do:
 
 ## Link targets
 
-A hardlink target past the host name limits fails `list` with `IoError` (`file name too long`), as `verify` and `extract` report it.
+A symlink or hardlink target past the host name limits fails `list` with `IoError` (`file name too long`), in TAR, ZIP and 7z, as `verify` and `extract` report it. A symlink target is checked only when a component past 255 bytes is looked up at a path the archive holds (`d` a directory entry, target `d/<300 bytes>`); below a name the archive lacks (`nope/<300 bytes>`) it is accepted. A 7z target counts only once read (`--read-link-targets` or `--allow-symlinks`).
 
 With `--json -l`, each symlink/hardlink entry has a `link_target` object tagged by `state`: `{"state": "recorded", "path": "..."}`, or without a path `missing`, `unread` (7z, not decoded), `unreadable`, `{"state": "oversized", "bytes": N}`. Files and directories have no `link_target` key. Text `list -l` prints `(target missing)`, `(target not read)`, `(target unreadable)`, `(target too long: N bytes)`.
 

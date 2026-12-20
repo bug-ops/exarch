@@ -50,10 +50,12 @@ use crate::security::fs_view::Occupant;
 use crate::security::hardlink::HardlinkTarget;
 use crate::security::validator::EntryPath;
 use crate::security::validator::Gated;
+use crate::security::validator::LinkTargetSource;
 use crate::security::validator::ValidatorCore;
 use crate::selection::EntryShape;
 use crate::types::SafePath;
 use crate::types::SafeSymlink;
+use crate::types::safe_path::Unvetted;
 
 /// What one lstat finds at a file's destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,10 +225,10 @@ impl ExtractTarget for SevenZHostTarget<'_> {
         self.inner.validate_directory(path, size, tally)
     }
 
-    fn validate_symlink(
+    fn validate_symlink<'t>(
         &mut self,
         path: &Path,
-        target: &Path,
+        target: impl LinkTargetSource<'t>,
         size: EntrySize,
         tally: &mut Tally<'_>,
     ) -> Result<Admission<SafeSymlink<HostParent>>> {
@@ -312,7 +314,7 @@ impl ExtractTarget for SevenZHostTarget<'_> {
 
     fn hardlink(
         &mut self,
-        link: &SafePath<HostParent>,
+        link: &Unvetted<'static, HostParent>,
         target: &HardlinkTarget,
         counted: crate::security::quota::EntryCount,
         tally: &mut Tally<'_>,

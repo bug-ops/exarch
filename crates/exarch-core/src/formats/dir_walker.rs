@@ -528,6 +528,13 @@ impl<'c> DirWalker<'c> {
         }
         match (Followed::of(root, site), self.links) {
             (Followed::Blocked(blocker), _) => Err(blocker.error(entry, walked, made_by())),
+            // A target the host cannot look up leads nowhere, like a dangling
+            // one.
+            (Followed::Failed(ArchiveError::Io(error)), _)
+                if error.kind() == std::io::ErrorKind::InvalidFilename =>
+            {
+                Err(ParentBlocker::Symlink.error(entry, walked, made_by()))
+            }
             (Followed::Failed(error), _) => Err(error),
             (Followed::Inside { .. }, LinkPolicy::Refuse) => {
                 Err(ArchiveError::from(Violation::SymlinkComponent {
@@ -568,13 +575,17 @@ fn file_parent(
     entry: &Path,
 ) -> ArchiveError {
     match missing {
-        Missing::Create | Missing::Vet => OccupiedSite::Host(root).refuse(
-            walked,
-            Some(Occupant::File),
-            occupied_by(Some(Occupant::File), || {
+        Missing::Create | Missing::Vet => {
+            let site = OccupiedSite::Host(root);
+            let by = occupied_by(Some(Occupant::File), || {
                 root.created().created_here(parent, leaf, walked)
-            }),
-        ),
+            });
+            if entry.components().count() > walked.components().count() {
+                site.refuse_parent(walked, Some(Occupant::File), by)
+            } else {
+                site.refuse(walked, Some(Occupant::File), by)
+            }
+        }
         Missing::Fail => ParentBlocker::file_io_error(entry, walked),
     }
 }
@@ -1146,7 +1157,7 @@ mod tests {
             ArchiveError::DestinationOccupied { destination: Some(_), by: OccupiedBy::Existing, conflicts }
                 if matches!(
                     conflicts.iter().collect::<Vec<_>>().as_slice(),
-                    [OccupiedPath { path, occupant: Some(Occupant::File) }] if path == Path::new("f")
+                    [OccupiedPath { path, occupant: Some(Occupant::File), .. }] if path == Path::new("f")
                 ),
             "{err}"
         );

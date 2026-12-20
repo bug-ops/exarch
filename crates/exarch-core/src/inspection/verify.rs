@@ -59,9 +59,10 @@ use crate::security::fs_view::PathModel;
 use crate::security::fs_view::PlaceError;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
-use crate::security::fs_view::check_link_target_length;
 use crate::security::fs_view::name_too_long;
+use crate::security::hardlink::CheckedHardlink;
 use crate::security::hardlink::HardlinkTracker;
+use crate::security::hardlink::require_hardlinks_allowed;
 use crate::security::permissions::sanitize_permissions;
 use crate::security::quota::QuotaTracker;
 use crate::security::validator::Gated;
@@ -73,6 +74,8 @@ use crate::selection::LandingClaims;
 use crate::selection::SelectionRun;
 use crate::types::SafePath;
 use crate::types::SafeSymlink;
+use crate::types::safe_path::Resolved;
+use crate::types::safe_path::Unvetted;
 use crate::types::safe_symlink::require_symlinks_allowed;
 
 /// Verifies an already-listed manifest against the security config.
@@ -325,8 +328,9 @@ pub(crate) fn verify_archive_with_progress<P: AsRef<Path>>(
 
 struct EntryOutcome {
     issues: Vec<VerificationIssue>,
-    /// The validated link path of a hardlink that awaits phase two.
-    pending_hardlink: Option<SafePath>,
+    /// A hardlink whose parents are vetted in phase two, after its target is
+    /// known to exist.
+    pending_hardlink: Option<Unvetted<'static, Resolved>>,
     /// The selection leaves the entry out, so nothing of it lands.
     left_out: bool,
 }
@@ -344,33 +348,25 @@ struct Routing<'a> {
 
 impl Routing<'_> {
     /// Validates the entry's name as the archive gives it, applies the
-    /// selection, and checks the landing's name lengths.
-    fn route(
+    /// selection, and checks the landing's name lengths; the landing's
+    /// parents are vetted by the caller.
+    fn route<'e>(
         &self,
-        entry: &ArchiveEntry,
+        entry: &'e ArchiveEntry,
         config: &SecurityConfig,
         dest: &VirtualRoot,
         tree: &VirtualTree,
-    ) -> Result<Gated<SafePath>> {
-        let is_file = matches!(entry.kind, ManifestEntryKind::File { .. });
-        let name_limits = |path: &Path| {
-            check_entry_name_limits(PathModel::Host, path, is_file, config)
-                .map_err(ArchiveError::Io)
-        };
-        if self.selection.is_default() {
-            name_limits(&entry.path)?;
-            return SafePath::validate_in(&entry.path, dest, config, tree).map(Gated::Admit);
-        }
-        let ctx = ValidationContext::<VirtualTree>::new(config.allowed.symlinks.is_allowed());
-        let original =
-            SafePath::validate_original_in(&entry.path, self.selection, dest, config, &ctx, tree)?;
+    ) -> Result<Gated<Unvetted<'e, Resolved>>> {
+        let original = SafePath::<Resolved>::original_name(&entry.path, config, PathModel::Host)?;
         let run = SelectionRun {
             selection: self.selection,
             hits: self.hits,
         };
-        let routed = route_validated(run, original, entry.kind.shape(), dest, config, &ctx, tree)?;
+        let routed = route_validated(run, original, entry.kind.shape(), dest, config, tree)?;
         if let Gated::Admit(landing) = &routed {
-            name_limits(landing.as_path())?;
+            let is_file = matches!(entry.kind, ManifestEntryKind::File { .. });
+            check_entry_name_limits(PathModel::Host, landing.as_path(), is_file, config)
+                .map_err(ArchiveError::Io)?;
         }
         Ok(routed)
     }
@@ -399,24 +395,38 @@ fn verify_entry(
     let mut issues = Vec::new();
     let mut pending_hardlink = None;
 
-    // Path validation — result cached to avoid repeated syscalls for
-    // symlink/hardlink checks
+    // Name checks and selection; a link entry vets its landing after its
+    // target was checked, so the first refusal is the one extraction gives.
+    let ctx = ValidationContext::<VirtualTree>::new(config.allowed.symlinks.is_allowed());
     let routed = routing.route(entry, config, dest, tree);
     let left_out = matches!(routed, Ok(Gated::Skip(_)));
-    if let Err(ref e) = routed {
-        issues.push(VerificationIssue::from_error(e, Some(entry.path.clone())));
-    }
-    let path_result = routed.map(|gated| match gated {
-        Gated::Admit(path) => Some(path),
-        Gated::Skip(_) => None,
-    });
+    let routed = match routed {
+        Ok(Gated::Admit(unvetted)) => Some(unvetted),
+        Ok(Gated::Skip(_)) => None,
+        Err(e) => {
+            issues.push(VerificationIssue::from_error(&e, Some(entry.path.clone())));
+            None
+        }
+    };
+    let (landing, link) = match routed {
+        Some(unvetted) if entry.kind.is_link() => (None, Some(unvetted)),
+        Some(unvetted) => match unvetted.vet_in(dest, config, &ctx, tree) {
+            Ok(safe_path) => (Some(safe_path), None),
+            Err(e) => {
+                issues.push(VerificationIssue::from_error(&e, Some(entry.path.clone())));
+                (None, None)
+            }
+        },
+        None => (None, None),
+    };
+    let path_result: Option<&SafePath> = landing.as_ref();
 
     // Quota validation using reserve (combines all checks); an entry the
     // selection leaves out and a file the allowlist skips are charged to the
     // file count alone, as `list` does and extraction does not charge at all.
     let allowlist_skipped = matches!(entry.kind, ManifestEntryKind::File { .. })
-        && matches!(&path_result, Ok(Some(path)) if !is_extension_allowed(path.as_path(), config));
-    if let (ManifestEntryKind::File { .. }, Ok(Some(landing))) = (&entry.kind, &path_result) {
+        && path_result.is_some_and(|path| !is_extension_allowed(path.as_path(), config));
+    if let (ManifestEntryKind::File { .. }, Some(landing)) = (&entry.kind, path_result) {
         if !allowlist_skipped {
             routing.claims.claim(routing.selection, landing.as_path());
         } else if let Err(e) = tree.vet_unwritten_parents(landing.as_path(), dest) {
@@ -439,61 +449,39 @@ fn verify_entry(
         issues.push(VerificationIssue::from_error(&e, Some(entry.path.clone())));
     }
 
-    if let Ok(Some(ref safe_path)) = path_result {
-        let link_result = match &entry.kind {
-            ManifestEntryKind::Symlink { target } => Some(
-                // A target that is not read is never read when symlinks are
-                // disallowed, so the policy is the reason to report.
-                (if matches!(target, LinkTarget::Unread | LinkTarget::Unreadable) {
-                    require_symlinks_allowed(config)
-                } else {
-                    Ok(())
-                })
-                .and_then(|()| match target {
-                    // Counted once by `unread_targets_issue`; the tree keeps
-                    // the link opaque.
-                    LinkTarget::Unread => Ok(()),
-                    _ => usable_link_target(target, LinkKind::Symlink).and_then(|t| {
-                        check_target_lengths(t, LinkKind::Symlink)?;
-                        SafeSymlink::validate_in(safe_path, t, dest, config, tree).map(drop)
-                    }),
-                }),
-            ),
-            ManifestEntryKind::Hardlink { target } => Some(
-                usable_link_target(target, LinkKind::Hardlink).and_then(|t| {
-                    let mapped = routing.link_target(entry, t, config)?;
-                    hardlink_tracker
-                        .validate_hardlink_in(safe_path, &mapped, dest, config, tree)
-                        .map(drop)
-                }),
-            ),
-            ManifestEntryKind::File { .. } | ManifestEntryKind::Directory => None,
-        };
-        match link_result {
-            Some(Err(e)) => {
-                issues.push(VerificationIssue::from_error(&e, Some(entry.path.clone())));
-            }
-            Some(Ok(())) if matches!(entry.kind, ManifestEntryKind::Hardlink { .. }) => {
-                pending_hardlink = Some(safe_path.clone());
-            }
-            _ => {
-                if !allowlist_skipped
-                    && let Some(issue) = repeat_issue(tree, safe_path, entry, config)
-                {
-                    issues.push(issue);
-                }
-                let recorded = record_entry(tree, safe_path, &entry.kind, config);
-                issues.extend(collision_issues(tree));
-                if let Err(error) = recorded {
-                    issues.push(place_error_issue(
-                        tree,
-                        dest,
-                        entry,
-                        safe_path.as_path(),
-                        error,
-                    ));
-                }
-            }
+    let mut vetted_link = None;
+    if let Some(unvetted) = link {
+        let vetted =
+            check_link_entry(entry, &unvetted, routing, dest, tree, config).and_then(|checked| {
+                checked.map_or_else(
+                    || unvetted.vet_in(dest, config, &ctx, tree).map(Some),
+                    |checked| {
+                        hardlink_tracker.record(checked, unvetted.as_path());
+                        Ok(None)
+                    },
+                )
+            });
+        match vetted {
+            Ok(Some(safe_path)) => vetted_link = Some(safe_path),
+            Ok(None) => pending_hardlink = Some(unvetted.into_owned()),
+            Err(e) => issues.push(VerificationIssue::from_error(&e, Some(entry.path.clone()))),
+        }
+    }
+
+    if let Some(safe_path) = landing.as_ref().or(vetted_link.as_ref()) {
+        if !allowlist_skipped && let Some(issue) = repeat_issue(tree, safe_path, entry, config) {
+            issues.push(issue);
+        }
+        let recorded = record_entry(tree, safe_path, &entry.kind, config);
+        issues.extend(collision_issues(tree));
+        if let Err(error) = recorded {
+            issues.push(place_error_issue(
+                tree,
+                dest,
+                entry,
+                safe_path.as_path(),
+                error,
+            ));
         }
     }
 
@@ -544,8 +532,45 @@ fn oversized_entry_issues(oversized: &[OversizedEntry]) -> Vec<VerificationIssue
     issues
 }
 
-fn check_target_lengths(target: &Path, kind: LinkKind) -> Result<()> {
-    check_link_target_length(target, kind).map_err(ArchiveError::Io)
+/// Checks the target of a link entry at its unvetted landing; a hardlink's
+/// checked target is returned for the caller to track.
+fn check_link_entry(
+    entry: &ArchiveEntry,
+    link: &Unvetted<'_, Resolved>,
+    routing: &Routing<'_>,
+    dest: &VirtualRoot,
+    tree: &VirtualTree,
+    config: &SecurityConfig,
+) -> Result<Option<CheckedHardlink>> {
+    match &entry.kind {
+        ManifestEntryKind::Symlink { target } => {
+            // A missing target is a malformed entry that extraction refuses
+            // before the policy; any other target is judged after it.
+            if matches!(target, LinkTarget::Missing) {
+                usable_link_target(target, LinkKind::Symlink)?;
+            }
+            require_symlinks_allowed(config)?;
+            match target {
+                // Counted once by `unread_targets_issue`; the tree keeps the
+                // link opaque.
+                LinkTarget::Unread => Ok(()),
+                _ => usable_link_target(target, LinkKind::Symlink).and_then(|t| {
+                    SafeSymlink::<Resolved>::check_target_in(link.as_path(), t, dest, config, tree)
+                }),
+            }
+            .map(|()| None)
+        }
+        ManifestEntryKind::Hardlink { target } => {
+            if matches!(target, LinkTarget::Missing) {
+                usable_link_target(target, LinkKind::Hardlink)?;
+            }
+            require_hardlinks_allowed(config)?;
+            let t = usable_link_target(target, LinkKind::Hardlink)?;
+            let mapped = routing.link_target(entry, t, config)?;
+            HardlinkTracker::check_target_in(link.as_path(), &mapped, dest, config, tree).map(Some)
+        }
+        ManifestEntryKind::File { .. } | ManifestEntryKind::Directory => Ok(None),
+    }
 }
 
 /// Returns the target to validate, or the error a missing or oversized
@@ -651,7 +676,7 @@ fn record_entry(
 /// (see `Placement`), not a path to follow.
 fn verify_deferred_hardlink(
     entry: &ArchiveEntry,
-    link_path: &SafePath,
+    pending: &Unvetted<'static, Resolved>,
     config: &SecurityConfig,
     routing: &Routing<'_>,
     dest: &VirtualRoot,
@@ -671,15 +696,17 @@ fn verify_deferred_hardlink(
         .require_unambiguous(&entry.path, &target)
         .map_err(issue)?;
     hardlink_tracker
-        .check_hardlink_target(link_path, &target, dest, config, tree)
+        .check_hardlink_target(pending.as_path(), &target, dest, config, tree)
         .map_err(issue)?;
+    let ctx = ValidationContext::<VirtualTree>::new(config.allowed.symlinks.is_allowed());
+    let link_path = pending.vet_in(dest, config, &ctx, tree).map_err(issue)?;
     // A file over a file is accepted by the tree, but a hardlink cannot
     // replace one: it is created exclusively.
     let occupant = tree.occupant(link_path.as_path());
-    if let Some(issue) = repeat_issue(tree, link_path, entry, config) {
+    if let Some(issue) = repeat_issue(tree, &link_path, entry, config) {
         return Err(issue);
     }
-    let landed = tree.check_landing(link_path, Node::File, LandingLimits::Enforced);
+    let landed = tree.check_landing(&link_path, Node::File, LandingLimits::Enforced);
     let error = match (landed, occupant) {
         (Err(error), _) => error,
         (Ok(()), Some(occupant)) => PlaceError::Conflict(Conflict::already_exists(occupant)),

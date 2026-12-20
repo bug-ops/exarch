@@ -16,7 +16,9 @@ use super::DestDir;
 use super::SafePath;
 use super::safe_path::ParentCheck;
 use super::safe_path::Resolved;
+use super::safe_path::Unvetted;
 use super::safe_path::check_component_for;
+use crate::security::context::ValidationContext;
 use crate::security::fs_view::Containment;
 use crate::security::fs_view::FsView;
 use crate::security::fs_view::HostFs;
@@ -149,6 +151,41 @@ impl<P: ParentCheck> SafeSymlink<P> {
         config: &SecurityConfig,
         view: &V,
     ) -> Result<Self> {
+        Self::check_target_in(link.as_path(), target, root, config, view)?;
+        Ok(Self {
+            link: link.clone(),
+            target_path: target.to_path_buf(),
+        })
+    }
+
+    /// Checks the target of a symlink at `link`, before the link's parents
+    /// are vetted, so every front end reports the target's refusal first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the target.
+    pub(crate) fn check_in<'a, V: FsView>(
+        link: Unvetted<'a, P>,
+        target: &Path,
+        root: &V::Root,
+        config: &SecurityConfig,
+        view: &V,
+    ) -> Result<CheckedSymlink<'a, P>> {
+        Self::check_target_in(link.as_path(), target, root, config, view)?;
+        Ok(CheckedSymlink {
+            link,
+            target_path: target.to_path_buf(),
+        })
+    }
+
+    /// The checks of a symlink's target, which read only the link's path.
+    pub(crate) fn check_target_in<V: FsView>(
+        link: &Path,
+        target: &Path,
+        root: &V::Root,
+        config: &SecurityConfig,
+        view: &V,
+    ) -> Result<()> {
         require_symlinks_allowed(config)?;
 
         // 1.5. Reject empty targets: an empty target does not point anywhere
@@ -178,7 +215,7 @@ impl<P: ParentCheck> SafeSymlink<P> {
         // `SafePath::validate` (issue #491, GHSA-9ppj-qmqm-q256 class).
         if has_root_or_prefix(target) {
             return Err(ArchiveError::SymlinkEscape {
-                path: link.as_path().to_path_buf(),
+                path: link.to_path_buf(),
             });
         }
 
@@ -186,13 +223,13 @@ impl<P: ParentCheck> SafeSymlink<P> {
         // Windows, but keeps this check for other absolute-path shapes).
         if target.is_absolute() {
             return Err(ArchiveError::SymlinkEscape {
-                path: link.as_path().to_path_buf(),
+                path: link.to_path_buf(),
             });
         }
 
         // 2.5. Check target for banned components and depth (HIGH-005)
         let site = LinkSite {
-            link: link.as_path(),
+            link,
             kind: LinkKind::Symlink,
         };
         let target_depth = check_target_components(target, site, view.path_model(), config)?;
@@ -206,6 +243,12 @@ impl<P: ParentCheck> SafeSymlink<P> {
             .into());
         }
 
+        // The host refuses a target past its limit on `symlink()`; every front
+        // end gives that refusal at this one step.
+        view.path_model()
+            .check_link_target_length(target, LinkKind::Symlink)
+            .map_err(ArchiveError::Io)?;
+
         // 3-4. Verify the parent directory chain (not the link itself, which
         // extraction skips or replaces) contains no symlinks, and resolve the
         // target against the link's parent directory, following any on-disk
@@ -216,14 +259,9 @@ impl<P: ParentCheck> SafeSymlink<P> {
         // subsequent `..` traversal outside the extraction root (two-hop chain,
         // GHSA-83g3-92jg-28cx variant — issue #116).
         let resolved = view
-            .resolve_link_target(link.as_path(), target, LinkBase::LinkDirectory, root)
-            .map_err(|refusal| refusal.into_link_error(link.as_path(), LinkKind::Symlink))?;
-        config.check_landing(&resolved, root.as_path(), Landing::Link(site))?;
-
-        Ok(Self {
-            link: link.clone(),
-            target_path: target.to_path_buf(),
-        })
+            .resolve_link_target(link, target, LinkBase::LinkDirectory, root)
+            .map_err(|refusal| refusal.into_link_error(link, LinkKind::Symlink))?;
+        config.check_landing(&resolved, root.as_path(), Landing::Link(site))
     }
 
     /// Returns the validated link path.
@@ -247,6 +285,34 @@ impl<P: ParentCheck> SafeSymlink<P> {
     /// symlink.
     pub(crate) fn checked_target(&self) -> CheckedLinkTarget<'_> {
         CheckedLinkTarget(&self.target_path)
+    }
+}
+
+/// A symlink whose target passed its checks and whose parents are not vetted
+/// yet; [`Self::vet_in`] completes the validation.
+#[derive(Debug)]
+pub(crate) struct CheckedSymlink<'a, P: ParentCheck> {
+    link: Unvetted<'a, P>,
+    target_path: PathBuf,
+}
+
+impl<P: ParentCheck> CheckedSymlink<'_, P> {
+    /// Vets the parents of the link and yields the validated symlink.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of a parent that blocks the link.
+    pub(crate) fn vet_in<V: FsView>(
+        self,
+        root: &V::Root,
+        config: &SecurityConfig,
+        ctx: &ValidationContext<'_, V, P>,
+        view: &V,
+    ) -> Result<SafeSymlink<P>> {
+        Ok(SafeSymlink {
+            link: self.link.vet_in(root, config, ctx, view)?,
+            target_path: self.target_path,
+        })
     }
 }
 
@@ -462,7 +528,7 @@ fn resolve_through_symlinks_in<V: FsView>(
                     current = canonical_within(view, &current, start, root)?;
                 }
                 if !(start.starts_with(&current) || view.is_dir(&current)) || !current.pop() {
-                    return Err(Refusal::Unresolvable);
+                    return Err(Refusal::Escape);
                 }
             }
             std::path::Component::CurDir => {}
@@ -1236,8 +1302,8 @@ mod tests {
 
         #[test]
         fn parent_dir_after_missing_component_is_rejected() {
-            assert_matches!(host_resolve(|_| {}, "", "d/.."), Err(Refusal::Unresolvable));
-            assert_matches!(tree_resolve(|_| {}, "", "d/.."), Err(Refusal::Unresolvable));
+            assert_matches!(host_resolve(|_| {}, "", "d/.."), Err(Refusal::Escape));
+            assert_matches!(tree_resolve(|_| {}, "", "d/.."), Err(Refusal::Escape));
         }
 
         #[test]
@@ -1248,11 +1314,11 @@ mod tests {
                     "",
                     "f/.."
                 ),
-                Err(Refusal::Unresolvable)
+                Err(Refusal::Escape)
             );
             assert_matches!(
                 tree_resolve(|t| put(t, "f", Node::File), "", "f/.."),
-                Err(Refusal::Unresolvable)
+                Err(Refusal::Escape)
             );
         }
 

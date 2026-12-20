@@ -43,6 +43,7 @@ use crate::security::permissions::CreateMode;
 use crate::security::permissions::sanitize_permissions;
 use crate::security::quota::EntryCount;
 use crate::security::validator::Gated;
+use crate::security::validator::LinkTargetSource;
 use crate::security::validator::ValidatorCore;
 use crate::selection::EntryShape;
 use crate::types::SafePath;
@@ -50,6 +51,7 @@ use crate::types::SafeSymlink;
 use crate::types::safe_path::ParentCheck;
 #[cfg(not(any(unix, target_os = "wasi")))]
 use crate::types::safe_path::Resolved;
+use crate::types::safe_path::Unvetted;
 #[cfg(any(unix, target_os = "wasi"))]
 use crate::types::safe_path::Walked;
 
@@ -201,10 +203,10 @@ pub(crate) trait ExtractTarget {
 
     /// Validates a symlink entry and its target, or skips it when the
     /// selection leaves it out.
-    fn validate_symlink(
+    fn validate_symlink<'t>(
         &mut self,
         path: &Path,
-        target: &Path,
+        target: impl LinkTargetSource<'t>,
         size: EntrySize,
         tally: &mut Tally<'_>,
     ) -> Result<Admission<SafeSymlink<Self::Parent>>>;
@@ -279,7 +281,7 @@ pub(crate) trait ExtractTarget {
     /// Materializes a hardlink in the second pass, once every target exists.
     fn hardlink(
         &mut self,
-        link: &SafePath<Self::Parent>,
+        link: &Unvetted<'static, Self::Parent>,
         target: &HardlinkTarget,
         counted: EntryCount,
         tally: &mut Tally<'_>,
@@ -469,10 +471,10 @@ impl ExtractTarget for HostTarget<'_> {
         tally.admission(gated, path)
     }
 
-    fn validate_symlink(
+    fn validate_symlink<'t>(
         &mut self,
         path: &Path,
-        target: &Path,
+        target: impl LinkTargetSource<'t>,
         size: EntrySize,
         tally: &mut Tally<'_>,
     ) -> Result<Admission<SafeSymlink<HostParent>>> {
@@ -495,14 +497,12 @@ impl ExtractTarget for HostTarget<'_> {
         size: EntrySize,
         tally: &mut Tally<'_>,
     ) -> Result<Admission<ValidatedHardlink<HostParent>>> {
-        let ctx = host_context(&self.core, &self.root);
         let gated = self.core.validate_hardlink_in(
             path,
             target,
             size,
             self.root.dest(),
             &PinnedHostFs::new(&self.root, self.dirs),
-            &ctx,
         )?;
         tally.admission(gated, path)
     }
@@ -592,7 +592,7 @@ impl ExtractTarget for HostTarget<'_> {
     /// `HardlinkEscape`.
     fn hardlink(
         &mut self,
-        link: &SafePath<HostParent>,
+        link: &Unvetted<'static, HostParent>,
         target: &HardlinkTarget,
         counted: EntryCount,
         tally: &mut Tally<'_>,
@@ -603,7 +603,15 @@ impl ExtractTarget for HostTarget<'_> {
             file: target_file,
             len: target_size,
             mode: target_mode,
-        } = self.open_hardlink_target(link, target)?;
+        } = self.open_hardlink_target(link.as_path(), target)?;
+        let ctx = host_context(&self.core, &self.root);
+        let link = link.vet_in(
+            self.root.dest(),
+            self.config,
+            &ctx,
+            &PinnedHostFs::new(&self.root, self.dirs),
+        )?;
+        let link = &link;
         // The target may be a pre-existing file of the destination, so its mode
         // is sanitized like an archive mode: never setuid, setgid, sticky or
         // (unless allowed) world-writable, and never wider than the target.
@@ -721,11 +729,7 @@ impl HostTarget<'_> {
 
     /// Opens the content source of a hardlink and returns it with its `fstat`
     /// size and permission bits.
-    fn open_hardlink_target(
-        &self,
-        link: &SafePath<HostParent>,
-        target: &HardlinkTarget,
-    ) -> Result<OpenedTarget> {
+    fn open_hardlink_target(&self, link: &Path, target: &HardlinkTarget) -> Result<OpenedTarget> {
         let file = if target.has_parent_dir() {
             // A validated target may step out of a directory it entered
             // (`d/../f`); only the resolved form can be walked by name.
@@ -755,7 +759,7 @@ impl HostTarget<'_> {
 
     /// Opens a hardlink target by name, falling back to its resolved location
     /// when the final component is a symlink.
-    fn open_direct(&self, link: &SafePath<HostParent>, target: &HardlinkTarget) -> Result<File> {
+    fn open_direct(&self, link: &Path, target: &HardlinkTarget) -> Result<File> {
         let missing = || hardlink_target_missing(target.as_path());
         let (dir, leaf) = match self.dirs.open_parent(&self.root, target.as_path()) {
             Ok(opened) => opened,
@@ -790,11 +794,7 @@ impl HostTarget<'_> {
 
     /// Opens a hardlink target through its resolved, symlink-free location:
     /// a symlink created earlier in this extraction, or a path with `..`.
-    fn open_through_symlink(
-        &self,
-        link: &SafePath<HostParent>,
-        target: &HardlinkTarget,
-    ) -> Result<File> {
+    fn open_through_symlink(&self, link: &Path, target: &HardlinkTarget) -> Result<File> {
         let missing = || hardlink_target_missing(target.as_path());
         // The path-based `exists` only picks the error: a dangling link is a
         // missing target, not an escape.
@@ -802,17 +802,12 @@ impl HostTarget<'_> {
             return Err(missing());
         }
         let escape = || ArchiveError::HardlinkEscape {
-            path: link.as_path().to_path_buf(),
+            path: link.to_path_buf(),
         };
         let dest = self.root.dest();
         let resolved = PinnedHostFs::new(&self.root, self.dirs)
-            .resolve_link_target(
-                link.as_path(),
-                target.as_path(),
-                LinkBase::Destination,
-                dest,
-            )
-            .map_err(|refusal| refusal.into_link_error(link.as_path(), LinkKind::Hardlink))?;
+            .resolve_link_target(link, target.as_path(), LinkBase::Destination, dest)
+            .map_err(|refusal| refusal.into_link_error(link, LinkKind::Hardlink))?;
         let inside = resolved
             .strip_prefix(dest.as_path())
             .map_err(|_| escape())?;
@@ -965,7 +960,7 @@ mod tests {
         .into_admitted();
 
         let opened = target
-            .open_hardlink_target(&validated.link, &validated.target)
+            .open_hardlink_target(validated.link.as_path(), &validated.target)
             .unwrap();
 
         let mut content = String::new();

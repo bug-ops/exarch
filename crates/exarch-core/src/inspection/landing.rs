@@ -23,7 +23,7 @@ use crate::closed_enum::closed_enum;
 use crate::error::Violation;
 use crate::formats::common::is_extension_allowed;
 use crate::formats::common::require_symlink_creation;
-use crate::formats::common::symlink_target_too_large;
+use crate::formats::common::stored_target_too_long;
 use crate::formats::file_identity::FileIdentity;
 use crate::formats::file_identity::identity_of;
 use crate::formats::occupant::OccupiedSite;
@@ -49,6 +49,7 @@ use crate::security::fs_view::PlaceError;
 use crate::security::fs_view::Placement;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
+use crate::security::hardlink::CheckedHardlink;
 use crate::security::hardlink::HardlinkTracker;
 use crate::security::hardlink::require_hardlinks_allowed;
 use crate::security::hardlink::require_target_present;
@@ -60,6 +61,8 @@ use crate::selection::SelectionRun;
 use crate::sink::place_error;
 use crate::types::SafePath;
 use crate::types::SafeSymlink;
+use crate::types::safe_path::Resolved;
+use crate::types::safe_path::Unvetted;
 use crate::types::safe_symlink::require_symlinks_allowed;
 
 /// The destination-relative path an entry lands at, derived lexically.
@@ -572,7 +575,7 @@ impl ArchiveManifest {
 
     /// [`dispositions_on`](Self::dispositions_on) with the reason an entry is
     /// refused, the error extraction raises for it.
-    fn judgements<'a>(
+    pub(crate) fn judgements<'a>(
         &'a self,
         config: &SecurityConfig,
         volume: VolumeIdentity,
@@ -590,8 +593,6 @@ impl ArchiveManifest {
             keys: RunKeys::new(volume),
             claims: LandingClaims::default(),
         };
-        let is_hardlink =
-            |entry: &ArchiveEntry| matches!(entry.kind, ManifestEntryKind::Hardlink { .. });
         let selection = self.selection();
         // Extraction validates every path at the entry's own position but
         // creates hardlinks after every other entry, so a target that appears
@@ -601,17 +602,23 @@ impl ArchiveManifest {
         for entry in self.entries() {
             let screened = screen(entry, selection, config, &root, &tree);
             judged.push(match screened {
-                Ok(Gated::Admit(safe)) if is_hardlink(entry) => {
-                    match hardlink_escape_check(
-                        entry, &safe, selection, config, &root, &tree, &mut state,
-                    ) {
-                        Ok(()) => Judged::Deferred(safe),
+                Ok(Gated::Admit(unvetted)) => {
+                    let link = check_link_target(entry, &unvetted, selection, config, &root, &tree);
+                    match link {
+                        Ok(Some(checked)) => {
+                            state.hardlinks.record(checked, unvetted.as_path());
+                            Judged::Deferred(unvetted.into_owned())
+                        }
+                        Ok(None) => {
+                            Judged::Done(vet(&unvetted, config, &root, &tree).and_then(|safe| {
+                                land(
+                                    entry, &safe, selection, config, &root, &mut tree, &mut state,
+                                )
+                            }))
+                        }
                         Err(error) => Judged::Done(Err(error)),
                     }
                 }
-                Ok(Gated::Admit(safe)) => Judged::Done(land(
-                    entry, &safe, selection, config, &root, &mut tree, &mut state,
-                )),
                 Ok(Gated::Skip(kind)) => Judged::Done(Ok(Disposition::Skip(kind))),
                 Err(error) => Judged::Done(Err(error)),
             });
@@ -622,9 +629,15 @@ impl ArchiveManifest {
             .map(|(entry, judged)| {
                 let judgement = match judged {
                     Judged::Done(judgement) => judgement,
-                    Judged::Deferred(safe) => land(
-                        entry, &safe, selection, config, &root, &mut tree, &mut state,
-                    ),
+                    Judged::Deferred(unvetted) => {
+                        hardlink_prelude(entry, selection, config, &root, &tree, &state)
+                            .and_then(|()| vet(&unvetted, config, &root, &tree))
+                            .and_then(|safe| {
+                                land(
+                                    entry, &safe, selection, config, &root, &mut tree, &mut state,
+                                )
+                            })
+                    }
                 };
                 (entry, judgement)
             })
@@ -714,7 +727,7 @@ fn unusable_target(kind: LinkKind, target: &LinkTarget) -> ArchiveError {
         LinkTarget::Recorded(_) | LinkTarget::Missing => Violation::LinkTargetMissing(kind).into(),
         LinkTarget::Unread => Violation::LinkTargetUnread(kind).into(),
         LinkTarget::Unreadable => Violation::LinkTargetUnreadable(kind).into(),
-        LinkTarget::Oversized { bytes } => symlink_target_too_large(*bytes as u64),
+        LinkTarget::Oversized { .. } => stored_target_too_long(),
     }
 }
 
@@ -722,26 +735,24 @@ fn unusable_target(kind: LinkKind, target: &LinkTarget) -> ArchiveError {
 /// whose placement waits for every other entry.
 enum Judged {
     Done(Result<Disposition>),
-    Deferred(SafePath),
+    Deferred(Unvetted<'static, Resolved>),
 }
 
-/// The validation extraction does at an entry's own position: the path against
-/// the tree of the entries before it, then the selection.
-fn screen(
-    entry: &ArchiveEntry,
+/// The validation extraction does at an entry's own position before it vets
+/// the landing: the name against the selection.
+fn screen<'a>(
+    entry: &'a ArchiveEntry,
     selection: &EntrySelection,
     config: &SecurityConfig,
     root: &VirtualRoot,
     tree: &VirtualTree,
-) -> Result<Gated<SafePath>> {
-    let ctx = ValidationContext::<VirtualTree>::new(config.allowed.symlinks.is_allowed());
-    let original =
-        SafePath::validate_original_in(&entry.path, selection, root, config, &ctx, tree)?;
+) -> Result<Gated<Unvetted<'a, Resolved>>> {
+    let original = SafePath::<Resolved>::original_name(&entry.path, config, PathModel::Host)?;
     let run = SelectionRun {
         selection,
         hits: None,
     };
-    route_validated(run, original, entry.kind.shape(), root, config, &ctx, tree)
+    route_validated(run, original, entry.kind.shape(), root, config, tree)
 }
 
 /// The hardlink target extraction resolves for `entry`, after the policy and
@@ -759,27 +770,79 @@ fn mapped_hardlink_target<'a>(
     selection.mapped_link_target(&entry.path, target, config.allowed.absolute_paths)
 }
 
-/// Judges whether a hardlink's target resolves inside the destination, against
-/// the entries before it: extraction vets the target at the link's own
-/// position, so a `..` or a symlink hop through an entry that comes later does
-/// not resolve there yet, even though the link itself is created last.
-fn hardlink_escape_check(
+/// Judges the target of a link entry before its landing is vetted, as
+/// extraction does, so the first refusal agrees: a symlink's policy and target,
+/// and whether a hardlink's target resolves inside the destination against the
+/// entries before it. Extraction vets the target at the link's own position, so
+/// a `..` or a symlink hop through an entry that comes later does not resolve
+/// there yet, even though the link itself is created last.
+///
+/// A hardlink's checked target is returned for the caller to track once the
+/// landing is vetted.
+fn check_link_target(
     entry: &ArchiveEntry,
-    safe: &SafePath,
+    link: &Unvetted<'_, Resolved>,
     selection: &EntrySelection,
     config: &SecurityConfig,
     root: &VirtualRoot,
     tree: &VirtualTree,
-    state: &mut JudgeRun,
+) -> Result<Option<CheckedHardlink>> {
+    match &entry.kind {
+        ManifestEntryKind::Hardlink { target } => {
+            let mapped = mapped_hardlink_target(entry, target, selection, config)?;
+            HardlinkTracker::check_target_in(link.as_path(), &mapped, root, config, tree).map(Some)
+        }
+        ManifestEntryKind::Symlink { target } => {
+            require_symlinks_allowed(config)?;
+            require_symlink_creation()?;
+            match target {
+                LinkTarget::Recorded(t) => {
+                    SafeSymlink::<Resolved>::check_target_in(
+                        link.as_path(),
+                        t,
+                        root,
+                        config,
+                        tree,
+                    )?;
+                }
+                LinkTarget::Unread => {}
+                LinkTarget::Missing | LinkTarget::Unreadable | LinkTarget::Oversized { .. } => {
+                    return Err(unusable_target(LinkKind::Symlink, target));
+                }
+            }
+            Ok(None)
+        }
+        ManifestEntryKind::File { .. } | ManifestEntryKind::Directory => Ok(None),
+    }
+}
+
+/// What extraction settles about a hardlink before it vets the link's parents:
+/// that its target is unambiguous and present.
+fn hardlink_prelude(
+    entry: &ArchiveEntry,
+    selection: &EntrySelection,
+    config: &SecurityConfig,
+    root: &VirtualRoot,
+    tree: &VirtualTree,
+    state: &JudgeRun,
 ) -> Result<()> {
     let ManifestEntryKind::Hardlink { target } = &entry.kind else {
         return Ok(());
     };
     let mapped = mapped_hardlink_target(entry, target, selection, config)?;
-    state
-        .hardlinks
-        .validate_hardlink_in(safe, &mapped, root, config, tree)
-        .map(drop)
+    state.claims.require_unambiguous(&entry.path, &mapped)?;
+    require_target_present(&mapped, root, tree)
+}
+
+/// Vets the parents of an unvetted landing against the virtual tree.
+fn vet(
+    unvetted: &Unvetted<'_, Resolved>,
+    config: &SecurityConfig,
+    root: &VirtualRoot,
+    tree: &VirtualTree,
+) -> Result<SafePath> {
+    let ctx = ValidationContext::<VirtualTree>::new(config.allowed.symlinks.is_allowed());
+    unvetted.vet_in(root, config, &ctx, tree)
 }
 
 /// What extraction does with an entry it can act on, or the error it raises
@@ -804,28 +867,16 @@ fn land(
         claims.claim(selection, safe.as_path());
     }
     let node = match &entry.kind {
-        ManifestEntryKind::File { .. } => Node::File,
-        ManifestEntryKind::Hardlink { target } => {
-            let mapped = mapped_hardlink_target(entry, target, selection, config)?;
-            claims.require_unambiguous(&entry.path, &mapped)?;
-            require_target_present(&mapped, root, tree)?;
-            Node::File
-        }
+        ManifestEntryKind::File { .. } | ManifestEntryKind::Hardlink { .. } => Node::File,
         ManifestEntryKind::Directory => Node::Dir,
-        ManifestEntryKind::Symlink { target } => {
-            require_symlinks_allowed(config)?;
-            require_symlink_creation()?;
-            match target {
-                LinkTarget::Recorded(t) => {
-                    SafeSymlink::validate_in(safe, t, root, config, tree)?;
-                    Node::Symlink(t.clone())
-                }
-                LinkTarget::Unread => Node::OpaqueSymlink,
-                LinkTarget::Missing | LinkTarget::Unreadable | LinkTarget::Oversized { .. } => {
-                    return Err(unusable_target(LinkKind::Symlink, target));
-                }
+        // The target was checked before the landing was vetted.
+        ManifestEntryKind::Symlink { target } => match target {
+            LinkTarget::Recorded(t) => Node::Symlink(t.clone()),
+            LinkTarget::Unread => Node::OpaqueSymlink,
+            LinkTarget::Missing | LinkTarget::Unreadable | LinkTarget::Oversized { .. } => {
+                return Err(unusable_target(LinkKind::Symlink, target));
             }
-        }
+        },
     };
     match tree.project_landing_found(safe, node.clone(), LandingLimits::Enforced) {
         Ok(Placement::Held { occupant, .. }) if shape != EntryShape::Directory => {

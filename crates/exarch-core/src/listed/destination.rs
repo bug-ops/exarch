@@ -312,7 +312,10 @@ impl Visit<'_> {
         ) {
             Ok(Occupancy::Free) => {}
             Ok(Occupancy::Conflict(occupant)) => {
-                self.conflicts.push(OccupiedPath::at(rel, Some(occupant)));
+                self.conflicts.push(match landing.kind() {
+                    LandingKind::ImplicitParent => OccupiedPath::parent_at(rel, Some(occupant)),
+                    LandingKind::Entry(_) => OccupiedPath::at(rel, Some(occupant)),
+                });
             }
             Err(ArchiveError::Io(error))
                 if is_below_a_conflict(&error, !self.conflicts.is_empty()) => {}

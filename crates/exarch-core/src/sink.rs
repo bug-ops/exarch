@@ -78,12 +78,14 @@ use crate::security::permissions::CreateMode;
 use crate::security::permissions::SanitizedMode;
 use crate::security::quota::AdmittedSize;
 use crate::security::quota::EntryCount;
+use crate::security::validator::LinkTargetSource;
 use crate::security::validator::ValidatorCore;
 use crate::selection::EntryShape;
 use crate::types::CheckedLinkTarget;
 use crate::types::SafePath;
 use crate::types::SafeSymlink;
 use crate::types::safe_path::Resolved;
+use crate::types::safe_path::Unvetted;
 
 /// What a sink extraction honours of [`ExtractionOptions`].
 ///
@@ -858,10 +860,10 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
         Ok(admission)
     }
 
-    fn validate_symlink(
+    fn validate_symlink<'t>(
         &mut self,
         path: &Path,
-        target: &Path,
+        target: impl LinkTargetSource<'t>,
         size: EntrySize,
         tally: &mut Tally<'_>,
     ) -> Result<Admission<SafeSymlink>> {
@@ -871,7 +873,10 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
             .validate_symlink_in(path, target, size, &self.root, &self.tree, &ctx)?;
         let admission = tally.admission(gated.map(|validated| validated.symlink), path)?;
         if let Admission::Admit(symlink) = &admission {
-            self.check_limits(symlink.link().as_path(), Some((target, LinkKind::Symlink)))?;
+            self.check_limits(
+                symlink.link().as_path(),
+                Some((symlink.target_path(), LinkKind::Symlink)),
+            )?;
         }
         Ok(admission)
     }
@@ -883,10 +888,9 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
         size: EntrySize,
         tally: &mut Tally<'_>,
     ) -> Result<Admission<ValidatedHardlink>> {
-        let ctx = self.core.context();
         let gated = self
             .core
-            .validate_hardlink_in(path, target, size, &self.root, &self.tree, &ctx)?;
+            .validate_hardlink_in(path, target, size, &self.root, &self.tree)?;
         let admission = tally.admission(gated, path)?;
         if let Admission::Admit(validated) = &admission {
             self.check_limits(
@@ -1030,7 +1034,7 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
 
     fn hardlink(
         &mut self,
-        link: &SafePath,
+        link: &Unvetted<'static, Resolved>,
         target: &HardlinkTarget,
         counted: EntryCount,
         tally: &mut Tally<'_>,
@@ -1039,7 +1043,7 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
             .require_unambiguous_target(link.as_path(), target.as_path())?;
         let config = self.config;
         let target = &HardlinkTracker::new().validate_hardlink_in(
-            link,
+            link.as_path(),
             target.as_path(),
             &self.root,
             config,
@@ -1055,6 +1059,8 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
                 target: target.as_path().to_path_buf(),
             }));
         }
+        let ctx = self.core.context();
+        let link = &link.vet_in(&self.root, config, &ctx, &self.tree)?;
         if let Some(occupant) = self.tree.occupant(link.as_path()) {
             let policy = OccupantPolicy::of(tally.options);
             let arriving = EntryShape::Link(LinkKind::Hardlink);

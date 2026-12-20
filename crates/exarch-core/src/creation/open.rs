@@ -10,6 +10,7 @@ use crate::ArchiveError;
 use crate::Limit;
 use crate::Result;
 use crate::Skip;
+use crate::creation::source::SourceStat;
 use crate::creation::source::source_error;
 use crate::creation::walker::FilteredEntry;
 use crate::creation::walker::over_limit;
@@ -19,11 +20,11 @@ use crate::formats::file_identity::IdentityCheck;
 use crate::formats::file_identity::identity_of;
 use crate::formats::io_marker::IoMarker;
 use std::fs::File;
-use std::fs::Metadata;
 use std::io;
 use std::io::Read;
 use std::num::NonZeroU64;
 use std::path::Path;
+use walkdir::cursor::Dir;
 
 /// Whether a creation source may be reached through a symbolic link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,27 +61,33 @@ pub(crate) struct WalkedSource {
 }
 
 impl WalkedSource {
-    /// Records the entry at `path` that the walk described with `metadata`,
-    /// and the directory that holds it. On Unix the entry's identity is the
-    /// one in `metadata`, so it is never read a second time.
+    /// Records the entry at `path` that the walk described with `stat`, and
+    /// the directory that holds it. On Unix the entry's identity is the one in
+    /// `stat`, so it is never read a second time, and the directory is the
+    /// handle `parent` when the walk holds one, the directory named by `path`
+    /// otherwise.
     ///
     /// # Errors
     ///
     /// A source error when an identity cannot be read; a source that cannot
     /// be inspected is never recorded as unknown.
-    pub(crate) fn of(path: &Path, metadata: &Metadata) -> Result<Self> {
+    pub(crate) fn of(path: &Path, stat: &SourceStat, parent: Option<&Dir>) -> Result<Self> {
         #[cfg(unix)]
         {
-            let parent = parent_of(path);
-            let parent_metadata = std::fs::metadata(parent).map_err(|e| source_error(parent, e))?;
+            let parent_stat = if let Some(dir) = parent {
+                SourceStat::of_dir(dir).map_err(|e| source_error(path, e))?
+            } else {
+                let directory = parent_of(path);
+                SourceStat::stat(directory).map_err(|e| source_error(directory, e))?
+            };
             Ok(Self {
-                file: FileIdentity::of_metadata(metadata),
-                parent: FileIdentity::of_metadata(&parent_metadata),
+                file: stat.identity(),
+                parent: parent_stat.identity(),
             })
         }
         #[cfg(not(unix))]
         {
-            let _ = metadata;
+            let _ = (stat, parent);
             Ok(Self {
                 file: identity_of(path).map_err(|e| source_error(path, e))?,
             })
@@ -106,7 +113,7 @@ impl WalkedSource {
 /// check is all that is left. This is deliberately stricter than the backup
 /// check in `staging::replace`, which accepts an unknown identity: there the
 /// alternative is leaving a backup behind, here it is reading another object.
-fn differs(now: FileIdentity, then: FileIdentity) -> bool {
+pub(crate) fn differs(now: FileIdentity, then: FileIdentity) -> bool {
     match now.check(then) {
         IdentityCheck::Same => false,
         IdentityCheck::Different => true,
@@ -131,20 +138,20 @@ fn parent_of(path: &Path) -> &Path {
 #[derive(Debug)]
 pub(crate) struct VerifiedSource {
     file: File,
-    metadata: Metadata,
+    stat: SourceStat,
 }
 
 impl VerifiedSource {
     /// The size of the opened handle in bytes.
     pub(crate) fn size(&self) -> u64 {
-        self.metadata.len()
+        self.stat.size()
     }
 
     /// Splits into the handle and a reader bound to the handle's size, so the
     /// bytes copied can never differ from the size the header states.
-    pub(crate) fn into_exact(self) -> (Metadata, ExactReader<File>) {
-        let size = self.metadata.len();
-        (self.metadata, ExactReader::new(self.file, size))
+    pub(crate) fn into_exact(self) -> (SourceStat, ExactReader<File>) {
+        let size = self.stat.size();
+        (self.stat, ExactReader::new(self.file, size))
     }
 }
 
@@ -166,11 +173,11 @@ pub(crate) fn open_source(
     links: LinkPolicy,
 ) -> Result<VerifiedSource> {
     let file = open_nonblocking(path, walked, links)?;
-    let metadata = file.metadata().map_err(|e| source_error(path, e))?;
-    if !metadata.is_file() || differs(FileIdentity::of_file(&file), walked.file) {
+    let stat = SourceStat::of_file(&file).map_err(|e| source_error(path, e))?;
+    if !stat.is_file() || differs(FileIdentity::of_file(&file), walked.file) {
         return Err(changed(path));
     }
-    Ok(VerifiedSource { file, metadata })
+    Ok(VerifiedSource { file, stat })
 }
 
 /// The outcome of opening a source under the per-file size limit.
@@ -392,7 +399,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
         std::fs::write(&path, "hello").unwrap();
-        let walked = WalkedSource::of(&path, &std::fs::symlink_metadata(&path).unwrap()).unwrap();
+        let walked = WalkedSource::of(&path, &SourceStat::lstat(&path).unwrap(), None).unwrap();
         let source = open_source(&path, walked, LinkPolicy::Refuse).unwrap();
         assert_eq!(source.size(), 5);
     }
@@ -406,7 +413,8 @@ mod tests {
         std::fs::write(&opened_path, "other").unwrap();
         let walked = WalkedSource::of(
             &walked_path,
-            &std::fs::symlink_metadata(&walked_path).unwrap(),
+            &SourceStat::lstat(&walked_path).unwrap(),
+            None,
         )
         .unwrap();
         assert_matches!(
@@ -423,7 +431,7 @@ mod tests {
         let secret = dir.path().join("secret.txt");
         std::fs::write(&path, "hello").unwrap();
         std::fs::write(&secret, "secret").unwrap();
-        let walked = WalkedSource::of(&path, &std::fs::symlink_metadata(&path).unwrap()).unwrap();
+        let walked = WalkedSource::of(&path, &SourceStat::lstat(&path).unwrap(), None).unwrap();
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&secret, &path).unwrap();
         assert_matches!(
@@ -438,7 +446,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pipe");
         crate::test_utils::make_fifo(&path);
-        let walked = WalkedSource::of(&path, &std::fs::symlink_metadata(&path).unwrap()).unwrap();
+        let walked = WalkedSource::of(&path, &SourceStat::lstat(&path).unwrap(), None).unwrap();
         assert_matches!(
             open_source(&path, walked, LinkPolicy::Refuse),
             Err(ArchiveError::SourceChanged { .. })
@@ -463,10 +471,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("a.txt");
         std::fs::write(&real, "hello").unwrap();
-        let metadata = std::fs::symlink_metadata(&real).unwrap();
+        let stat = SourceStat::lstat(&real).unwrap();
         let missing = dir.path().join("gone").join("a.txt");
         assert_matches!(
-            WalkedSource::of(&missing, &metadata),
+            WalkedSource::of(&missing, &stat, None),
             Err(ArchiveError::SourceNotFound { .. })
         );
     }

@@ -18,6 +18,7 @@ use crate::Result;
 use crate::SecurityConfig;
 use crate::StoredTargets;
 use crate::Violation;
+use crate::VolumeIdentity;
 use crate::encryption::Credentials;
 #[cfg(test)]
 use crate::error::QuotaResource;
@@ -27,7 +28,7 @@ use crate::formats::common::check_entry_name_limits;
 use crate::formats::common::is_extension_allowed;
 use crate::formats::common::normalize_entry_name;
 use crate::formats::common::open_archive;
-use crate::formats::common::symlink_target_too_large;
+use crate::formats::common::stored_target_too_long;
 use crate::formats::compression::CompressionCodec;
 use crate::formats::compression::DecoderLimits;
 use crate::formats::detect::ArchiveType;
@@ -348,13 +349,54 @@ fn reserve_entry(
 
 /// Settles what only a whole strict listing decides: an include pattern that
 /// matched no entry. The pre-flight leaves that to `verify`, which reports it.
-fn finish_listing(manifest: ArchiveManifest, mode: ListMode) -> Result<ArchiveManifest> {
+fn finish_listing(
+    manifest: ArchiveManifest,
+    config: &SecurityConfig,
+    mode: ListMode,
+) -> Result<ArchiveManifest> {
     if mode == ListMode::Strict {
         manifest.selection().require_includes_matched(
             manifest.entries().iter().map(|entry| entry.path.as_path()),
         )?;
+        refuse_looked_up_long_components(&manifest, config)?;
     }
     Ok(manifest)
+}
+
+/// Refuses a symlink whose target has a component past the host's name limit
+/// that resolution looks up, which only the judgement of the whole tree can
+/// tell from a component below a missing name.
+///
+/// The judgement is independent of the link policy, as the total-length rule
+/// is, so a bare listing and one that allows links agree with `verify` and
+/// extraction. An archive without such a target pays nothing.
+fn refuse_looked_up_long_components(
+    manifest: &ArchiveManifest,
+    config: &SecurityConfig,
+) -> Result<()> {
+    let has_long_component = |entry: &ArchiveEntry| match &entry.kind {
+        ManifestEntryKind::Symlink {
+            target: LinkTarget::Recorded(target),
+        } => PathModel::Host.check_name_lengths(target).is_err(),
+        _ => false,
+    };
+    if !manifest.entries().iter().any(has_long_component) {
+        return Ok(());
+    }
+    let judging = config
+        .clone()
+        .with_allow_symlinks(true)
+        .with_allow_hardlinks(true);
+    manifest
+        .judgements(&judging, VolumeIdentity::default())
+        .filter(|(entry, _)| has_long_component(entry))
+        .find_map(|(_, judged)| match judged {
+            Err(ArchiveError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidFilename => {
+                Some(Err(ArchiveError::Io(error)))
+            }
+            _ => None,
+        })
+        .unwrap_or(Ok(()))
 }
 
 /// What [`reserve_entry`] charged an entry to.
@@ -566,7 +608,7 @@ fn list_tar_entries<R: std::io::Read>(
         (None, ListMode::VerifyPreflight) => {}
     }
 
-    finish_listing(manifest, list_mode)
+    finish_listing(manifest, config, list_mode)
 }
 
 /// Classifies the target of a TAR symlink or hardlink entry; any other entry
@@ -810,7 +852,8 @@ pub(crate) fn list_zip_reader<R: Read + Seek>(
                 })
             })?;
             let declared = sym_entry.size();
-            if list_mode == ListMode::VerifyPreflight && declared > MAX_SYMLINK_TARGET_BYTES as u64
+            if (list_mode == ListMode::VerifyPreflight || is_left_out(config, &path))
+                && declared > MAX_SYMLINK_TARGET_BYTES as u64
             {
                 LinkTarget::Oversized {
                     bytes: usize::try_from(declared).unwrap_or(usize::MAX),
@@ -841,7 +884,7 @@ pub(crate) fn list_zip_reader<R: Read + Seek>(
         manifest.add_entry(archive_entry)?;
     }
 
-    finish_listing(manifest, list_mode)
+    finish_listing(manifest, config, list_mode)
 }
 
 /// Lists entries from an already-opened 7z source reader.
@@ -885,7 +928,7 @@ pub(crate) fn list_sevenz_parsed<R: Read + Seek>(
     let targets = SevenZTargets::of(pass_mode, config.allowed.symlinks.is_allowed());
     let settle_header_targets = |manifest: &mut ArchiveManifest| {
         deliver_undecoded_links(header, links.indices(), &mut |index, outcome| {
-            record_link_target(manifest, &links, list_mode, index, outcome)
+            record_link_target(manifest, &links, config, list_mode, index, outcome)
         })
         .map(drop)
     };
@@ -904,7 +947,7 @@ pub(crate) fn list_sevenz_parsed<R: Read + Seek>(
             config,
             &links,
             &mut |index, outcome| {
-                record_link_target(&mut manifest, &links, list_mode, index, outcome)
+                record_link_target(&mut manifest, &links, config, list_mode, index, outcome)
             },
         )?,
         SevenZTargets::Capture(pass) => {
@@ -916,7 +959,7 @@ pub(crate) fn list_sevenz_parsed<R: Read + Seek>(
             verify_sevenz_blocks(header, &mut source, pass, progress, &slots, Some(capture))?;
         }
     }
-    finish_listing(manifest, list_mode)
+    finish_listing(manifest, config, list_mode)
 }
 
 /// How a 7z listing settles the targets of its Unix symlinks, which every
@@ -957,14 +1000,27 @@ impl<'p, 'c> SevenZTargets<'p, 'c> {
 fn record_link_target(
     manifest: &mut ArchiveManifest,
     links: &LinkTable<EntryPosition>,
+    config: &SecurityConfig,
     mode: ListMode,
     index: FileIndex,
     outcome: LinkOutcome,
 ) -> Result<()> {
     if let Some(&position) = links.get(index) {
-        manifest.set_link_target(position, link_target_of(outcome, mode)?);
+        let left_out = manifest
+            .entry_at(position)
+            .is_some_and(|entry| is_left_out(config, &entry.path));
+        manifest.set_link_target(position, link_target_of(outcome, mode, left_out)?);
     }
     Ok(())
+}
+
+/// Whether the selection leaves the entry at `path` out, so its link target is
+/// never read or judged.
+fn is_left_out(config: &SecurityConfig, path: &Path) -> bool {
+    config
+        .selection
+        .lexical_landing(path, NodeKind::NonDirectory)
+        .is_none()
 }
 
 /// What a link target that was asked for becomes in the manifest.
@@ -973,12 +1029,12 @@ fn record_link_target(
 /// target; the verify pre-flight records both for `verify_entry` to report. A
 /// target that could not be read is [`LinkTarget::Unreadable`] in both:
 /// corrupt or refused data never fails the listing.
-fn link_target_of(outcome: LinkOutcome, mode: ListMode) -> Result<LinkTarget> {
+fn link_target_of(outcome: LinkOutcome, mode: ListMode, left_out: bool) -> Result<LinkTarget> {
     match outcome {
         Ok(StoredLinkTarget::Read(target)) => classify_link_target(target, LinkKind::Symlink, mode),
         Ok(StoredLinkTarget::Oversized { bytes }) => match mode {
-            ListMode::Strict => Err(symlink_target_too_large(bytes)),
-            ListMode::VerifyPreflight => Ok(LinkTarget::Oversized {
+            ListMode::Strict if !left_out => Err(stored_target_too_long()),
+            ListMode::Strict | ListMode::VerifyPreflight => Ok(LinkTarget::Oversized {
                 bytes: usize::try_from(bytes).unwrap_or(usize::MAX),
             }),
         },
@@ -1211,20 +1267,14 @@ fn validate_link_target(target: &Path, kind: LinkKind, mode: ListMode) -> Result
 /// Validates a link target found during listing and classifies it once.
 ///
 /// A target beyond the host's name limits is never retained: bare listing
-/// rejects it (a hardlink target as the same `Io` refusal extraction and
-/// `verify` give), and the verify pre-flight keeps only its length so the
+/// rejects it with the same `Io` refusal extraction and `verify` give, and the
+/// verify pre-flight keeps only its length so the
 /// report can flag it without the manifest growing with the target.
 fn classify_link_target(target: PathBuf, kind: LinkKind, mode: ListMode) -> Result<LinkTarget> {
     validate_link_target(&target, kind, mode)?;
     match LinkTarget::classify(target, kind) {
-        LinkTarget::Oversized { .. } if mode == ListMode::Strict && kind == LinkKind::Hardlink => {
+        LinkTarget::Oversized { .. } if mode == ListMode::Strict => {
             Err(ArchiveError::Io(name_too_long()))
-        }
-        LinkTarget::Oversized { bytes } if mode == ListMode::Strict => {
-            Err(ArchiveError::from(Malformation::LinkTargetTooLong {
-                kind,
-                bytes,
-            }))
         }
         classified => Ok(classified),
     }
@@ -3445,7 +3495,7 @@ mod tests {
                 &strict,
                 &mut ListPass::strict()
             ),
-            Err(ArchiveError::SecurityViolation { .. })
+            Err(ArchiveError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidFilename
         );
 
         let mut archive =

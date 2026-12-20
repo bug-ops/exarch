@@ -275,65 +275,42 @@ enum Divergence {
     /// Intended: `verify` warns that a repeated landing fails an extraction
     /// that does not skip duplicates; the default one skips and succeeds.
     RepeatedLandingWarning,
-    /// Defect (#1450): a name or link target past a host limit is judged at
-    /// another step by each command, or by one of them only.
-    OverLong,
-    /// Defect (#1451): one entry has both an occupied landing and a faulty
-    /// link, and each command reports the other one first.
-    OccupantBeforeLink,
-    /// Defect (#1452): a hardlink whose target resolves to the destination root
-    /// is a directory target for `verify` and a path traversal for extraction.
-    HardlinkToRoot,
+    /// An entry whose own name is past the host limit never reaches the
+    /// manifest, so `verify` reports the name where extraction judges the entry
+    /// by the selection first.
+    OverLongEntryName,
 }
 
 fn is_over_long(text: &str) -> bool {
     text.len() > 1023 || text.split('/').any(|component| component.len() > 255)
 }
 
-fn has_over_long(items: &[Item]) -> bool {
+fn has_over_long_entry_name(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
-        Item::File(name) | Item::Dir(name) | Item::Anti(name) => is_over_long(name),
-        Item::Sym(name, target) | Item::Hard(name, target) => {
-            is_over_long(name) || is_over_long(target)
-        }
+        Item::File(name)
+        | Item::Dir(name)
+        | Item::Anti(name)
+        | Item::Sym(name, _)
+        | Item::Hard(name, _) => is_over_long(name),
     })
 }
 
 /// Which listed divergence explains verdicts that do not agree.
 fn listed(items: &[Item], v: &Verdicts) -> Option<Divergence> {
     let sub_code = |r: &Refusal, code: &str| r.sub_code == Some(code);
-    let name_too_long = |r: &Refusal| r.io_kind == Some(std::io::ErrorKind::InvalidFilename);
     if v.extract.is_none() && v.verify.iter().all(|r| sub_code(r, "OUTPUT_CONFLICT")) {
         return Some(Divergence::RepeatedLandingWarning);
     }
-    if has_over_long(items)
-        && (v.verify.iter().chain(&v.extract).any(name_too_long)
-            || v.extract
-                .as_ref()
-                .is_some_and(|r| sub_code(r, "LINK_TARGET")))
-    {
-        return Some(Divergence::OverLong);
-    }
-    let extract = v.extract.as_ref()?;
-    if v.verify.is_empty() {
-        return None;
-    }
-    if v.detail.contains("hardlink target is a directory")
-        && v.verify.iter().any(|r| sub_code(r, "LINK_TARGET"))
-        && extract.code == ErrorCode::PathTraversal
-    {
-        return Some(Divergence::HardlinkToRoot);
-    }
-    let occupant = v
-        .verify
-        .iter()
-        .any(|r| r.code == ErrorCode::OutputExists || sub_code(r, "EXISTING_SYMLINK"));
-    let link_fault = matches!(
-        extract.code,
-        ErrorCode::HardlinkEscape | ErrorCode::SymlinkEscape | ErrorCode::PathTraversal
-    ) || sub_code(extract, "LINK_TARGET")
-        || sub_code(extract, "LINK_POLICY");
-    (occupant && link_fault).then_some(Divergence::OccupantBeforeLink)
+    let name_too_long = |r: &Refusal| {
+        r.code == ErrorCode::IoError && r.io_kind == Some(std::io::ErrorKind::InvalidFilename)
+    };
+    // Both refuse: `verify` only for the name, extraction first for a policy
+    // the selection decides. Any other extraction outcome is a real mismatch.
+    let routed_first = v.extract.as_ref().is_some_and(|r| {
+        r.code == ErrorCode::SecurityViolation && r.sub_code == Some("LINK_POLICY")
+    });
+    (has_over_long_entry_name(items) && routed_first && v.verify.iter().all(name_too_long))
+        .then_some(Divergence::OverLongEntryName)
 }
 
 /// The verdicts that do not agree, and the items they were given for.
@@ -561,7 +538,7 @@ fn verify_and_extract_agree_on_the_regression_shapes() {
 #[test]
 fn every_listed_divergence_still_diverges() {
     let long = "n".repeat(300);
-    let cases: [(Divergence, Format, Vec<Item>, Setup); 6] = [
+    let cases: [(Divergence, Format, Vec<Item>, Setup); 2] = [
         (
             Divergence::RepeatedLandingWarning,
             Format::Tar,
@@ -569,36 +546,10 @@ fn every_listed_divergence_still_diverges() {
             Setup::Links,
         ),
         (
-            Divergence::OverLong,
-            Format::Zip,
-            vec![sym("b", &long_path())],
-            Setup::LinksExcludingB,
-        ),
-        // Verify refuses, extraction skips the duplicate.
-        (
-            Divergence::OverLong,
-            Format::Tar,
-            vec![dir("a/x"), sym("a/x", &long_path())],
-            Setup::Links,
-        ),
-        // Different refusals.
-        (
-            Divergence::OverLong,
+            Divergence::OverLongEntryName,
             Format::Tar,
             vec![sym(&long, "f")],
             Setup::LinksFlattened,
-        ),
-        (
-            Divergence::OccupantBeforeLink,
-            Format::Tar,
-            vec![file("a"), hard("a/x", "l")],
-            Setup::Links,
-        ),
-        (
-            Divergence::HardlinkToRoot,
-            Format::Tar,
-            vec![hard("a", ".")],
-            Setup::Links,
         ),
     ];
     for (expected, format, items, setup) in cases {

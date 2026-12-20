@@ -1077,6 +1077,11 @@ pub(crate) fn refuse_unadmitted_symlink_landing(
                 ..
             },
         ) => Err(replaces_symlink(rel, maker())),
+        // A link whose target the host cannot even look up does not resolve
+        // to a directory: the same refusal `verify` and the sinks give.
+        Err(ArchiveError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidFilename => {
+            Err(replaces_symlink(rel, maker()))
+        }
         Ok(()) | Err(_) => Ok(()),
     }
 }
@@ -1311,22 +1316,20 @@ pub(crate) const MAX_STORED_SYMLINK_TARGET: u64 =
 ///
 /// # Errors
 ///
-/// Returns `SecurityViolation` when `size` exceeds
+/// Returns the `Io` refusal of [`stored_target_too_long`] when `size` exceeds
 /// [`MAX_STORED_SYMLINK_TARGET`].
 pub(crate) fn check_symlink_target_size(size: u64) -> Result<()> {
     if size > MAX_STORED_SYMLINK_TARGET {
-        return Err(symlink_target_too_large(size));
+        return Err(stored_target_too_long());
     }
     Ok(())
 }
 
-/// The refusal for a stored symlink target of `size` bytes above the limit.
-pub(crate) fn symlink_target_too_large(size: u64) -> ArchiveError {
-    Violation::LinkTargetTooLarge {
-        size,
-        max: MAX_STORED_SYMLINK_TARGET,
-    }
-    .into()
+/// The refusal for a stored symlink target above the host's symlink target
+/// limit: the I/O refusal the host gives on `symlink()`, as for a target in
+/// the header.
+pub(crate) fn stored_target_too_long() -> ArchiveError {
+    ArchiveError::Io(crate::security::fs_view::name_too_long())
 }
 
 /// Decodes the bytes of a stored symlink target.

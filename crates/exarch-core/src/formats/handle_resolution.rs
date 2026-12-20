@@ -41,6 +41,7 @@ use std::path::PathBuf;
 
 use crate::ArchiveError;
 use crate::OccupiedBy;
+use crate::Violation;
 #[cfg(any(unix, target_os = "wasi"))]
 use crate::formats::common::errno_is;
 use crate::formats::pinned_dir::Leaf;
@@ -116,7 +117,9 @@ impl Refusal {
 
     /// The error validation of a link of `kind` at `link` reports.
     ///
-    /// A verdict on the path becomes the escape error of `kind`; a failure
+    /// A verdict that the path leaves the destination becomes the escape error
+    /// of `kind`, one that it cannot be resolved becomes
+    /// [`Violation::LinkTargetUnresolvable`]; a failure
     /// that says nothing about the path stays an I/O error for both kinds, so
     /// a retry with more resources is told apart from a hostile archive.
     pub(crate) fn into_link_error(self, link: &Path, kind: LinkKind) -> ArchiveError {
@@ -126,13 +129,14 @@ impl Refusal {
             }
             Self::ShortNameAlias(alias) => alias.into_violation().into(),
             Self::ParentSymlink { parent, by } => ParentBlocker::Symlink.error(link, &parent, by),
-            Self::Escape | Self::Unresolvable => {
+            Self::Escape => {
                 let path = link.to_path_buf();
                 match kind {
                     LinkKind::Symlink => ArchiveError::SymlinkEscape { path },
                     LinkKind::Hardlink => ArchiveError::HardlinkEscape { path },
                 }
             }
+            Self::Unresolvable => Violation::LinkTargetUnresolvable(kind).into(),
         }
     }
 
@@ -639,7 +643,6 @@ impl<'r> LinkCursor<'r> {
 #[expect(clippy::unwrap_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
-    use crate::Violation;
     use std::assert_matches;
     use std::ffi::OsStr;
     use std::os::unix::fs::symlink;
@@ -713,7 +716,9 @@ mod tests {
         }
         assert_matches!(
             Refusal::Unresolvable.into_link_error(Path::new("l"), LinkKind::Symlink),
-            ArchiveError::SymlinkEscape { .. }
+            ArchiveError::SecurityViolation {
+                kind: Violation::LinkTargetUnresolvable(LinkKind::Symlink)
+            }
         );
     }
 
@@ -739,12 +744,16 @@ mod tests {
                 }
             );
         }
-        for verdict in [Refusal::Escape, Refusal::Unresolvable] {
-            assert_matches!(
-                verdict.into_link_error(link, LinkKind::Hardlink),
-                ArchiveError::HardlinkEscape { path } if path == link
-            );
-        }
+        assert_matches!(
+            Refusal::Escape.into_link_error(link, LinkKind::Hardlink),
+            ArchiveError::HardlinkEscape { path } if path == link
+        );
+        assert_matches!(
+            Refusal::Unresolvable.into_link_error(link, LinkKind::Hardlink),
+            ArchiveError::SecurityViolation {
+                kind: Violation::LinkTargetUnresolvable(LinkKind::Hardlink)
+            }
+        );
         assert_matches!(
             Refusal::Escape.into_link_error(link, LinkKind::Symlink),
             ArchiveError::SymlinkEscape { path } if path == link

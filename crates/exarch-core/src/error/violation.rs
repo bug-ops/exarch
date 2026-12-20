@@ -1120,7 +1120,7 @@ mod tests {
     /// The text of each `one_of_each` row, in order; byte-identical to the
     /// pre-typing messages (verified by the security audit), and callers match
     /// on them, so a wording change must be a deliberate edit here.
-    const EXPECTED_TEXT: [&str; 49] = [
+    const EXPECTED_TEXT: [&str; 50] = [
         "empty path not allowed",
         "path contains null bytes: p",
         "path contains null bytes - potential security issue",
@@ -1140,6 +1140,7 @@ mod tests {
         "symlink target is missing",
         "symlink target was not read, so it cannot be validated",
         "symlink target could not be read, so it cannot be validated",
+        "symlink target cannot be resolved",
         "symlink detected in 7z archive: n (Windows reparse point attribute set). Its target cannot be read due to sevenz-rust2 API limitations.",
         "symlinks not allowed",
         "hardlinks not allowed",

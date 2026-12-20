@@ -1819,6 +1819,14 @@ impl OccupiedPath {
     pub(crate) fn at(rel: &std::path::Path, occupant: Option<crate::PathOccupant>) -> Self {
         Self::new(rel.components().collect(), occupant)
     }
+
+    /// [`Self::at`] for a path that blocks the entry as one of its parents.
+    pub(crate) fn parent_at(rel: &std::path::Path, occupant: Option<crate::PathOccupant>) -> Self {
+        Self {
+            role: ConflictRole::Parent,
+            ..Self::at(rel, occupant)
+        }
+    }
 }
 
 /// Renders the patterns of [`ArchiveError::UnmatchedInclude`] separated by

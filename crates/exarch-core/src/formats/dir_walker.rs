@@ -568,13 +568,17 @@ fn file_parent(
     entry: &Path,
 ) -> ArchiveError {
     match missing {
-        Missing::Create | Missing::Vet => OccupiedSite::Host(root).refuse(
-            walked,
-            Some(Occupant::File),
-            occupied_by(Some(Occupant::File), || {
+        Missing::Create | Missing::Vet => {
+            let site = OccupiedSite::Host(root);
+            let by = occupied_by(Some(Occupant::File), || {
                 root.created().created_here(parent, leaf, walked)
-            }),
-        ),
+            });
+            if entry.components().count() > walked.components().count() {
+                site.refuse_parent(walked, Some(Occupant::File), by)
+            } else {
+                site.refuse(walked, Some(Occupant::File), by)
+            }
+        }
         Missing::Fail => ParentBlocker::file_io_error(entry, walked),
     }
 }

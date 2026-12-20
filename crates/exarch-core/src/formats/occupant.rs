@@ -210,12 +210,27 @@ impl OccupiedSite<'_> {
         occupant: Option<Occupant>,
         by: OccupiedBy,
     ) -> ArchiveError {
+        self.refuse_as(crate::OccupiedPath::at(rel, occupant), by)
+    }
+
+    /// [`Self::refuse`] for a path that blocks the entry as one of its
+    /// parents rather than as its own landing.
+    pub(crate) fn refuse_parent(
+        self,
+        rel: &Path,
+        occupant: Option<Occupant>,
+        by: OccupiedBy,
+    ) -> ArchiveError {
+        self.refuse_as(crate::OccupiedPath::parent_at(rel, occupant), by)
+    }
+
+    fn refuse_as(self, conflict: crate::OccupiedPath, by: OccupiedBy) -> ArchiveError {
         ArchiveError::DestinationOccupied {
             destination: match self {
                 Self::Host(root) => Some(root.destination().to_path_buf()),
                 Self::Detached => None,
             },
-            conflicts: crate::OccupiedPaths::one(crate::OccupiedPath::at(rel, occupant)),
+            conflicts: crate::OccupiedPaths::one(conflict),
             by,
         }
     }

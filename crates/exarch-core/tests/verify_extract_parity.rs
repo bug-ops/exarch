@@ -5,6 +5,7 @@
 //!
 //! - extraction that succeeds has no refusal from `verify`, and extraction that
 //!   fails never has a passing `verify`;
+//! - `list` refuses an entry (or the archive) exactly when extraction fails;
 //! - on the shortest prefix that extraction refuses (one faulty entry),
 //!   `verify` reports the error code, sub-code and I/O kind of the extraction
 //!   error.
@@ -33,12 +34,16 @@ use std::io::Cursor;
 
 use exarch_core::ConfigSetting;
 use exarch_core::DecompressionBudget;
+use exarch_core::Disposition;
 use exarch_core::EntryPattern;
 use exarch_core::EntrySelection;
 use exarch_core::ErrorCode;
 use exarch_core::ExtractRequest;
 use exarch_core::IntegrityCheck;
+use exarch_core::ListOptions;
+use exarch_core::ListRequest;
 use exarch_core::SecurityConfig;
+use exarch_core::StoredTargets;
 use exarch_core::SubCode;
 use exarch_core::VerificationIssue;
 use exarch_core::VerificationOptions;
@@ -120,7 +125,8 @@ fn pax_record(key: &str, value: &str) -> Vec<u8> {
 fn tar_member(kind: tar::EntryType, name: &str, data: &[u8], target: Option<&str>) -> Vec<u8> {
     let mut records = Vec::new();
     let mut short_name = name;
-    let mut short_target = target;
+    // An empty target is an absent linkname: the header field stays zeroed.
+    let mut short_target = target.filter(|target| !target.is_empty());
     if name.len() > TAR_FIELD {
         records.extend(pax_record("path", name));
         short_name = "n";
@@ -212,6 +218,10 @@ struct Verdicts {
     passes: bool,
     verify: Vec<Refusal>,
     extract: Option<Refusal>,
+    /// `verify` reported at least one issue, a warning included.
+    reported: bool,
+    /// `list` refuses the archive or one of its entries.
+    list_refuses: bool,
     detail: String,
 }
 
@@ -231,7 +241,7 @@ fn verdicts(format: Format, items: &[Item], setup: Setup) -> Verdicts {
         VerificationOptions::default()
             .with_integrity(IntegrityCheck::DecodeToEof(DecompressionBudget::DEFAULT)),
     );
-    let (passes, verify, mut detail) = match checked.verify(&archive) {
+    let (passes, verify, mut detail, reported) = match checked.verify(&archive) {
         Ok(report) => {
             let refusals: Vec<_> = report
                 .issues()
@@ -249,9 +259,19 @@ fn verdicts(format: Format, items: &[Item], setup: Setup) -> Verdicts {
                 .map(VerificationIssue::message)
                 .collect();
             let passes = report.status() == VerificationStatus::Pass;
-            (passes, refusals, format!("verify: {messages:?}"))
+            (
+                passes,
+                refusals,
+                format!("verify: {messages:?}"),
+                !messages.is_empty(),
+            )
         }
-        Err(error) => (false, vec![refusal(&error)], format!("verify: {error}")),
+        Err(error) => (
+            false,
+            vec![refusal(&error)],
+            format!("verify: {error}"),
+            true,
+        ),
     };
     let out = dir.path().join("out");
     let extract = ExtractRequest::new(&config)
@@ -261,10 +281,20 @@ fn verdicts(format: Format, items: &[Item], setup: Setup) -> Verdicts {
             detail = format!("{detail}; extract: {error}");
             refusal(cause(&error))
         });
+    let list_refuses = ListRequest::new(&config)
+        .with_options(ListOptions::default().with_stored_targets(StoredTargets::Read))
+        .list(&archive)
+        .map_or(true, |manifest| {
+            manifest
+                .dispositions(&config)
+                .any(|(_, disposition)| matches!(disposition, Disposition::Refuse))
+        });
     Verdicts {
         passes,
         verify,
         extract,
+        reported,
+        list_refuses,
         detail,
     }
 }
@@ -279,6 +309,21 @@ enum Divergence {
     /// manifest, so `verify` reports the name where extraction judges the entry
     /// by the selection first.
     OverLongEntryName,
+    /// A TAR link without a linkname: extraction refuses it first, as an
+    /// invalid archive, before the name routing and policy `verify` reports
+    /// first, and `verify` reports the target as a security violation (#1483).
+    AbsentLinkTarget,
+    /// Defect: `verify` passes a TAR link without a linkname that the
+    /// selection leaves out, which extraction and `list` refuse (#1483).
+    AbsentLinkTargetUnreported,
+}
+
+/// A link whose target is empty, which a TAR header cannot tell from an
+/// absent linkname.
+fn has_empty_target(items: &[Item]) -> bool {
+    items.iter().any(
+        |item| matches!(item, Item::Sym(_, target) | Item::Hard(_, target) if target.is_empty()),
+    )
 }
 
 fn is_over_long(text: &str) -> bool {
@@ -309,6 +354,17 @@ fn listed(items: &[Item], v: &Verdicts) -> Option<Divergence> {
     let routed_first = v.extract.as_ref().is_some_and(|r| {
         r.code == ErrorCode::SecurityViolation && r.sub_code == Some("LINK_POLICY")
     });
+    let absent_target = has_empty_target(items)
+        && v.extract.as_ref().is_some_and(|r| {
+            r.code == ErrorCode::InvalidArchive && r.sub_code == Some("LINK_TARGET")
+        });
+    if absent_target {
+        return Some(if v.verify.is_empty() {
+            Divergence::AbsentLinkTargetUnreported
+        } else {
+            Divergence::AbsentLinkTarget
+        });
+    }
     (has_over_long_entry_name(items) && routed_first && v.verify.iter().all(name_too_long))
         .then_some(Divergence::OverLongEntryName)
 }
@@ -319,7 +375,16 @@ fn listed(items: &[Item], v: &Verdicts) -> Option<Divergence> {
 /// faulty entry and extraction stops at one, so the refusals are compared on
 /// the shortest prefix that extraction refuses.
 fn mismatch(format: Format, items: &[Item], setup: Setup) -> Option<(usize, Verdicts)> {
-    let full = verdicts(format, items, setup);
+    mismatch_of(verdicts(format, items, setup), format, items, setup)
+}
+
+/// [`mismatch`] given the verdicts on the whole archive.
+fn mismatch_of(
+    full: Verdicts,
+    format: Format,
+    items: &[Item],
+    setup: Setup,
+) -> Option<(usize, Verdicts)> {
     match &full.extract {
         None if full.verify.is_empty() => return None,
         None => return Some((items.len(), full)),
@@ -336,16 +401,48 @@ fn mismatch(format: Format, items: &[Item], setup: Setup) -> Option<(usize, Verd
     None
 }
 
-/// Why the two commands disagree outside the listed divergences.
+/// Why `verify`, `list` and extraction disagree outside the listed
+/// divergences; the verdicts on the whole archive are taken once.
 fn disagreement(format: Format, items: &[Item], setup: Setup) -> Option<String> {
-    let (len, v) = mismatch(format, items, setup)?;
+    let full = verdicts(format, items, setup);
+    let list = list_disagreement(format, items, setup, &full);
+    let Some((len, v)) = mismatch_of(full, format, items, setup) else {
+        return list;
+    };
     if listed(&items[..len], &v).is_some() {
-        return None;
+        return list;
     }
     Some(format!(
         "[{format:?} {setup:?}, first {len}] verify={:?} extract={:?} ({})",
         v.verify, v.extract, v.detail
     ))
+}
+
+/// Why `list` and extraction disagree on whether the archive is refused.
+///
+/// Two cases are left out, both divergences of `verify` too: an over-long
+/// entry name (`list` fails the listing where extraction judges the entry by
+/// the selection first), and a landing an earlier entry already holds, even
+/// through a symlink, which `list` refuses under the refusing policy where the
+/// default extraction skips it and `verify` warns about it
+/// ([`Divergence::RepeatedLandingWarning`], #1484).
+///
+/// The known rare flake of the TAR property is #1485.
+fn list_disagreement(format: Format, items: &[Item], setup: Setup, v: &Verdicts) -> Option<String> {
+    let skipped_repeat = v.extract.is_none()
+        && v.reported
+        && v.verify
+            .iter()
+            .all(|r| r.sub_code == Some("OUTPUT_CONFLICT"));
+    if has_over_long_entry_name(items) || skipped_repeat {
+        return None;
+    }
+    (v.list_refuses != v.extract.is_some()).then(|| {
+        format!(
+            "[{format:?} {setup:?}] list_refuses={} extract={:?} ({})",
+            v.list_refuses, v.extract, v.detail
+        )
+    })
 }
 
 fn short_name() -> impl Strategy<Value = &'static str> {
@@ -381,7 +478,7 @@ fn long_path() -> String {
 fn target() -> impl Strategy<Value = String> {
     prop_oneof![
         12 => short_name().prop_map(str::to_owned),
-        4 => prop::sample::select(vec!["x", "missing", "a/..", "b/c", ".", "..", "../a", "/a"])
+        4 => prop::sample::select(vec!["x", "missing", "a/..", "b/c", ".", "..", "../a", "/a", ""])
             .prop_map(str::to_owned),
         1 => Just("n".repeat(300)),
         1 => Just(format!("a/{}", "n".repeat(300))),
@@ -519,6 +616,21 @@ fn verify_and_extract_agree_on_the_regression_shapes() {
             vec![sym("a", "a"), file("a/x")],
             Setup::Links,
         ),
+        (
+            "left-out symlink with an empty target",
+            vec![file("f"), sym("b/x", "")],
+            Setup::LinksExcludingB,
+        ),
+        (
+            "#1478 left-out hardlink with an over-long target",
+            vec![file("f"), hard("b", &long)],
+            Setup::LinksExcludingB,
+        ),
+        (
+            "#1478 left-out hardlink with an over-long path target",
+            vec![file("f"), hard("b", &long_path)],
+            Setup::LinksExcludingB,
+        ),
     ];
     for (label, items, setup) in shapes {
         let tar_only = items.iter().any(|item| matches!(item, Item::Hard(..)));
@@ -526,11 +638,8 @@ fn verify_and_extract_agree_on_the_regression_shapes() {
             if tar_only && !matches!(format, Format::Tar) {
                 continue;
             }
-            assert!(
-                mismatch(format, &items, setup).is_none(),
-                "{label}: {:?}",
-                disagreement(format, &items, setup)
-            );
+            let why = disagreement(format, &items, setup);
+            assert!(why.is_none(), "{label}: {why:?}");
         }
     }
 }
@@ -538,7 +647,7 @@ fn verify_and_extract_agree_on_the_regression_shapes() {
 #[test]
 fn every_listed_divergence_still_diverges() {
     let long = "n".repeat(300);
-    let cases: [(Divergence, Format, Vec<Item>, Setup); 2] = [
+    let cases: [(Divergence, Format, Vec<Item>, Setup); 4] = [
         (
             Divergence::RepeatedLandingWarning,
             Format::Tar,
@@ -551,6 +660,18 @@ fn every_listed_divergence_still_diverges() {
             vec![sym(&long, "f")],
             Setup::LinksFlattened,
         ),
+        (
+            Divergence::AbsentLinkTargetUnreported,
+            Format::Tar,
+            vec![file("f"), sym("b", "")],
+            Setup::LinksExcludingB,
+        ),
+        (
+            Divergence::AbsentLinkTarget,
+            Format::Tar,
+            vec![hard("h", "")],
+            Setup::Links,
+        ),
     ];
     for (expected, format, items, setup) in cases {
         let found = mismatch(format, &items, setup).map(|(len, v)| listed(&items[..len], &v));
@@ -559,5 +680,15 @@ fn every_listed_divergence_still_diverges() {
             Some(Some(expected)),
             "{format:?} {setup:?}: {items:?}"
         );
+    }
+}
+
+/// Extraction refuses a link without a linkname before the selection runs, so
+/// `list` refuses it too when the selection leaves it out.
+#[test]
+fn list_refuses_a_left_out_link_without_a_target() {
+    for link in [hard("b", ""), sym("b", "")] {
+        let v = verdicts(Format::Tar, &[file("f"), link], Setup::LinksExcludingB);
+        assert!(v.extract.is_some() && v.list_refuses, "{}", v.detail);
     }
 }

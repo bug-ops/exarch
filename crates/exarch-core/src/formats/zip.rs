@@ -4,7 +4,8 @@
 //! security validation. Supported features:
 //!
 //! - **ZIP format** (PKZIP 2.0+)
-//! - **Compression methods**: Stored, DEFLATE, DEFLATE64, BZIP2, ZSTD
+//! - **Compression methods**: Stored, DEFLATE, BZIP2, ZSTD (DEFLATE64 is
+//!   refused)
 //! - **Symlinks**: Via Unix extended file attributes
 //! - **Central directory**: Random access to entries
 //!
@@ -32,7 +33,7 @@
 //! |--------|--------------|-------------|
 //! | Stored | (built-in) | No compression |
 //! | DEFLATE | `deflate` | Standard compression (ZIP default) |
-//! | DEFLATE64 | `deflate64` | Enhanced DEFLATE |
+//! | DEFLATE64 | (not compiled in) | Refused at open as an unsupported method |
 //! | BZIP2 | `bzip2` | Better compression ratio |
 //! | ZSTD | `zstd` | Modern fast compression |
 //!
@@ -560,7 +561,7 @@ impl<'a, R: Read + Seek> CheckedZip<'a, R> {
 ///
 /// Supports:
 /// - ZIP format (PKZIP 2.0+)
-/// - Compression methods: stored, deflate, deflate64, bzip2, zstd
+/// - Compression methods: stored, deflate, bzip2, zstd (deflate64 is refused)
 /// - Unix symlinks via extended attributes
 /// - `WinZip` AES entries with a password (`ZipCrypto` refused)
 ///
@@ -1518,8 +1519,8 @@ pub(crate) fn zip_entry_kind(is_dir: bool, unix_mode: Option<u32>) -> ZipEntryKi
 
 /// Compression methods the ZIP handlers accept.
 ///
-/// Anything else (including `deflate64`, which the `zip` crate can decode but
-/// exarch does not vet) is rejected at open time by [`admit_zip_entry`].
+/// Anything else (including `deflate64`, whose decoder is not compiled in) is
+/// rejected at open time by [`admit_zip_entry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ZipMethod {
     Stored,

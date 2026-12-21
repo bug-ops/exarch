@@ -610,13 +610,17 @@ fn repeat_issues(bytes: &[u8], repeats: RepeatedPaths) -> usize {
 
 #[test]
 fn verify_reports_a_repeat_only_when_repeats_are_refused_and_never_a_directory_over_a_directory() {
-    let repeated = [
+    let mut repeated = vec![
         tar_bytes(&[Item::File("x"), Item::File("x")]),
-        tar_bytes(&[Item::File(TARGET), Item::Sym("x", TARGET), Item::File("x")]),
-        tar_bytes(&[Item::Dir("d"), Item::Sym("x", "d"), Item::Dir("x")]),
         tar_bytes(&[Item::File(TARGET), Item::File("x"), Item::Hard("x", TARGET)]),
         tar_bytes(&[Item::File("x/a"), Item::File("x")]),
     ];
+    if cfg!(unix) {
+        repeated.extend([
+            tar_bytes(&[Item::File(TARGET), Item::Sym("x", TARGET), Item::File("x")]),
+            tar_bytes(&[Item::Dir("d"), Item::Sym("x", "d"), Item::Dir("x")]),
+        ]);
+    }
     for (index, bytes) in repeated.iter().enumerate() {
         assert_eq!(
             repeat_issues(bytes, RepeatedPaths::KeepFirst),

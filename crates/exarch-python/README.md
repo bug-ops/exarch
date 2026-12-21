@@ -282,7 +282,7 @@ Extract an archive to the specified directory with security validation.
 |-----------|-------------|
 | `PathTraversalError` | Path traversal attempt detected |
 | `SymlinkEscapeError` | Symlink points outside extraction directory |
-| `HardlinkEscapeError` | Hardlink target outside extraction directory |
+| `HardlinkEscapeError` | Hardlink target outside extraction directory. A target that is not a file the run wrote raises `InvalidArchiveError` instead |
 | `ZipBombError` | Potential zip bomb detected |
 | `QuotaExceededError` | Resource quota exceeded |
 | `SecurityViolationError` | Security policy violation; `by` says who made the symlink of an `EXISTING_SYMLINK` refusal |
@@ -407,7 +407,7 @@ The library provides built-in protection against:
 |------------|-------------|
 | Path traversal | Blocks `../` and absolute paths |
 | Symlink attacks | Prevents symlinks escaping extraction directory |
-| Hardlink attacks | Validates hardlink targets |
+| Hardlink attacks | Validates hardlink targets; a target must be a file the same run wrote |
 | Zip bombs | Detects high compression ratios |
 | TAR metadata bombs | Bounds GNU long-name/long-link and PAX header record reads |
 | Permission sanitization | Strips setuid/setgid/sticky bits |

@@ -229,6 +229,18 @@ to archive parsers, decryption, `extract_to_sink` or `ArchiveReader::detect` mus
 [`fuzz/README.md`](fuzz/README.md) for running targets and turning a crash into
 a regression test.
 
+### Formal Oracle
+
+`formal/` holds an executable Lean 4 model of entry selection and TAR extraction runs. `crates/exarch-core/tests/oracle_diff.rs` compares `exarch-core` against it; every test is `#[ignore]`d, so the regular test run skips them. Run the comparison when a change touches entry patterns, selection or link and conflict verdicts:
+
+```bash
+(cd formal && lake build --wfail)
+FORMAL_ORACLE=$PWD/formal/.lake/build/bin/oracle \
+  cargo test -p exarch-core --test oracle_diff -- --ignored --nocapture
+```
+
+This needs the Lean toolchain pinned in `formal/lean-toolchain` (install it with `elan`). `PROPTEST_CASES` and `PROPTEST_RNG_SEED` set the case count and seed. CI runs the same steps in `.github/workflows/formal.yml` (the `Formal` workflow); it is not a required check, so run it yourself for changes in these areas.
+
 ### Linux Sandbox Tests
 
 The `--sandbox` (Landlock) tests in `exarch-cli` (`tests/sandbox.rs`,

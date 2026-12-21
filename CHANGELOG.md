@@ -37,15 +37,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI: Dependabot no longer proposes `windows-sys` 0.62+ through the `/fuzz` update entry (#1418).
 - Core: archive creation walks sources with `walkdir` 3 through parent descriptors on Unix; the symlink loop error text changes (#1423, #1464).
 - CI: Dependabot no longer ignores `walkdir` 3 (#1423, #1464).
-- Core: `vet_unwritten_parents` takes a validated `LandingName` instead of a bare `Path` (#1476, PRNUM).
-- Core: the `zip` crate is built without its `deflate64` feature; READMEs and ZIP docs say Deflate64 is refused (#1471, PRNUM).
+- Core: `vet_unwritten_parents` takes a validated `LandingName` instead of a bare `Path` (#1476, #1486).
+- Core: the `zip` crate is built without its `deflate64` feature; READMEs and ZIP docs say Deflate64 is refused (#1471, #1486).
 - Core: `tar` floor is 0.4.47; a TAR header checksum summed as signed bytes is refused as ambiguous (#1426, #1464).
 
 ### Fixed
 
-- Core: `list` with a selection no longer fails on an over-long hardlink target of an entry the selection leaves out (#1478, PRNUM).
-- Core: `verify` refuses a symlink entry on a host that cannot create symlinks, as `list` and `extract` do; both share one link-target judgement (#1473, PRNUM).
-- Tests: the verify/extract parity suite also compares `list` and covers a left-out hardlink (#1480, PRNUM).
+- Core: `list` with a selection no longer fails on an over-long hardlink target of an entry the selection leaves out (#1478, #1486).
+- Core: `verify` refuses a symlink entry on a host that cannot create symlinks, as `list` and `extract` do; both share one link-target judgement (#1473, #1486).
+- Tests: the verify/extract parity suite also compares `list` and covers a left-out hardlink (#1480, #1486).
 - CLI: the `--force` hint is no longer given for a conflict at a parent of the entry (#1456, #1464).
 - Core: `verify`, the sinks and every `extract` mode report the same first refusal for an entry with an occupied landing and a faulty link (#1451, #1464).
 - Core: `extract --allow-symlinks` no longer fails on a left-out entry below an unreadable directory (#1455, #1464).

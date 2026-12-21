@@ -24,9 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Core: `OccupiedPath` has a new `role` field (`ConflictRole`) telling a conflict at the landing from one at a parent (#1456, #1464).
 - Core: on Windows a symlink entry below an escaping destination symlink is `EXISTING_SYMLINK`, not `SymlinkEscape`, as on Unix (#1451, #1464).
 - Core: `verify` and the in-memory sinks check a link before the occupancy of its parents, so a link entry may report a link refusal where it reported a parent conflict (#1451, #1464).
-- Core: a hardlink target must be a file the run itself wrote; a file already in the destination, a directory or a link written later is `InvalidArchive`/`LINK_TARGET` (`HardlinkTargetAbsent`), and a target whose carrier was skipped under `ExistingFiles::Skip` is `HardlinkTargetNotExtracted` (#1487, #1491, #1495, #1488, #1492, #NNNN).
-- Core: `verify` reports a link without a target as `InvalidArchive`/`LINK_TARGET` whatever the selection says; `Violation::LinkTargetMissing` is removed (#1483, #NNNN).
-- Core: a link target that runs through a regular file is `InvalidArchive`/`LINK_TARGET` for a hardlink in `verify`, as in `extract`, and a followed symlink that crosses a file is no longer `SecurityViolation` (#1485, #NNNN).
+- Core: a hardlink target must be a file the run itself wrote; a file already in the destination, a directory or a link written later is `InvalidArchive`/`LINK_TARGET` (`HardlinkTargetAbsent`), and a target whose carrier was skipped under `ExistingFiles::Skip` is `HardlinkTargetNotExtracted` (#1487, #1491, #1495, #1488, #1492, #1503).
+- Core: `verify` reports a link without a target as `InvalidArchive`/`LINK_TARGET` whatever the selection says; `Violation::LinkTargetMissing` is removed (#1483, #1503).
+- Core: a link target that runs through a regular file is `InvalidArchive`/`LINK_TARGET` for a hardlink in `verify`, as in `extract`, and a followed symlink that crosses a file is no longer `SecurityViolation` (#1485, #1503).
 
 ### Added
 
@@ -62,9 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Core: a valid ZIP with a 13-byte extended timestamp field and fewer than three flags is no longer refused; `zip` 9.10 (#1432, #1457).
 - Core: the typed TAR refusal for a global PAX header after an extension header no longer depends on the `tar` crate version (#1426, #1457).
 - Node: the README states what a `null` `args` field throws and which functions lack `maxBytes` (#1435, #1457).
-- Core: the hardlink target check refuses a left-out target after the unmatched-include check and after every first-pass refusal, the same order in `extract`, `list` and `verify` (#1489, #NNNN).
-- Tests: `verify` and `extract` agree on a hardlink target below a symlink to a missing entry; the flaky parity case is gone (#1485, #NNNN).
-- Tests: the Lean oracle models every hardlink shape of the conformance exclusions; the known-divergence list and its test are removed (#1442, #NNNN).
+- Core: the hardlink target check refuses a left-out target after the unmatched-include check and after every first-pass refusal, the same order in `extract`, `list` and `verify` (#1489, #1503).
+- Tests: `verify` and `extract` agree on a hardlink target below a symlink to a missing entry; the flaky parity case is gone (#1485, #1503).
+- Tests: the Lean oracle models every hardlink shape of the conformance exclusions; the known-divergence list and its test are removed (#1442, #1503).
 
 ### Security
 

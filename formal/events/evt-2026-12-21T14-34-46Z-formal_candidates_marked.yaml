@@ -1,0 +1,10 @@
+event: formal_candidates_marked
+id: evt-2026-12-21T14-34-46Z-formal_candidates_marked
+created: "2026-12-21T14:34:46Z"
+package: Exarch
+commit: "0e403c7cada30c84060c9be0cd5c8aff6c9084cc"
+dirty: true
+produced_by: team-lead
+requirements: ["023/FR-013", "023/FR-021", "030/FR-002"]
+spec: "specs/023-entry-selection-glob-patterns/spec.md,specs/030-duplicate-entry-repeated-paths/spec.md"
+statements_sha256: c54554e24dc342fce3acd93d5ac3140543720f4ae550ec9eaf078e3faca43c98

@@ -47,7 +47,7 @@ status: moc
 | 029 | [[029-release-profile-test-timeout/spec\|Release-Profile Test Job Timeout]] | specify | implemented (#1156, PR #1170; cheaper codegen for `test-release`, 30 minute timeout) | n/a (specify-only, historical) |
 | 030 | [[030-duplicate-entry-repeated-paths/spec\|Opt-in Refusal of Repeated Archive Paths]] | tasks | implemented (#1201, 0.11.0; opt-in `RepeatedPaths::Refuse`, default unchanged, fail-closed maker; synced for the #1255 batch: #1258 list agrees with extract and verify); 0.14.0: parity and hardening batch 2026-12-20: S14 and S17 rows (#1441) | [[030-duplicate-entry-repeated-paths/tasks\|7 done]] |
 | 031 | [[031-sevenz-unix-mode-restore/spec\|7z Unix Mode Restore]] | specify | implemented (#1296; merged into [[002-format-handlers/spec]] FR-078) | n/a (specify-only, historical) |
-| 032 | [[032-lean4-conformance-oracle/spec\|Lean 4 Conformance Oracle]] | tasks | in progress (#1442; rollout steps 1-2 implemented, steps 3-5 pending #1494; synced through #1503: hardlink verdict parity (#1487, #1491, #1495, #1488, #1489, #1492, #1485, #1483)) | [[032-lean4-conformance-oracle/tasks\|2 of 5 steps done]] |
+| 032 | [[032-lean4-conformance-oracle/spec\|Lean 4 Conformance Oracle]] | tasks | in progress (#1442; rollout steps 1-4 implemented, step 5 (required check) pending #1494; synced through #1503: hardlink verdict parity (#1487, #1491, #1495, #1488, #1489, #1492, #1485, #1483)) | [[032-lean4-conformance-oracle/tasks\|4 of 5 steps done]] |
 
 
 ## Completed Specs

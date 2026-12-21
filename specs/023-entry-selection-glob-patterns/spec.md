@@ -188,19 +188,37 @@ Every check below runs on the text after `\` is rewritten to `/`, so `[a\b]` is 
 | FR-011 | THE SYSTEM SHALL refuse with new typed reasons: raw text starting with `!` (`LeadingNegation`, message "patterns cannot be negated (use an exclude pattern instead)"; a `!` anywhere else is a literal character); `{` or `}` (`BraceAlternation`; a comma is checked first, so `{a,b}` is `ContainsComma` and `{a}` is `BraceAlternation`); a component that contains `**` but is not exactly `**`, including `a**b` and `***` (`UnsupportedWildcard`); a class starting with `!` or `^`, a class with a non-ASCII member, and a POSIX class (`[:` inside a class) (`UnsupportedClass`); a class left open at the end of its component (`UnterminatedClass`, including one that ends right after `-`, `[c-`); a class range or interior `-` whose ends are not both in `0-9`, `a-z` or `A-Z`, which includes every range that could span `/` (`x[.-9]y`, `x[+-0]y`, `[--0]`, `[*-0]`, `[]-a]`), and an inverted range such as `[z-a]` (`InvalidClassRange`); and any other globset parse error through a wildcard arm (`UnsupportedSyntax`) | must |
 | FR-011a | `PatternRefusal` SHALL stay `#[non_exhaustive]` and closed: kept `Empty`, `TooLong`, `ContainsNul`, `DotEntry`, `Absolute`, `UnsupportedWildcard`, `PaddedWithBlank`, `ContainsComma`; added `LeadingNegation`, `BraceAlternation`, `UnsupportedClass`, `UnterminatedClass`, `InvalidClassRange`, `UnsupportedSyntax`; removed `WildcardWithSeparator`, `GlobMetacharacter`. `explanation()`, the doc example in `config_error.rs`, the CLI hints and the binding messages SHALL be updated; globset's `ErrorKind` is foreign and SHALL never be matched exhaustively | must |
 | FR-012 | WHEN a pattern is parsed THE SYSTEM SHALL decide anchoring on the raw text after `\` to `/` and before any segment is dropped: any `/` anywhere makes it anchored, no `/` makes it floating (`target/`, `./build`, `build\` and `build/**` stay anchored, as `Path` is today). Then empty and `.` segments are dropped, runs of `**` are collapsed and trailing `**` segments are dropped. A pattern left with only `**` segments (`**`, `./**`, `**/`, `**/**`) SHALL be `MatchAll` whatever its anchoring. The structured form is `Shape { MatchAll, Floating(Box<str>), Anchored(Box<str>) }` | must |
-| FR-013 | `Display` SHALL derive from `Shape` and round-trip: `parse(display(p)) == p`. `MatchAll` prints `**`; `Floating` prints the segment; `Anchored` with one segment prints `seg/`, with more `a/b`. So `target/` prints `target/` (it printed `target`, which re-parses as floating, before; CHANGELOG line). The leading-`!` (FR-011) and padding (FR-010) checks run on the canonical segments: the first segment that is not `**` (start) and the last segment (end), so `./!x`, `**/!x`, `**/ x` and `a/b /` are refused instead of printing a text that re-parses as a refusal. `Shape` equality implies the same selection, not the converse: `x` and `**/x`, and `*` and `**`, select the same entries and are unequal | must |
+| FR-013 | See [FR-013](#fr-013) below | must |
+
+### FR-013
+
+`Display` SHALL derive from `Shape` and round-trip: `parse(display(p)) == p`. `MatchAll` prints `**`; `Floating` prints the segment; `Anchored` with one segment prints `seg/`, with more `a/b`. So `target/` prints `target/` (it printed `target`, which re-parses as floating, before; CHANGELOG line). The leading-`!` (FR-011) and padding (FR-010) checks run on the canonical segments: the first segment that is not `**` (start) and the last segment (end), so `./!x`, `**/!x`, `**/ x` and `a/b /` are refused instead of printing a text that re-parses as a refusal. `Shape` equality implies the same selection, not the converse: `x` and `**/x`, and `*` and `**`, select the same entries and are unequal
+
+**Priority**: must
+
+**Formal**: algorithm
+**Formal target**: L1
 
 ### Matching semantics
 
 | ID | Requirement | Priority |
 |----|------------|----------|
 | FR-020 | THE SYSTEM SHALL give every pattern accepted on `main` the same meaning: a floating pattern matches any component and selects that subtree (globs `**/P` and `**/P/**`, exactly today's `Exact`/`Prefix`/`Suffix`); an anchored pattern selects the matched path and its subtree (globs `P` and `P/**`, exactly today's `Path` and bsdtar's directory rule); `MatchAll` is the glob `**`. So `src/c/*.rs` selects `src/c/two.rs`, `build/*` selects the children of `build` and everything below, `*` selects everything | must |
-| FR-021 | `matches(&Path)` SHALL be a pure function over a normalized form: when the path is already canonical (no empty or `.` component, no leading `./`, no trailing separator) it SHALL match the raw encoded bytes without allocation on Unix and WASI (on Windows the joined buffer is always built, for the separator rewrite); otherwise it SHALL match a `/`-joined buffer of the `Normal` components. A path with no normal component, or with a root, prefix or `..` component, SHALL never match. So `build//out/x` and `build/./out` match `build/out` as they did under `Path::starts_with`, and `a//b` does not meet `a/*/b` (documented) | must |
+| FR-021 | See [FR-021](#fr-021) below | must |
 | FR-022 | Matching SHALL run on bytes (`Candidate::from_bytes(as_encoded_bytes())`: raw bytes on Unix, WTF-8 with `\` rewritten to `/` on Windows), so a non-UTF-8 name is matched and never skipped | must |
 | FR-023 | A pattern whose shape holds no `*`, `?` or `[`, and the `*name` suffix shape, SHALL be matched by plain comparison (any component for `Floating`, `Path::starts_with` semantics for `Anchored`; `MatchAll` matches everything) through the internal `Engine::Direct`; every other shape uses `Engine::Glob`. The direct path SHALL give the same answer as the glob path for every such name and for odd paths (`.`, `..`, empty, a root, a `./` prefix), because the FR-021 normalization and the never-match gate run before engine dispatch | must |
 | FR-024 | The default creation excludes SHALL be built through the infallible `pub(crate)` constructors `literal_name` (`.git` and so on) and `suffix_name` (`*.tmp`), which never touch globset, so no default can be silently dropped; a test asserts that each default excludes a sample path and equals its parsed text | must |
 | FR-025 | Include/exclude combination rules of spec 022 FR-006 SHALL be unchanged: selected iff it matches an include (or there is none) and matches no exclude; exclude wins | must |
 | FR-026 | A refused original path (traversal, absolute, banned component, placement conflict) SHALL stay refused under any pattern, including `**`: selection runs after validation as in spec 022 FR-005 to FR-011 and cannot turn a refused entry into a selected or silently skipped one | must |
+
+### FR-021
+
+`matches(&Path)` SHALL be a pure function over a normalized form: when the path is already canonical (no empty or `.` component, no leading `./`, no trailing separator) it SHALL match the raw encoded bytes without allocation on Unix and WASI (on Windows the joined buffer is always built, for the separator rewrite); otherwise it SHALL match a `/`-joined buffer of the `Normal` components. A path with no normal component, or with a root, prefix or `..` component, SHALL never match. So `build//out/x` and `build/./out` match `build/out` as they did under `Path::starts_with`, and `a//b` does not meet `a/*/b` (documented)
+
+**Priority**: must
+
+**Formal**: policy
+**Formal target**: L1
 
 ### Retained behavior
 

@@ -1,0 +1,40 @@
+# Requirement keys are NNN/FR-NNN: the spec number and the id of its `### FR-NNN` heading.
+# Known limit: specs/001-exarch-system and specs/001-security-pipeline both number 001 and both
+# define FR-002, FR-013, FR-020 and FR-021, so a 001/FR-xxx key would be ambiguous; trace-check.py
+# fails on a duplicate key instead of overwriting it.
+version: 1
+package: Exarch
+requirements:
+  023/FR-013:
+    source: specs/023-entry-selection-glob-patterns/spec.md
+    kind: algorithm
+    target: L1
+    modules: [crates/exarch-core/src/pattern.rs]
+    oracle_ops: [pattern]
+    statements:
+      - prop: Exarch.Spec.displayRoundTrip
+        theorem: Exarch.Proofs.displayRoundTrip
+    witnesses: [Exarch.Spec.displayRoundTrip_witness]
+  023/FR-021:
+    source: specs/023-entry-selection-glob-patterns/spec.md
+    kind: policy
+    target: L1
+    modules: [crates/exarch-core/src/pattern.rs]
+    oracle_ops: [pattern]
+    statements:
+      - prop: Exarch.Spec.neverMatchesRootedDotDotOrEmpty
+        theorem: Exarch.Proofs.neverMatchesRootedDotDotOrEmpty
+    witnesses: [Exarch.Spec.neverMatchesRootedDotDotOrEmpty_witness]
+  030/FR-002:
+    source: specs/030-duplicate-entry-repeated-paths/spec.md
+    kind: policy
+    target: L1
+    modules: [crates/exarch-core/src/formats/occupant.rs]
+    oracle_ops: [run]
+    statements:
+      - prop: Exarch.Spec.repeatedPathRefused
+        theorem: Exarch.Proofs.repeatedPathRefused
+    witnesses: [Exarch.Spec.repeatedPathRefused_witness]
+exceptions:
+  native_decide: []
+  implemented_by: []

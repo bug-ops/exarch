@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Formal: `formal/trace.yaml` with three L1 statements (023/FR-013, 023/FR-021, 030/FR-002), vendored gate scripts and a gate step in the `Lean oracle` workflow (#1494, #1507).
+
+### Changed
+
+- CI: the formal workflow caches the Lean tarball and verifies its sha256 on every run before unpacking (#1496, #1507).
+
 ### Fixed
 
+- Formal: the Lean run model counts file entries only as hardlink target carriers, as 022 FR-032 says (#1502, #1507).
 - Core: the docs.rs build no longer fails on `doc(cfg(unix))` (`doc_cfg` feature enabled under `docsrs`) (#1505, #1506).
 
 ## [0.14.0] - 2026-12-21

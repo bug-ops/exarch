@@ -1,6 +1,8 @@
 name: Formal
 
 # Differential test of exarch-core against the Lean model in formal/ (spec 032).
+# Also gates the formal statements (formal/trace.yaml): strict as soon as formal/events/ holds a
+# statements_approved event (a missing or stale approval fails), pre-approval mode before that.
 # Not a required check.
 
 on:
@@ -34,25 +36,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Check the toolchain pin
         run: test "$(cat formal/lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}"
 
-      - name: Cache Lean toolchain
+      - name: Cache Lean tarball
         id: lean-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/lean-${{ env.LEAN_VERSION }}-linux
-          key: lean-${{ runner.os }}-${{ env.LEAN_SHA256 }}
+          path: ~/lean-${{ env.LEAN_VERSION }}-linux.tar.zst
+          key: lean-tarball-${{ runner.os }}-${{ env.LEAN_SHA256 }}
 
-      - name: Install Lean toolchain
+      - name: Download Lean toolchain
         if: steps.lean-cache.outputs.cache-hit != 'true'
         run: |
-          curl -fsSL --proto '=https' --tlsv1.2 -o lean.tar.zst \
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$HOME/lean-${LEAN_VERSION}-linux.tar.zst" \
             "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst"
-          echo "${LEAN_SHA256}  lean.tar.zst" | sha256sum -c -
-          tar --zstd -xf lean.tar.zst -C ~
-          rm lean.tar.zst
+
+      - name: Verify Lean tarball
+        run: echo "${LEAN_SHA256}  $HOME/lean-${LEAN_VERSION}-linux.tar.zst" | sha256sum -c -
+
+      - name: Unpack Lean toolchain
+        run: tar --zstd -xf "$HOME/lean-${LEAN_VERSION}-linux.tar.zst" -C "$HOME"
 
       - name: Put Lean on the path
         run: |
@@ -61,7 +67,41 @@ jobs:
 
       - name: Build the oracle
         working-directory: formal
-        run: lake build --wfail
+        run: lake build --wfail oracle ExarchTest Exarch.Spec.Pattern Exarch.Spec.Run
+
+      - name: Run the Lean checks
+        working-directory: formal
+        run: lake test
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+
+      - name: Install the YAML parser
+        run: |
+          cat > "$RUNNER_TEMP/formal-requirements.txt" <<'EOF'
+          fastyaml-rs==0.8.0 \
+              --hash=sha256:63869ecc60e35d9ec0a8628ec987788668c255f60065a7c99851927702ba91d7
+          EOF
+          python -m pip install --require-hashes --only-binary :all: -r "$RUNNER_TEMP/formal-requirements.txt"
+
+      - name: Check the formal statements
+        id: gate
+        run: |
+          if grep -qsx 'event: statements_approved' formal/events/*.yaml; then
+            echo "strict=true" >> "$GITHUB_OUTPUT"
+            bash formal/scripts/check-gate.sh --formal-dir formal --emit-dir "$RUNNER_TEMP/formal-events"
+          else
+            bash formal/scripts/check-gate.sh --formal-dir formal --allow-unapproved --level L1
+          fi
+
+      - name: Upload the gate event
+        if: ${{ !cancelled() && steps.gate.outputs.strict == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: formal-events
+          path: ${{ runner.temp }}/formal-events
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master

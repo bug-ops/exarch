@@ -177,10 +177,12 @@ THE SYSTEM SHALL state, at L1, at most 3 requirements per source feature:
 |---|---|
 | 023 FR-013 | parsing the `Display` of an accepted pattern yields the same pattern |
 | 023 FR-021 | a rooted path or a path with a `..` component matches no pattern |
-| 022 FR-020 | under `Skip`, a whole run including the hardlink pass keeps the first occupant of a landing |
 | 030 FR-002 | under `Refuse`, an entry over an occupant made by this run is refused, except a directory over a directory |
 
 Each statement SHALL have a witness showing its premise is satisfiable, or be declared unconditional.
+
+> [!note] Decision: 022 FR-020 deferred
+> `specs/022-extract-entry-selection` FR-020 ("under `Skip` the first entry wins") contradicts the model and the CLI for a hardlink that precedes a file on the same landing (hardlinks are placed in the second pass, so `[file t, hardlink x->t, file x]` ends with `x` holding the file and one duplicate). Under FR-005 the model adopts no reading until the spec or the code is decided, so FR-020 is neither tagged `Formal` nor traced. It stays exercised at L0 through FR-004. It is tagged again once that contradiction is decided; the statement count then rises to 4.
 
 **Priority**: should
 
@@ -251,7 +253,7 @@ A failing run SHALL be reproducible from its output: seed, case count, toolchain
 | SC-002 | Unexplained divergences per CI run | 0 |
 | SC-003 | A deliberately seeded behaviour change in matching and in collision handling | each detected by the job |
 | SC-004 | Workspace build and tests on a host without Lean | pass |
-| SC-005 | L1 statements approved by a human | 4 |
+| SC-005 | L1 statements approved by a human | 3 |
 | SC-006 | Cases outside the model, per operation | at or below the committed limit |
 
 ## 8. Agent Boundaries
@@ -276,8 +278,8 @@ A failing run SHALL be reproducible from its output: seed, case count, toolchain
 
 - [x] Resolved: #1439, #1440 and #1441 were decided by PR #1457 (closed); their shapes are regression inputs, not exclusions.
 - [x] Resolved (user decision): CI uses a fixed seed on `pull_request` and `github.run_id` on push to `main`, `PROPTEST_CASES=1024`, and the job is not a required check until rollout step 5.
-- [NEEDS CLARIFICATION: who gives statement approval, and whether L2 proofs are wanted for any of the four statements]
-- [NEEDS CLARIFICATION: how traced requirement ids stay unique across specs, see plan section 11]
+- [x] Resolved (user decision): statement approval is given by the maintainer, as an explicit human decision recorded for the current digest (FR-012). L2 proofs are out of scope for this change and decided separately (plan section 9, step 5); the statements stay `sorry` stubs at L1.
+- [x] Resolved (user decision): trace keys are `NNN/FR-NNN` (spec number and requirement id). Known limitation: `specs/001-exarch-system` and `specs/001-security-pipeline` share the number 001, so `001/FR-NNN` is ambiguous; `trace-check.py` fails on a duplicate key, never overwrites silently.
 
 ## 9.1 Implementation Notes (rollout steps 1-2)
 
@@ -299,6 +301,22 @@ Facts recorded from the implementing branch; requirement text above is unchanged
 **FR-006 as implemented**: the known-divergence entries, `known_divergences_still_hold` and its helpers were removed with the last entry; `oracle_diff` keeps its ignored differential tests and the regression lists.
 
 **CI (FR-013)**: the job `Lean oracle` in `.github/workflows/formal.yml` installs a pinned `lean-4.37.1-linux.tar.zst` tarball verified by sha256, with no `lean-action` and no elan (supply chain); the extracted directory is cached keyed on the digest. The job installs the Rust toolchain, uses `rust-cache`, and has `timeout-minutes: 20`. Hardening follow-up: #1496.
+
+## 9.2 Implementation Notes (rollout steps 3-4)
+
+Facts recorded from the implementing branch (#1494); requirement text above is unchanged.
+
+- Three L1 statements are traced in `formal/trace.yaml` (`023/FR-013`, `023/FR-021`, `030/FR-002`), with `sorry` proof stubs. The maintainer approved all three for the final digest (`formal/events/` holds the `formal_candidates_marked`, `formal_statements_proposed` and `statements_approved` events). The gate runs in `.github/workflows/formal.yml` and switches to strict mode by itself once an approval event exists.
+- 022 FR-020 is not traced: its contradiction with the model and the CLI is open (see FR-011), tracked as a follow-up issue.
+- Step 5 (T012) is open: making `Lean oracle` a required check is a repository settings action.
+
+**Approved deviations**
+
+- The witness for `030/FR-002` also proves that the premises are satisfiable, beyond the single real collision the plan asked for.
+- Strict-mode artifact upload and the automatic switch to strict mode live in `formal.yml`.
+- A test library `ExarchTest` with a `lake test` step was added (regression guards for #1502; outside the hashed model tree, so edits do not void approval).
+- `formal/Oracle.lean` imports `Exarch.Model`, `Exarch.Wire.Pattern` and `Exarch.Wire.Run` instead of `Exarch`, so the `--wfail` build never reaches the `sorry` proof stubs.
+- The toolchain cache (#1496) holds the verified tarball and the verify step runs on every run; this supersedes the unpacked-directory cache described under CI (FR-013) in section 9.1.
 
 ## 10. See Also
 

@@ -1,5 +1,6 @@
 name = "exarch"
-defaultTargets = ["Exarch", "oracle"]
+defaultTargets = ["Exarch", "oracle", "ExarchTest"]
+testDriver = "ExarchTest"
 
 [leanOptions]
 autoImplicit = false
@@ -12,3 +13,6 @@ name = "Exarch"
 [[lean_exe]]
 name = "oracle"
 root = "Oracle"
+
+[[lean_lib]]
+name = "ExarchTest"

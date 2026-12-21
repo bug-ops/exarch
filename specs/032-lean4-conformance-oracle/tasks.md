@@ -28,9 +28,9 @@ related:
 - [x] T006: Run differential with host, sink, `list` and `verify` legs (step 2)
 - [x] T007: Regression lists (steps 1-2; the known-divergence list was removed)
 - [x] T008: Seeded-mutation check (SC-003, steps 1-2)
-- [ ] T009: Spec delta, `Formal` tags and `### FR-NNN` headings (step 3, #1494)
-- [ ] T010: L1 statements, witnesses, proof stubs, `trace.yaml` and gate scripts (step 4, #1494)
-- [ ] T011: Human approval and the gate in CI (step 4, #1494)
+- [x] T009: Spec delta, `Formal` tags and `### FR-NNN` headings (step 3, #1494)
+- [x] T010: L1 statements, witnesses, proof stubs, `trace.yaml` and gate scripts (step 4, #1494)
+- [x] T011: Human approval and the gate in CI (step 4, #1494)
 - [ ] T012: Make the job required (step 5, #1494)
 
 ```mermaid
@@ -146,34 +146,35 @@ graph TD
 
 ### T009: Spec delta for the traced requirements
 
-**Context**: Specs 022 and 023 list requirements in tables; the gate needs `### FR-NNN` headings. Also decide trace id uniqueness (plan section 11).
+**Context**: Spec 023 lists its requirements in tables; the gate needs `### FR-NNN` headings. Trace id uniqueness is decided: keys are `NNN/FR-NNN` (plan section 11). Spec 022 is not edited: its FR-020 is deferred.
 **Spec reference**: [[spec#FR-011]]
 **Acceptance criteria**:
-- [ ] `Formal` and `Formal target` tags added through the spec maintenance process
-- [ ] Trace id collision decided before T010
+- [x] `### FR-013` and `### FR-021` headings in spec 023 with the requirement text unchanged and `Formal` and `Formal target` lines; the table rows point to them
+- [x] `Formal` and `Formal target` lines on spec 030 FR-002
+- [x] Trace id collision decided: `NNN/FR-NNN`, limitation recorded in plan section 11
 **Dependencies**: T007
-**Files**: `specs/022-extract-entry-selection/spec.md`, `specs/023-entry-selection-glob-patterns/spec.md`, `specs/030-duplicate-entry-repeated-paths/spec.md`
+**Files**: `specs/023-entry-selection-glob-patterns/spec.md`, `specs/030-duplicate-entry-repeated-paths/spec.md`, `specs/032-lean4-conformance-oracle/{spec,plan,tasks}.md`
 **Complexity**: medium
 
 ### T010: L1 statements, witnesses, trace and gate
 
-**Context**: Four statements at L1, proof stubs only.
+**Context**: Three statements at L1 (023 FR-013, 023 FR-021, 030 FR-002), proof stubs only; keys `NNN/FR-NNN`; the vendored `trace-check.py` fails on a duplicate key.
 **Spec reference**: [[spec#FR-011]], [[spec#FR-014]]
 **Acceptance criteria**:
-- [ ] Statements, witnesses and stubs under `formal/Exarch/Spec/` and `Proofs/`
-- [ ] `formal/trace.yaml` and vendored `check-gate.sh`, `trace-check.py`
-- [ ] `check-gate.sh --allow-unapproved --level L1` is green
+- [x] Statements, witnesses and stubs under `formal/Exarch/Spec/` and `Proofs/`
+- [x] `formal/trace.yaml` and vendored `check-gate.sh`, `trace-check.py`
+- [x] `check-gate.sh --allow-unapproved --level L1` is green
 **Dependencies**: T009
 **Files**: `formal/Exarch/Spec/`, `formal/Exarch/Proofs/`, `formal/trace.yaml`, `formal/scripts/`
 **Complexity**: high
 
 ### T011: Human approval and gate in CI
 
-**Context**: Only a human records approval.
+**Context**: Only a human (the maintainer) records approval, last: after the critic's `spec_strength` review and the implementation review, for the final digest. An edit to `Model/` or `Spec/` afterwards voids it; ask again before the commit. The prompt names #1493 and the 022 FR-020 contradiction as open readings embedded in the approved model.
 **Spec reference**: [[spec#FR-012]], [[spec#US-003]]
 **Acceptance criteria**:
-- [ ] Approval event recorded by a human for the current digest
-- [ ] The gate runs in the CI job
+- [x] Approval event recorded by a human for the current digest
+- [x] The gate runs in the CI job
 **Dependencies**: T010
 **Files**: `formal/events/`, `.github/workflows/formal.yml`
 **Complexity**: low

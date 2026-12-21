@@ -649,13 +649,21 @@ fn verify_and_extract_agree_on_absent_link_targets() {
     ]);
 }
 
+/// The longest relative path the host accepts, written out per host.
+#[cfg(target_os = "macos")]
+const HOST_PATH_LIMIT: usize = 1023;
+#[cfg(all(unix, not(target_os = "macos")))]
+const HOST_PATH_LIMIT: usize = 4095;
+#[cfg(windows)]
+const HOST_PATH_LIMIT: usize = 32767;
+
 /// A link entry gets one refusal in `verify`, `list` and extraction, whatever
 /// the order its name, target and policy would be judged in (#1458, #1499,
 /// #1460).
 #[test]
 fn every_command_gives_a_link_entry_the_same_refusal() {
     let long = "n".repeat(300);
-    let long_target = "t/".repeat(600);
+    let long_target = "t/".repeat(HOST_PATH_LIMIT / 2 + 1);
     let shapes: Vec<(&str, Vec<Item>, Setup)> = vec![
         (
             "traversal name, over-long target",

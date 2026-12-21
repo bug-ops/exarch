@@ -6,9 +6,10 @@ tags:
   - plan
   - formal-verification
 created: 2026-12-20
-status: draft
+status: in-progress
 related:
   - "[[spec]]"
+  - "[[tasks]]"
 ---
 
 # Technical Plan: Lean 4 conformance oracle
@@ -16,6 +17,8 @@ related:
 > [!info] References
 > **Spec**: [[spec]]
 > **Issue**: [#1442](https://github.com/bug-ops/exarch/issues/1442)
+> **Tasks**: [[tasks]]
+> **Status**: rollout steps 1-2 implemented; steps 3-5 pending (#1494)
 
 ## 1. Architecture
 
@@ -59,6 +62,7 @@ formal/
 │   ├── Model.lean           # imports Model/*
 │   ├── Model/Pattern.lean   # 023
 │   ├── Model/Run.lean       # 022 + 030
+│   ├── Wire/{Json,Pattern,Run}.lean  # JSON decoding, outside the hashed Model/ tree
 │   ├── Model/...            # Path, Links, Quota, Perm (security effort)
 │   ├── Spec/{Pattern,Run}.lean
 │   └── Proofs/{Pattern,Run}.lean
@@ -66,6 +70,8 @@ formal/
 ├── events/                  # approvals and agent events (committed)
 └── scripts/                 # check-gate.sh, trace-check.py (vendored)
 crates/exarch-core/tests/oracle_diff.rs
+crates/exarch-core/tests/oracle_run/mod.rs      # run generator, comparison, open-issue shapes
+crates/exarch-core/tests/oracle_support/mod.rs  # process client, seed and config helpers
 .github/workflows/formal.yml
 .gitignore                   # formal/.lake/
 ```
@@ -104,7 +110,7 @@ No Rust public API changes. If a comparison needs something `exarch-core` does n
 |---|---|---|
 | `exarch-core` | test calls public API | pattern parse and match, extract, list, verify, memory sink |
 | Oracle process | test to Lean | one long-lived process, stdin and stdout |
-| GitHub Actions | runs job | `leanprover/lean-action` pinned by SHA, cache of toolchain and `.lake` |
+| GitHub Actions | runs job | Pinned tarball `lean-4.37.1-linux.tar.zst` verified by sha256; no `lean-action`, no elan; extracted dir cached keyed on the digest; Rust toolchain and `rust-cache` in the job; `timeout-minutes: 20`; hardening follow-up #1496 |
 
 ## 6. Security
 
@@ -123,7 +129,7 @@ No Rust public API changes. If a comparison needs something `exarch-core` does n
 | Negative | seeded mutations of model or comparison, done once per operation | the job detects them (SC-003) | manual, recorded in the PR |
 | Gate | `check-gate.sh` | trace, axioms, approval | green |
 
-Generators must be biased toward collisions (small name alphabet, shared prefixes), link entries, and pattern metacharacters; uniform random names exercise almost nothing. CI command: `cargo test -p exarch-core --test oracle_diff -- --ignored` with `FORMAL_ORACLE` and `PROPTEST_CASES` set.
+Generators must be biased toward collisions (small name alphabet, shared prefixes), link entries, and pattern metacharacters; uniform random names exercise almost nothing. CI command: `cargo test -p exarch-core --test oracle_diff -- --ignored --nocapture` with `FORMAL_ORACLE`, `PROPTEST_CASES=1024` and `PROPTEST_RNG_SEED` set (fixed on `pull_request`, `github.run_id` on push to `main`); the job is not a required check.
 
 ## 8. Performance Considerations
 
@@ -133,8 +139,8 @@ Generators must be biased toward collisions (small name alphabet, shared prefixe
 
 ## 9. Rollout Plan
 
-1. Package skeleton, `pattern` and `select` operations, differential test, CI job (non-required).
-2. `run` operation; `list`, `verify` and sink comparisons; known-divergence entries for open issues.
+1. Package skeleton, `pattern` and `select` operations, differential test, CI job (non-required). **Done.**
+2. `run` operation; `list`, `verify` and sink comparisons; known-divergence entries for open issues. **Done**; the run model's bounds and approved deviations are in [[spec]] section 9.1.
 3. Spec delta: `Formal` tags and `### FR-NNN` headings for the traced requirements, through the spec maintenance process.
 4. L1 statements, witnesses, proof stubs, critic review, human approval, `trace.yaml`, gate in CI.
 5. Make the job required. L2 and L3 are decided separately; revisit L3 when a pure core is separated and Aeneas covers it.
@@ -164,7 +170,7 @@ The four L1 candidates are partly proved in the prototype only: `..` non-matchin
 | Toolchain cache too large or slow | medium | medium | Measure; restrict the job by changed paths if it stays optional |
 | Nobody maintains the Lean code | medium | medium | Keep models small, no Mathlib; the job can be removed without touching the crates |
 
-Open questions carried from [[spec]] section 9: the decisions on #1439, #1440, #1441; the approver and the L2 scope; CI case count, seed and required status; id uniqueness.
+Open questions carried from [[spec]] section 9: the approver and the L2 scope; id uniqueness. Resolved: #1439, #1440, #1441 (PR #1457) and the CI case count, seed policy and non-required status.
 
 ## 12. Contracts
 
@@ -179,3 +185,4 @@ Open questions carried from [[spec]] section 9: the decisions on #1439, #1440, #
 ## See Also
 
 - [[spec]] — feature specification
+- [[tasks]] — implementation tasks

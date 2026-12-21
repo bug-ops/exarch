@@ -234,12 +234,38 @@ a regression test.
 `formal/` holds an executable Lean 4 model of entry selection and TAR extraction runs. `crates/exarch-core/tests/oracle_diff.rs` compares `exarch-core` against it; every test is `#[ignore]`d, so the regular test run skips them. Run the comparison when a change touches entry patterns, selection or link and conflict verdicts:
 
 ```bash
-(cd formal && lake build --wfail)
+(cd formal && lake build --wfail oracle ExarchTest Exarch.Spec.Pattern Exarch.Spec.Run)
+(cd formal && lake build && lake test)
 FORMAL_ORACLE=$PWD/formal/.lake/build/bin/oracle \
   cargo test -p exarch-core --test oracle_diff -- --ignored --nocapture
 ```
 
-This needs the Lean toolchain pinned in `formal/lean-toolchain` (install it with `elan`). `PROPTEST_CASES` and `PROPTEST_RNG_SEED` set the case count and seed. CI runs the same steps in `.github/workflows/formal.yml` (the `Formal` workflow); it is not a required check, so run it yourself for changes in these areas.
+This needs the Lean toolchain pinned in `formal/lean-toolchain` (install it with `elan`). `PROPTEST_CASES` and `PROPTEST_RNG_SEED` set the case count and seed.
+
+Do not run a bare `lake build --wfail`: `Exarch.lean` imports `Exarch.Proofs.*`, whose theorems are `sorry` stubs, and `--wfail` turns those warnings into a failure. The explicit target list builds everything else warning-free; the plain `lake build` then builds the stubs and may warn.
+
+#### Formal statements and the gate
+
+`formal/trace.yaml` ties spec requirements to Lean statements (`Exarch.Spec.*`, with a `witnesses` example for each) and to their theorems (`Exarch.Proofs.*`). Each key has the form `NNN/FR-NNN`: the number of the spec directory and the id of its `### FR-NNN` heading. The prefix is required because `specs/001-exarch-system` and `specs/001-security-pipeline` reuse ids. A duplicate key fails the check.
+
+Check the trace and run the gate (needs `python3` with a YAML parser, for example `pip install fastyaml-rs`):
+
+```bash
+python3 formal/scripts/trace-check.py --formal-dir formal check
+bash formal/scripts/check-gate.sh --formal-dir formal --allow-unapproved --level L1
+```
+
+`check` validates `trace.yaml`, the links to the spec headings, the declarations and the event files. The gate builds `formal/`, rejects forbidden constructs in the sources, type-checks every traced theorem against its statement, and checks the axioms each uses with `#print axioms`. It prints `proof_checked: ...` on success and exits 1 on failure. Theorems that are still `sorry` stubs pass at this stage; the gate reports them as `sorry_count`.
+
+Approving the statements is the maintainer's step. Until a `statements_approved` event for the current digest exists in `formal/events/`, the gate runs with `--allow-unapproved`, as in CI: it checks everything but emits no event. Do not record an approval yourself.
+
+The digest covers `formal/Exarch/Model/` and `formal/Exarch/Spec/`. Any edit there changes it and voids an earlier approval, so a change to either needs a fresh `formal_statements_proposed` event and a new approval:
+
+```bash
+python3 formal/scripts/trace-check.py --formal-dir formal hash   # print the current digest
+```
+
+CI runs all of the above in `.github/workflows/formal.yml` (the `Formal` workflow); it is not a required check, so run it yourself for changes in these areas.
 
 ### Linux Sandbox Tests
 

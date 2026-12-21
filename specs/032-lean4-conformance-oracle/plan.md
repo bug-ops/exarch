@@ -145,7 +145,9 @@ Generators must be biased toward collisions (small name alphabet, shared prefixe
 4. L1 statements, witnesses, proof stubs, critic review, human approval, `trace.yaml`, gate in CI.
 5. Make the job required. L2 and L3 are decided separately; revisit L3 when a pure core is separated and Aeneas covers it.
 
-The four L1 candidates are partly proved in the prototype only: `..` non-matching (not the rooted case), skip keeping an occupant for a single placement step (not a whole run), and repeat refusal for a single step. The `Display` round-trip was tested, not proved. Do not count these as discharged.
+The three L1 statements (023 FR-013, 023 FR-021, 030 FR-002) are partly proved in the prototype only: `..` non-matching (not the rooted case) and repeat refusal for a single step. The `Display` round-trip was tested, not proved. Do not count these as discharged. The fourth candidate, 022 FR-020, is deferred until its contradiction with the model and the CLI is decided ([[spec]] FR-011).
+
+Approval order for step 4: statements proposed, then the critic's `spec_strength` review, then adjustments, then the implementation review; the maintainer is asked last and the approval is recorded for the final digest. Any edit to `formal/Exarch/Model/` or `formal/Exarch/Spec/` after approval voids it, so the maintainer is asked again before the commit. The CI gate runs with `--allow-unapproved` until an approval exists for the final digest, then in strict mode.
 
 ## 10. Constitution Compliance
 
@@ -159,7 +161,9 @@ The four L1 candidates are partly proved in the prototype only: `..` non-matchin
 
 | Risk | Impact | Probability | Mitigation |
 |---|---|---|---|
-| Trace ids collide: `trace.yaml` is keyed by the bare requirement id, and FR-002, FR-010 and FR-020 repeat across 001, 022, 023, 030 | high | high | Open. The four L1 ids are unique among themselves; list L0 coverage through their `modules` and `oracle_ops`. If the security effort needs a clashing id (FR-002 is likely), either namespace ids in the gate script and headings or choose other statements. Decide before step 4 |
+| Trace ids collide: requirement ids repeat across specs (FR-002, FR-013, FR-020, FR-021 exist in 001 and in 022, 023, 030) | high | high | Decided: trace keys are `NNN/FR-NNN` and headings stay `### FR-NNN`. The vendored `trace-check.py` fails on a duplicate key or a key-count mismatch instead of keeping the last one silently. Known limitation: `specs/001-exarch-system` and `specs/001-security-pipeline` share the number 001, so `001/FR-NNN` stays ambiguous if both trace the same id; tracing anything in 001 needs a new key rule first |
+| 022 FR-020 contradicts the model and the CLI for a hardlink before a file on one landing | medium | certain | Deferred: not tagged `Formal`, not traced, still exercised at L0; decide the spec or the code, then tag it again (statement count 3 to 4) |
+| Approving the digest also approves open readings embedded in `Model/` (#1493 symlink over a file under `Overwrite`; the hardlink second pass of the 022 FR-020 contradiction) | medium | certain | The approval prompt names both as open readings |
 | Specs 022 and 023 list requirements in tables; the gate needs a `### FR-NNN` heading | medium | certain | Spec delta in step 3 |
 | Model copies the code instead of the spec | high | medium | FR-005; review model diffs against requirement text |
 | Open contradictions (#1441) block a final model | medium | certain | FR-005: decide in an issue before approval; no exclusion list |
@@ -170,7 +174,7 @@ The four L1 candidates are partly proved in the prototype only: `..` non-matchin
 | Toolchain cache too large or slow | medium | medium | Measure; restrict the job by changed paths if it stays optional |
 | Nobody maintains the Lean code | medium | medium | Keep models small, no Mathlib; the job can be removed without touching the crates |
 
-Open questions carried from [[spec]] section 9: the approver and the L2 scope; id uniqueness. Resolved: #1439, #1440, #1441 (PR #1457) and the CI case count, seed policy and non-required status.
+Resolved in [[spec]] section 9: the approver (the maintainer), the L2 scope (out of scope here) and id uniqueness (`NNN/FR-NNN`). Resolved earlier: #1439, #1440, #1441 (PR #1457) and the CI case count, seed policy and non-required status.
 
 ## 12. Contracts
 

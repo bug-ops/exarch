@@ -77,3 +77,4 @@ dhat-heap.json
 
 # Lean
 formal/.lake/
+formal/.gate/

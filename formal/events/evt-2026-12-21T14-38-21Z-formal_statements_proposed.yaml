@@ -1,0 +1,10 @@
+event: formal_statements_proposed
+id: evt-2026-12-21T14-38-21Z-formal_statements_proposed
+created: "2026-12-21T14:38:21Z"
+package: Exarch
+commit: "0e403c7cada30c84060c9be0cd5c8aff6c9084cc"
+dirty: true
+produced_by: developer-a
+requirements: ["023/FR-013", "023/FR-021", "030/FR-002"]
+statement_files: [Exarch/Spec/Pattern.lean, Exarch/Spec/Run.lean]
+statements_sha256: "80d7b14b9ee4653a0e0c945ccf6d3b33b8bc25e1289828549ac4edfdf8d900af"

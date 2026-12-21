@@ -1,0 +1,13 @@
+event: statements_approved
+id: evt-2026-12-21T14-39-49Z-statements_approved
+created: "2026-12-21T14:39:49Z"
+package: Exarch
+commit: "0e403c7cada30c84060c9be0cd5c8aff6c9084cc"
+dirty: true
+produced_by: maintainer
+requirements: ["023/FR-013", "023/FR-021", "030/FR-002"]
+approved_by: maintainer
+method: ask-user-question
+previous_approval: null
+reason: "Maintainer approved the three L1 statements via the lead prompt; open readings 1493 and 022 FR-020 hardlink order acknowledged"
+statements_sha256: "80d7b14b9ee4653a0e0c945ccf6d3b33b8bc25e1289828549ac4edfdf8d900af"

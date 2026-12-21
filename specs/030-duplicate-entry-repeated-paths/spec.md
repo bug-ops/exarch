@@ -134,6 +134,9 @@ WHEN `repeats` is `Refuse` and an entry's landing holds an occupant that this ru
 
 **Priority**: must
 
+**Formal**: policy
+**Formal target**: L1
+
 ### FR-003
 
 `Violation::RepeatedPath` SHALL carry the repeated path (`Box<str>`) and the kinds of both entries (`ManifestEntryType`, `earlier` and `later`). On the host `earlier` maps the occupant kind (File, Directory, Symlink; an occupant made by a hardlink is File). Its machine code SHALL be `SECURITY_VIOLATION` with sub-code `REPEATED_PATH`, relaxable by `PolicySetting::RepeatedPaths`.

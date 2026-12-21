@@ -129,7 +129,7 @@ inductive ErrClass where
   /-- An entry, or a left-out entry's landing, lies below a file (022 FR-011). -/
   | belowFile
   /-- A hardlink target is not extracted: the selection leaves it out, or its carrier entry was
-  skipped over an existing file (022 FR-032). -/
+  skipped over an existing file or directory (022 FR-032). -/
   | hardlinkTargetNotExtracted
   /-- No entry of the run writes a hardlink target (022 FR-032, 019 FR-065). -/
   | hardlinkTargetAbsent
@@ -433,11 +433,11 @@ def traversalAt (es : List Entry) : Option Nat :=
 
 /-! ## Hardlink pass (022 FR-031, FR-032, FR-043) -/
 
-/-- Entries that land on `q` as a file or a symlink. -/
+/-- Entries that land on `q` as a file: only a file entry carries a hardlink target (022 FR-032). -/
 def claimants (cfg : Config) (es : List Entry) (q : Path) : Nat :=
   (es.filter (fun e =>
     !hasDotDot e.name && selected cfg (normComps e.name) &&
-    (match e.kind with | .file _ | .symlink _ => true | _ => false) &&
+    (match e.kind with | .file _ => true | .dir => false | .symlink _ => false | .hardlink _ => false) &&
     landing cfg.rewrite e.kind (normComps e.name) == some q)).length
 
 /-- Whether the rewrite is a strip. -/

@@ -668,7 +668,7 @@ enum Landed {
 /// A hardlink names its target by archive path and copies a file the run
 /// itself wrote: a file already in the destination is never a target.
 /// [`Self::require_written`] tells a landing no entry writes
-/// ([`Malformation::HardlinkTargetAbsent`]) from one an entry claimed but the
+/// ([`crate::Malformation::HardlinkTargetAbsent`]) from one an entry claimed but the
 /// run did not write, because the existing-files policy kept the occupant
 /// ([`Violation::HardlinkTargetNotExtracted`]).
 ///
@@ -748,7 +748,7 @@ impl LandingClaims {
     ///
     /// Returns [`Violation::HardlinkTargetNotExtracted`] for a landing an
     /// entry claimed but the run left to its existing occupant, and
-    /// [`Malformation::HardlinkTargetAbsent`] for one no entry wrote.
+    /// [`crate::Malformation::HardlinkTargetAbsent`] for one no entry wrote.
     pub(crate) fn require_written(
         &self,
         link: &Path,

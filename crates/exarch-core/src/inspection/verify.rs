@@ -926,6 +926,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn assert_link_placement_finding(entries: Vec<(&str, ManifestEntryKind)>, expected: &str) {
         let report = verify_manifest(&manifest_of(entries), &link_config(), None);
         assert_ne!(report.security_status(), CheckStatus::Pass);
@@ -1038,6 +1039,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_over_a_file_stays_a_security_finding() {
         assert_link_placement_finding(
@@ -1497,6 +1499,7 @@ mod tests {
         assert!(on_hardlink.is_empty(), "{on_hardlink:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn hardlink_through_a_shadowing_symlink_is_still_judged_on_the_file() {
         let manifest = manifest_of(vec![

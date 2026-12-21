@@ -103,7 +103,8 @@ impl From<MemoryEntry> for CallbackEntry {
 ///   more than once, and a hardlink refers to the most recent delivery of its
 ///   target.
 /// - Implicit parent directories are not delivered; only directories the
-///   archive names are.
+///   archive names are, each once, also when an earlier entry already made it
+///   as a parent.
 /// - A hardlink is delivered after every other entry. Its bytes stay charged to
 ///   the extraction quota although they are not copied.
 ///

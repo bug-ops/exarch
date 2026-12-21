@@ -105,13 +105,44 @@ pub struct OversizedEntry {
 
     /// Length of the stored path in bytes
     pub bytes: usize,
+
+    /// What extraction refuses the entry for before it judges the name.
+    pub(crate) refusal: Option<LongNameRefusal>,
+}
+
+/// A refusal extraction gives a link entry before it judges the entry's name
+/// limits, kept for an entry whose name the listing does not retain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LongNameRefusal {
+    /// A TAR link without a linkname.
+    MissingTarget(LinkKind),
+    /// A link under a selection that flattens paths.
+    LinkUnderFlatten(LinkKind),
+}
+
+impl LongNameRefusal {
+    /// The error extraction gives; `path` is the name the error carries.
+    pub(crate) fn into_error(self, path: &Path) -> ArchiveError {
+        match self {
+            Self::MissingTarget(kind) => Malformation::LinkTargetMissing(kind).into(),
+            Self::LinkUnderFlatten(kind) => crate::Violation::LinkUnderFlatten {
+                kind,
+                name: crate::path_text(path).into(),
+            }
+            .into(),
+        }
+    }
 }
 
 impl OversizedEntry {
     /// Creates a record of the entry at `index` with a path of `bytes` bytes.
     #[must_use]
     pub const fn new(index: usize, bytes: usize) -> Self {
-        Self { index, bytes }
+        Self {
+            index,
+            bytes,
+            refusal: None,
+        }
     }
 }
 
@@ -149,9 +180,12 @@ impl ArchiveManifest {
 
     /// Records an entry dropped for its over-long path; its position counts
     /// the kept and the dropped entries listed before it.
-    pub(crate) fn add_oversized(&mut self, bytes: usize) {
+    pub(crate) fn add_oversized(&mut self, bytes: usize, refusal: Option<LongNameRefusal>) {
         let index = self.entries.len().saturating_add(self.oversized.len());
-        self.oversized.push(OversizedEntry::new(index, bytes));
+        self.oversized.push(OversizedEntry {
+            refusal,
+            ..OversizedEntry::new(index, bytes)
+        });
     }
 
     /// Returns the entries dropped because their path exceeds the host's
@@ -1004,12 +1038,12 @@ mod tests {
     #[test]
     fn test_position_of_zip_entry_skips_dropped_entries() {
         let mut manifest = ArchiveManifest::new(ArchiveType::Zip);
-        manifest.add_oversized(300);
+        manifest.add_oversized(300, None);
         for name in ["a", "b"] {
             let entry = ArchiveEntry::new(PathBuf::from(name), file(0));
             manifest.add_entry(entry).unwrap();
         }
-        manifest.add_oversized(300);
+        manifest.add_oversized(300, None);
 
         let position = |index| manifest.position_of_zip_entry(ZipEntryIndex::new(index));
         assert_eq!(position(0), None);

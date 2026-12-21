@@ -43,6 +43,7 @@ use crate::selection::EntryShape;
 use crate::selection::IncludeHits;
 use crate::selection::LandingClaims;
 use crate::selection::LandingName;
+use crate::selection::OpenedKind;
 use crate::selection::Placement;
 use crate::selection::SelectionRun;
 use crate::types::SafePath;
@@ -355,10 +356,11 @@ impl<'a> ValidatorCore<'a> {
         link: &Path,
         target: &Path,
         landing: &Path,
+        opened: OpenedKind,
         made_by_run: impl FnOnce() -> bool,
     ) -> Result<()> {
         self.claims
-            .require_written(link, target, landing, made_by_run)
+            .require_written(link, target, landing, opened, made_by_run)
     }
 
     /// Records that the run wrote a file at `landing`.
@@ -458,6 +460,7 @@ impl<'a> ValidatorCore<'a> {
             Gated::Skip(kind) => return Ok(Gated::Skip(kind)),
         };
         size.check_ratio(self.config)?;
+        self.claims.claim_directory(safe_path.as_path());
         Ok(Gated::Admit(safe_path))
     }
 
@@ -613,12 +616,17 @@ impl<'a> ValidatorCore<'a> {
         };
         let routed = route_validated(run, original, shape, root, self.config, view)?;
         match &routed {
-            Gated::Admit(landing) => check_name_limits(
-                view,
-                landing.as_path(),
-                matches!(shape, EntryShape::File),
-                self.config,
-            )?,
+            Gated::Admit(landing) => {
+                check_name_limits(
+                    view,
+                    landing.as_path(),
+                    matches!(shape, EntryShape::File),
+                    self.config,
+                )?;
+                if matches!(shape, EntryShape::Link(_)) {
+                    self.claims.claim_link(landing.as_path());
+                }
+            }
             Gated::Skip(_) => self.charge_skipped()?,
         }
         Ok(routed.map(|landing| {

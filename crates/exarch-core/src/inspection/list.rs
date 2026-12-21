@@ -85,6 +85,7 @@ use crate::inspection::manifest::ArchiveManifest;
 use crate::inspection::manifest::EntryCompression;
 use crate::inspection::manifest::EntryPosition;
 use crate::inspection::manifest::LinkTarget;
+use crate::inspection::manifest::LongNameRefusal;
 use crate::inspection::manifest::ManifestEntryKind;
 use crate::inspection::manifest::ManifestEntryType;
 use crate::inspection::report::UnverifiedReason;
@@ -96,11 +97,13 @@ use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::MAX_SYMLINK_TARGET_BYTES;
 use crate::security::fs_view::PathModel;
 use crate::security::fs_view::name_too_long;
+use crate::security::hardlink::require_hardlinks_allowed;
 use crate::security::quota::QuotaTracker;
 use crate::security::validator::EntryPath;
 use crate::security::validator::NodeKind;
 use crate::security::validator::require_non_empty_name;
 use crate::types::safe_path::has_null_bytes;
+use crate::types::safe_symlink::require_symlinks_allowed;
 
 /// Lists `archive_path` without extracting; the public wrapper is
 /// [`crate::list_archive`], which carries the contract.
@@ -367,9 +370,10 @@ fn finish_listing(
 /// that resolution looks up, which only the judgement of the whole tree can
 /// tell from a component below a missing name.
 ///
-/// The judgement is independent of the link policy, as the total-length rule
-/// is, so a bare listing and one that allows links agree with `verify` and
-/// extraction. An archive without such a target pays nothing.
+/// The judgement runs with links allowed, so a bare listing and one that
+/// allows links agree with `verify` and extraction; a policy that forbids
+/// symlinks is refused first, as they do. An archive without such a target
+/// pays nothing.
 fn refuse_looked_up_long_components(
     manifest: &ArchiveManifest,
     config: &SecurityConfig,
@@ -392,7 +396,7 @@ fn refuse_looked_up_long_components(
         .filter(|(entry, _)| has_long_component(entry))
         .find_map(|(_, judged)| match judged {
             Err(ArchiveError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidFilename => {
-                Some(Err(ArchiveError::Io(error)))
+                Some(require_symlinks_allowed(config).and(Err(ArchiveError::Io(error))))
             }
             _ => None,
         })
@@ -554,22 +558,22 @@ fn list_tar_entries<R: std::io::Read>(
                 .into());
             }
 
-            if contains_traversal(&path, config) {
-                return Err(ArchiveError::PathTraversal { path });
-            }
+            // Extraction reads the linkname before it judges the name; only a
+            // link without one is judged before the name check.
+            let (link, raw_target) = tar_link_entry(entry, list_mode)?;
+            let path = reject_traversal(path, config, link)?;
 
             require_non_empty_name(&path)?;
             let tar_type = effective_entry_type(entry)?;
             let kind = NodeKind::directory_if(tar_type == tar::EntryType::Directory);
-            if !admit_path(&path, kind, is_file, config, &mut manifest, listing)? {
+            if !admit_path(&path, kind, link, is_file, config, &mut manifest, listing)? {
                 return Ok(());
             }
+            let target = tar_link_target(link, raw_target, &path, config, list_mode)?;
 
             let entry_type = convert_tar_entry_type(tar_type)?;
             let mode = crate::formats::tar::tar_permission_bits(entry.header());
             let modified = entry.modified();
-
-            let target = tar_link_target(entry, &path, config, list_mode)?;
 
             let archive_entry = ArchiveEntry {
                 path,
@@ -611,18 +615,28 @@ fn list_tar_entries<R: std::io::Read>(
     finish_listing(manifest, config, list_mode)
 }
 
-/// Classifies the target of a TAR symlink or hardlink entry; any other entry
-/// has none.
-fn tar_link_target<R: Read>(
+fn tar_link_kind(entry_type: tar::EntryType) -> Option<LinkKind> {
+    match entry_type {
+        tar::EntryType::Symlink => Some(LinkKind::Symlink),
+        tar::EntryType::Link => Some(LinkKind::Hardlink),
+        _ => None,
+    }
+}
+
+/// Reads the linkname of a TAR symlink or hardlink entry; any other entry has
+/// none.
+///
+/// # Errors
+///
+/// A link without a linkname fails a strict listing, as extraction refuses it
+/// before anything else; the verify pre-flight keeps it, so `verify_entry`
+/// reports it.
+fn tar_link_entry<R: Read>(
     entry: &tar::Entry<'_, R>,
-    path: &Path,
-    config: &SecurityConfig,
     list_mode: ListMode,
-) -> Result<LinkTarget> {
-    let kind = match entry.header().entry_type() {
-        tar::EntryType::Symlink => LinkKind::Symlink,
-        tar::EntryType::Link => LinkKind::Hardlink,
-        _ => return Ok(LinkTarget::Missing),
+) -> Result<(LinkEntry, Option<PathBuf>)> {
+    let Some(kind) = tar_link_kind(entry.header().entry_type()) else {
+        return Ok((LinkEntry::NotALink, None));
     };
     let target = entry
         .link_name()
@@ -633,17 +647,33 @@ fn tar_link_target<R: Read>(
         })?
         .map(std::borrow::Cow::into_owned);
     match target {
-        Some(t) => classify_link_target(t, kind, link_target_mode(config, path, list_mode)),
+        Some(_) => Ok((LinkEntry::WithTarget(kind), target)),
         // `link_name()` returns `None` when neither the ustar linkname field
-        // nor a PAX `linkpath` override is present — a structurally different
-        // case from an empty-string target (see `validate_link_target`).
-        // `extract` rejects this via `to_entry_type` (formats/tar.rs) with the
-        // same message; mirrored here for list/extract parity; skipped in
-        // verify's pre-flight since `verify_entry` reports a missing target.
+        // nor a PAX `linkpath` override is present, which is not an empty
+        // target (see `validate_link_target`).
         None if list_mode == ListMode::Strict => {
             Err(ArchiveError::from(Malformation::LinkTargetMissing(kind)))
         }
-        None => Ok(LinkTarget::Missing),
+        None => Ok((LinkEntry::WithoutTarget(kind), None)),
+    }
+}
+
+/// Classifies the target [`tar_link_entry`] read.
+fn tar_link_target(
+    link: LinkEntry,
+    target: Option<PathBuf>,
+    path: &Path,
+    config: &SecurityConfig,
+    list_mode: ListMode,
+) -> Result<LinkTarget> {
+    match (link, target) {
+        (LinkEntry::WithTarget(kind), Some(target)) => classify_link_target(
+            target,
+            kind,
+            config,
+            link_target_mode(config, path, list_mode),
+        ),
+        _ => Ok(LinkTarget::Missing),
     }
 }
 
@@ -793,7 +823,15 @@ pub(crate) fn list_zip_reader<R: Read + Seek>(
             kind,
             is_file,
         )?;
-        if !admit_path(&path, kind, is_file, config, &mut manifest, listing)? {
+        if !admit_path(
+            &path,
+            kind,
+            LinkEntry::of(entry_type),
+            is_file,
+            config,
+            &mut manifest,
+            listing,
+        )? {
             continue;
         }
 
@@ -857,6 +895,12 @@ pub(crate) fn list_zip_reader<R: Read + Seek>(
                 })
             })?;
             let declared = sym_entry.size();
+            if list_mode == ListMode::Strict
+                && declared > MAX_SYMLINK_TARGET_BYTES as u64
+                && !is_left_out(config, &path)
+            {
+                require_symlinks_allowed(config)?;
+            }
             if (list_mode == ListMode::VerifyPreflight || is_left_out(config, &path))
                 && declared > MAX_SYMLINK_TARGET_BYTES as u64
             {
@@ -873,6 +917,7 @@ pub(crate) fn list_zip_reader<R: Read + Seek>(
                 classify_link_target(
                     target,
                     LinkKind::Symlink,
+                    config,
                     link_target_mode(config, &path, list_mode),
                 )?
             }
@@ -1018,7 +1063,7 @@ fn record_link_target(
         let left_out = manifest
             .entry_at(position)
             .is_some_and(|entry| is_left_out(config, &entry.path));
-        manifest.set_link_target(position, link_target_of(outcome, mode, left_out)?);
+        manifest.set_link_target(position, link_target_of(outcome, config, mode, left_out)?);
     }
     Ok(())
 }
@@ -1050,7 +1095,12 @@ fn link_target_mode(config: &SecurityConfig, path: &Path, mode: ListMode) -> Lis
 /// target; the verify pre-flight records both for `verify_entry` to report. A
 /// target that could not be read is [`LinkTarget::Unreadable`] in both:
 /// corrupt or refused data never fails the listing.
-fn link_target_of(outcome: LinkOutcome, mode: ListMode, left_out: bool) -> Result<LinkTarget> {
+fn link_target_of(
+    outcome: LinkOutcome,
+    config: &SecurityConfig,
+    mode: ListMode,
+    left_out: bool,
+) -> Result<LinkTarget> {
     match outcome {
         Ok(StoredLinkTarget::Read(target)) => {
             let mode = if left_out {
@@ -1058,10 +1108,13 @@ fn link_target_of(outcome: LinkOutcome, mode: ListMode, left_out: bool) -> Resul
             } else {
                 mode
             };
-            classify_link_target(target, LinkKind::Symlink, mode)
+            classify_link_target(target, LinkKind::Symlink, config, mode)
         }
         Ok(StoredLinkTarget::Oversized { bytes }) => match mode {
-            ListMode::Strict if !left_out => Err(stored_target_too_long()),
+            ListMode::Strict if !left_out => {
+                require_symlinks_allowed(config)?;
+                Err(stored_target_too_long())
+            }
             ListMode::Strict | ListMode::VerifyPreflight => Ok(LinkTarget::Oversized {
                 bytes: usize::try_from(bytes).unwrap_or(usize::MAX),
             }),
@@ -1122,14 +1175,13 @@ fn list_sevenz_archive(
             is_file,
         )?;
 
-        if contains_traversal(&path, config) {
-            return Err(ArchiveError::PathTraversal { path });
-        }
+        let path = reject_traversal(path, config, LinkEntry::NotALink)?;
 
         require_non_empty_name(&path)?;
         if !admit_path(
             &path,
             kind.node_kind(),
+            LinkEntry::of(entry_type),
             is_file,
             config,
             &mut manifest,
@@ -1217,6 +1269,8 @@ fn list_sevenz(
 /// instead records only its length on `manifest` and drops it, so the report
 /// can flag it without the manifest growing with the path. When the verify
 /// pass decodes content, the dropped entry is also counted as unverified.
+/// A link that extraction refuses before it judges the name is dropped with
+/// that refusal, so the report names the refusal extraction gives.
 ///
 /// # Errors
 ///
@@ -1229,6 +1283,7 @@ fn list_sevenz(
 fn admit_path(
     path: &Path,
     kind: NodeKind,
+    link: LinkEntry,
     regular_file: bool,
     config: &SecurityConfig,
     manifest: &mut ArchiveManifest,
@@ -1241,14 +1296,53 @@ fn admit_path(
     if check_entry_name_limits(PathModel::Host, &landing, regular_file, config).is_ok() {
         return Ok(true);
     }
+    let refusal = link.refusal_before_name_limits(path, &config.selection);
     if listing.mode() == ListMode::Strict {
-        return Err(ArchiveError::Io(name_too_long()));
+        return Err(refusal.map_or_else(
+            || ArchiveError::Io(name_too_long()),
+            |refusal| refusal.into_error(path),
+        ));
     }
-    manifest.add_oversized(path.as_os_str().len());
+    manifest.add_oversized(path.as_os_str().len(), refusal);
     if let Some(pass) = listing.integrity() {
         pass.count_unverified(UnverifiedReason::PathTooLong, 1);
     }
     Ok(false)
+}
+
+/// How an entry relates to links, for the checks that run before its name is
+/// judged.
+#[derive(Debug, Clone, Copy)]
+enum LinkEntry {
+    NotALink,
+    WithTarget(LinkKind),
+    /// A TAR link without a linkname.
+    WithoutTarget(LinkKind),
+}
+
+impl LinkEntry {
+    fn of(entry_type: ManifestEntryType) -> Self {
+        match entry_type {
+            ManifestEntryType::Symlink => Self::WithTarget(LinkKind::Symlink),
+            ManifestEntryType::Hardlink => Self::WithTarget(LinkKind::Hardlink),
+            ManifestEntryType::File | ManifestEntryType::Directory => Self::NotALink,
+        }
+    }
+
+    /// What extraction refuses this link for before it judges the name limits.
+    fn refusal_before_name_limits(
+        self,
+        path: &Path,
+        selection: &crate::EntrySelection,
+    ) -> Option<LongNameRefusal> {
+        match self {
+            Self::NotALink => None,
+            Self::WithoutTarget(kind) => Some(LongNameRefusal::MissingTarget(kind)),
+            Self::WithTarget(kind) => selection
+                .refuses_link(path, kind)
+                .then_some(LongNameRefusal::LinkUnderFlatten(kind)),
+        }
+    }
 }
 
 fn manifest_entry_kind(
@@ -1298,14 +1392,38 @@ fn validate_link_target(target: &Path, kind: LinkKind, mode: ListMode) -> Result
 /// rejects it with the same `Io` refusal extraction and `verify` give, and the
 /// verify pre-flight keeps only its length so the
 /// report can flag it without the manifest growing with the target.
-fn classify_link_target(target: PathBuf, kind: LinkKind, mode: ListMode) -> Result<LinkTarget> {
+///
+/// A link the policy refuses is refused as such before its target's length is
+/// judged, as extraction does.
+fn classify_link_target(
+    target: PathBuf,
+    kind: LinkKind,
+    config: &SecurityConfig,
+    mode: ListMode,
+) -> Result<LinkTarget> {
     validate_link_target(&target, kind, mode)?;
     match LinkTarget::classify(target, kind) {
         LinkTarget::Oversized { .. } if mode == ListMode::Strict => {
+            match kind {
+                LinkKind::Symlink => require_symlinks_allowed(config)?,
+                LinkKind::Hardlink => require_hardlinks_allowed(config)?,
+            }
             Err(ArchiveError::Io(name_too_long()))
         }
         classified => Ok(classified),
     }
+}
+
+/// Returns `path`, or [`ArchiveError::PathTraversal`] when it holds a
+/// traversal attempt.
+///
+/// A link without a target is exempt: `verify_entry` reports
+/// the missing target first, as extraction does.
+fn reject_traversal(path: PathBuf, config: &SecurityConfig, link: LinkEntry) -> Result<PathBuf> {
+    if !matches!(link, LinkEntry::WithoutTarget(_)) && contains_traversal(&path, config) {
+        return Err(ArchiveError::PathTraversal { path });
+    }
+    Ok(path)
 }
 
 /// Returns `true` if the path contains traversal attempts.
@@ -3004,6 +3122,104 @@ mod tests {
         );
     }
 
+    /// A TAR holding one symlink whose name is past the host limit.
+    fn tar_with_over_long_symlink(target: Option<&str>) -> NamedTempFile {
+        let name = "n".repeat(HOST_PATH_LIMIT + 1);
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([("path", name.as_bytes())])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_path("n").unwrap();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        if let Some(target) = target {
+            header.set_link_name(target).unwrap();
+        }
+        header.set_cksum();
+        builder.append(&header, &[][..]).unwrap();
+        let mut file = NamedTempFile::with_suffix(".tar").unwrap();
+        file.write_all(&builder.into_inner().unwrap()).unwrap();
+        file.flush().unwrap();
+        file
+    }
+
+    /// An over-long name never enters the manifest, whatever refusal the link
+    /// carries: only its length and that refusal are kept.
+    #[test]
+    fn test_preflight_drops_an_over_long_link_name_with_its_refusal() {
+        let flatten = SecurityConfig::default()
+            .with_selection(crate::EntrySelection::default().with_flatten(true));
+        let cases = [
+            (None, SecurityConfig::default(), LinkKind::Symlink, true),
+            (Some("f"), flatten, LinkKind::Symlink, false),
+        ];
+        for (target, config, kind, missing) in cases {
+            let file = tar_with_over_long_symlink(target);
+
+            let manifest = list_preflight(file.path(), &config).unwrap();
+
+            assert!(manifest.entries().is_empty(), "{target:?}");
+            let [dropped] = manifest.oversized_entries() else {
+                panic!("{target:?}: {:?}", manifest.oversized_entries());
+            };
+            assert_eq!(dropped.bytes, HOST_PATH_LIMIT + 1);
+            assert_eq!(
+                dropped.refusal,
+                Some(if missing {
+                    LongNameRefusal::MissingTarget(kind)
+                } else {
+                    LongNameRefusal::LinkUnderFlatten(kind)
+                })
+            );
+        }
+    }
+
+    /// A strict listing fails with the refusal extraction gives, not with the
+    /// name, and keeps nothing.
+    #[test]
+    fn test_strict_list_gives_an_over_long_flattened_link_its_refusal() {
+        let config = SecurityConfig::default()
+            .with_selection(crate::EntrySelection::default().with_flatten(true));
+        let file = tar_with_over_long_symlink(Some("f"));
+
+        let result = list_archive(file.path(), &config);
+
+        assert_matches!(
+            result,
+            Err(ArchiveError::SecurityViolation {
+                kind: Violation::LinkUnderFlatten { .. },
+                ..
+            })
+        );
+    }
+
+    #[test]
+    fn test_list_refuses_a_disallowed_link_before_its_over_long_target() {
+        let long = "n".repeat(HOST_PATH_LIMIT + 1);
+        for entry_type in [tar::EntryType::Symlink, tar::EntryType::Link] {
+            let mut temp_file = NamedTempFile::with_suffix(".tar").unwrap();
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_entry_type(entry_type);
+            builder.append_link(&mut header, "l", &long).unwrap();
+            temp_file.write_all(&builder.into_inner().unwrap()).unwrap();
+            temp_file.flush().unwrap();
+
+            let result = list_archive(temp_file.path(), &SecurityConfig::default());
+
+            assert_matches!(
+                result,
+                Err(ArchiveError::SecurityViolation {
+                    kind: Violation::LinksNotAllowed(_),
+                    ..
+                }),
+                "{entry_type:?}: {result:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_list_tar_entry_path_limit_boundary() {
         let at_limit = path_of_len(HOST_PATH_LIMIT);
@@ -3391,7 +3607,8 @@ mod tests {
         temp_file.write_all(&oversized_hardlink_tar(1)).unwrap();
         temp_file.flush().unwrap();
 
-        let result = list_archive(temp_file.path(), &SecurityConfig::default());
+        let config = SecurityConfig::default().with_allow_hardlinks(true);
+        let result = list_archive(temp_file.path(), &config);
         assert_matches!(
             result,
             Err(ArchiveError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidFilename
@@ -3521,6 +3738,19 @@ mod tests {
             list_zip_reader(
                 &mut archive.check_admission(&strict).unwrap(),
                 &strict,
+                &mut ListPass::strict()
+            ),
+            Err(ArchiveError::SecurityViolation {
+                kind: Violation::LinksNotAllowed(_),
+                ..
+            })
+        );
+        let allowed = SecurityConfig::default().with_allow_symlinks(true);
+        let mut archive = ZipArchive::new(Cursor::new(zip_bytes.clone()), &allowed).unwrap();
+        assert_matches!(
+            list_zip_reader(
+                &mut archive.check_admission(&allowed).unwrap(),
+                &allowed,
                 &mut ListPass::strict()
             ),
             Err(ArchiveError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidFilename

@@ -46,7 +46,8 @@ fn test_over_long_hardlink_target_is_one_io_error_in_every_mode() {
         command
     };
     let mut list = cargo_bin_cmd!("exarch");
-    list.args(["--json", "list"]).arg(&archive);
+    list.args(["--json", "list", "--allow-hardlinks"])
+        .arg(&archive);
 
     for (label, mut command) in [
         ("existing destination", extract(&existing, &[])),
@@ -62,5 +63,47 @@ fn test_over_long_hardlink_target_is_one_io_error_in_every_mode() {
             json["error"]["io_kind"], "InvalidFilename",
             "{label}: {json}"
         );
+    }
+}
+
+/// With hardlinks refused the policy wins over the target's length, in every
+/// extract mode and in `list` (#1458).
+#[test]
+fn test_refused_over_long_hardlink_is_a_link_policy_refusal_in_every_mode() {
+    let temp = TempDir::new().expect("temp dir");
+    let archive = temp.path().join("a.tar");
+    std::fs::write(&archive, over_long_hardlink_tar()).expect("archive");
+    let existing = temp.path().join("existing");
+    std::fs::create_dir(&existing).expect("existing dir");
+
+    let extract = |out: &std::path::Path, flags: &[&str]| {
+        let mut command = cargo_bin_cmd!("exarch");
+        command
+            .args(["--json", "extract"])
+            .args(flags)
+            .arg(&archive)
+            .arg(out);
+        command
+    };
+    let mut list = cargo_bin_cmd!("exarch");
+    list.args(["--json", "list"]).arg(&archive);
+
+    for (label, mut command) in [
+        ("existing destination", extract(&existing, &[])),
+        ("new destination", extract(&temp.path().join("fresh"), &[])),
+        (
+            "atomic",
+            extract(&temp.path().join("atomic"), &["--atomic"]),
+        ),
+        ("list", list),
+    ] {
+        let output = command.output().expect("run");
+        assert!(!output.status.success(), "{label}");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+        assert_eq!(
+            json["error"]["kind"], "SecurityViolation",
+            "{label}: {json}"
+        );
+        assert_eq!(json["error"]["sub_code"], "LINK_POLICY", "{label}: {json}");
     }
 }

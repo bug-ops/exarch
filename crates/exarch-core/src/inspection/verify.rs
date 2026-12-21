@@ -546,10 +546,20 @@ fn oversized_entry_issues(oversized: &[OversizedEntry]) -> Vec<VerificationIssue
         .iter()
         .take(OVERSIZED_ISSUE_CAP)
         .map(|entry| {
-            name_too_long_issue(format!(
-                "entry {} has a path of {} bytes",
-                entry.index, entry.bytes
-            ))
+            entry.refusal.map_or_else(
+                || {
+                    name_too_long_issue(format!(
+                        "entry {} has a path of {} bytes",
+                        entry.index, entry.bytes
+                    ))
+                },
+                |refusal| {
+                    VerificationIssue::from_error(
+                        &refusal.into_error(Path::new("entry with an over-long name")),
+                        None,
+                    )
+                },
+            )
         })
         .collect();
     let omitted = oversized.len().saturating_sub(OVERSIZED_ISSUE_CAP);

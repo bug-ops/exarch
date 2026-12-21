@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- Core: a link entry the link policy forbids is `LINK_POLICY` before any name or target length limit in `verify`, `list` and `extract` (TAR, ZIP, 7z); a hardlink target that is a directory is `HardlinkTargetDirectory` in every route, also when the destination already holds it; the in-memory sink announces a named directory once, also over an implied parent (#1458, #1490, #1500, #1515).
+
 ### Added
 
 - Formal: `formal/trace.yaml` with three L1 statements (023/FR-013, 023/FR-021, 030/FR-002), vendored gate scripts and a gate step in the `Lean oracle` workflow (#1494, #1507).
@@ -17,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Core: `verify`, `list` and `extract` give one first refusal for a link without a linkname, an over-long entry name and a link below a destination symlink (#1458, #1460, #1499, #1515).
+- Tests: the `list` leg of the parity suite compares with `extract` under `ExistingFiles::Refuse` (#1484, #1515).
+- Docs: spec 022 FR-020 agrees with the edge table on a symlink over a file under `Overwrite`; the `exarch-cli` skill names the directory hardlink target message (#1493, #1515).
 - Formal: the Lean run model counts file entries only as hardlink target carriers, as 022 FR-032 says (#1502, #1507).
 - Core: the docs.rs build no longer fails on `doc(cfg(unix))` (`doc_cfg` feature enabled under `docsrs`) (#1505, #1506).
 

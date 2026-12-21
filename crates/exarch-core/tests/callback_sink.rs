@@ -178,6 +178,61 @@ fn implicit_parent_directories_are_not_delivered() {
     assert_eq!(delivered.len(), 1);
 }
 
+/// #1490: a directory the archive names is delivered once, in either order
+/// relative to the entry that implies it.
+#[test]
+fn a_named_directory_is_delivered_once_whatever_the_entry_order() {
+    for entries in [
+        [tar_file("a/b", b"x"), tar_dir("a/")],
+        [tar_dir("a/"), tar_file("a/b", b"x")],
+    ] {
+        let (result, delivered) =
+            collect(&entries, &SecurityConfig::default(), SinkOptions::default());
+
+        result.unwrap();
+        let directories: Vec<_> = delivered
+            .iter()
+            .filter(|(_, e)| matches!(e, CallbackEntry::Stored(MemoryEntry::Directory)))
+            .map(|(path, _)| path.as_path())
+            .collect();
+        assert_eq!(directories, [Path::new("a")]);
+    }
+}
+
+#[test]
+fn a_directory_named_through_a_symlink_is_delivered_once() {
+    let (result, delivered) = collect(
+        &[
+            tar_dir("d/"),
+            tar_symlink("s", "d"),
+            tar_file("d/x/y", b"x"),
+            tar_dir("s/x/"),
+        ],
+        &links(),
+        SinkOptions::default(),
+    );
+
+    result.unwrap();
+    let directories: Vec<_> = delivered
+        .iter()
+        .filter(|(_, e)| matches!(e, CallbackEntry::Stored(MemoryEntry::Directory)))
+        .map(|(path, _)| path.as_path())
+        .collect();
+    assert_eq!(directories, [Path::new("d"), Path::new("d/x")]);
+}
+
+#[test]
+fn a_directory_named_twice_is_delivered_once() {
+    let (result, delivered) = collect(
+        &[tar_dir("a/"), tar_dir("a/")],
+        &SecurityConfig::default(),
+        SinkOptions::default(),
+    );
+
+    result.unwrap();
+    assert_eq!(delivered.len(), 1);
+}
+
 #[test]
 fn a_file_over_the_size_limit_is_refused_before_delivery() {
     let config = SecurityConfig::default().with_max_file_size(exarch_core::non_zero!(10));

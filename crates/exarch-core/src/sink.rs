@@ -18,6 +18,7 @@ pub(crate) use memory::SinkUsage;
 pub use memory::extract_reader_to_memory;
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::io;
 use std::io::Read;
 use std::io::Write;
@@ -617,6 +618,10 @@ pub(crate) struct SinkTarget<'a, S: EntrySink> {
     core: ValidatorCore<'a>,
     /// Bytes of every file or materialized hardlink, by resolved path.
     sizes: HashMap<PathBuf, u64>,
+    /// Resolved paths of the directories already delivered, so one a later
+    /// entry names over an implied parent is delivered once, whatever the
+    /// entry order.
+    announced: HashSet<PathBuf>,
     copy_buffer: CopyBuffer,
 }
 
@@ -638,6 +643,7 @@ impl<'a, S: EntrySink> SinkTarget<'a, S> {
             tree,
             core: ValidatorCore::new(config),
             sizes: HashMap::new(),
+            announced: HashSet::new(),
             copy_buffer: CopyBuffer::new(),
         }
     }
@@ -911,7 +917,6 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
     fn directory(&mut self, path: &SafePath, tally: &mut Tally<'_>) -> Result<()> {
         let rel = path.as_path();
         let occupant = self.tree.occupant(rel);
-        let occupied = occupant.is_some();
         if let Some(found) = occupant {
             tally.options.repeats.refuse_repeat(
                 EntryShape::Directory,
@@ -931,7 +936,7 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
                     .unwrap_or_else(|| place_error(PlaceError::Conflict(conflict))),
                 other => place_error(other),
             })?;
-        if !occupied && !rel.is_empty() {
+        if !rel.is_empty() && self.announced.insert(resolved.as_path().to_path_buf()) {
             self.sink.create_directory(&resolved).map_err(sink_error)?;
         }
         tally.report.directories_created = tally.report.directories_created.saturating_add(1);

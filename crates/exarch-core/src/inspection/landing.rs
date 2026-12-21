@@ -511,8 +511,9 @@ impl ArchiveManifest {
     /// regular file the allowlist excludes, under the first reason that
     /// applies.
     ///
-    /// The answer models default extraction
-    /// ([`ExistingFiles::Refuse`](crate::ExistingFiles::Refuse)) with the rule
+    /// The answer models extraction under
+    /// [`ExistingFiles::Refuse`](crate::ExistingFiles::Refuse), not the library
+    /// default [`ExistingFiles::Skip`](crate::ExistingFiles::Skip), with the rule
     /// extraction itself applies: an entry that names a path an earlier file or
     /// symlink of the archive took is [`SkipKind::Duplicate`] (a symlink only
     /// where the host creates symlinks), and a file or link over a directory

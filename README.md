@@ -35,7 +35,7 @@ Memory-safe archive extraction and creation library with Python and Node.js bind
 
 ```toml
 [dependencies]
-exarch-core = "0.13"
+exarch-core = "0.14"
 ```
 
 > [!IMPORTANT]
@@ -144,7 +144,7 @@ exarch provides defense-in-depth protection against common archive vulnerabiliti
 |------------|-------------|---------|
 | Path traversal | Blocks `../` and absolute paths | Enabled |
 | Symlink attacks | Prevents symlinks escaping extraction directory | Blocked |
-| Hardlink attacks | Validates hardlink targets within extraction directory | Blocked |
+| Hardlink attacks | Validates hardlink targets within extraction directory; a target must be a file the same run wrote | Blocked |
 | Zip bombs | Detects high compression ratios | Enabled (100x limit) |
 | TAR metadata bombs | Bounds GNU long-name/long-link and PAX header record reads | Enabled (4 MiB, 16 MiB for `permissive()`) |
 | Permission sanitization | Strips setuid/setgid/sticky bits | Enabled |
@@ -152,6 +152,9 @@ exarch provides defense-in-depth protection against common archive vulnerabiliti
 
 > [!CAUTION]
 > Enabling symlinks or hardlinks should only be done when you fully trust the archive source.
+
+> [!NOTE]
+> `verify`, `list` and `extract` judge links the same way, in the same order, so `verify` and `list` predict what `extract` does. A hardlink target must be a file the extraction itself wrote: a file that already exists in the destination, a directory, a link written later in the archive, or the destination root is refused, as is a target whose carrier was skipped by `ExistingFiles::Skip`. TAR entries with malformed PAX records or an oversized GNU sparse map, and ZIP entries with an unsupported Unicode Path extra field, are refused.
 
 ### CLI: Strict Verification
 

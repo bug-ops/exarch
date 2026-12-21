@@ -650,7 +650,7 @@ The library provides built-in protection against:
 |------------|-------------|
 | Path traversal | Blocks `../` and absolute paths |
 | Symlink attacks | Prevents symlinks escaping extraction directory |
-| Hardlink attacks | Validates hardlink targets |
+| Hardlink attacks | Validates hardlink targets; a target must be a file the same run wrote |
 | Zip bombs | Detects high compression ratios |
 | TAR metadata bombs | Bounds GNU long-name/long-link and PAX header record reads |
 | Permission sanitization | Strips setuid/setgid/sticky bits |

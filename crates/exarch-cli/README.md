@@ -148,7 +148,7 @@ exarch extract --atomic --force archive.tar.gz /var/www/current
 | `--banned-component` | `.git`, `.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `.env` | Banned path component (repeatable; comma-separated values accepted; replaces the default ban list when provided; an exactly empty value `""` allows all) |
 | `--allow-absolute-paths` | false | Allow entries with absolute paths (stripped to relative on extraction) |
 | `--allow-symlinks` | false | Allow symlinks (within extraction directory) |
-| `--allow-hardlinks` | false | Allow hardlinks (within extraction directory) |
+| `--allow-hardlinks` | false | Allow hardlinks (within extraction directory); the target must be a file the same run wrote |
 | `--allow-solid-archives` | false | Allow solid 7z archives (multiple files compressed as one block) |
 | `--zip-consistency` | enforce | `enforce` rejects ZIP archives whose local and central headers disagree, that repeat a name, overlap entries or hide records; `ignore` keeps the central directory interpretation (also accepted by `list` and `verify`) |
 | `--tar-sparse` | refuse | `refuse` rejects old GNU sparse TAR entries; `expand` reads one as a regular file of its real size, holes read as zeros (the file is sparse on Linux where the file system supports holes, and takes its full real size on disk elsewhere), when `bsdtar`, Python `tarfile` and the `tar` crate read its map the same way. The real size counts against `--max-file-size` and `--max-total-size` and against nothing else, because a TAR entry has no compressed size to take a ratio against. Other maps, a PAX `size` record on a sparse entry and PAX sparse forms stay refused. Also accepted by `list` and `verify` |
@@ -262,7 +262,7 @@ exarch create --threads 4 archive.zip ./data
 > Two sources that would produce the same entry name (for example `create out.tar c1 c2` where both hold `same.txt`) are refused before anything is written. The archive is byte-identical across runs: sources are walked in file-name order and ZIP entries carry the source modification time. A source that changes while it is archived fails with `SourceChanged`, and FIFOs, sockets and devices are skipped.
 
 > [!TIP]
-> Archive format is detected from the output file extension. Supported formats: `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`, `.zip`
+> Archive format is detected from the output file extension. Supported formats: `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`, `.zip`. A bare `.gz`, `.bz2`, `.xz` or `.zst` output name is refused as an unknown format; use the `.tar.*` form or a short alias (`.tgz`, `.tbz2`, `.txz`, `.tzst`).
 
 > [!CAUTION]
 > Since v0.4.0, `create` rejects ZIP-family alias extensions (`.apk`, `.jar`, `.whl`, `.epub`, `.war`, `.ear`, `.aab`, `.ipa`, `.appx`, `.msix`, `.vsix`, `.nbm`) when format inference is left to the file extension. These containers require extra structure (signing, manifests, ordering) that exarch doesn't produce.
@@ -327,7 +327,7 @@ exarch verify --json archive.tar.gz | jq '.data.status'
 | `--max-total-size` | Maximum total archive size to scan |
 | `--max-file-size` | Maximum size of any single entry |
 | `--allow-symlinks` | Allow symlinks that resolve within the extraction directory (same as `extract`) |
-| `--allow-hardlinks` | Allow hardlinks that resolve within the extraction directory (same as `extract`) |
+| `--allow-hardlinks` | Allow hardlinks that resolve within the extraction directory (same as `extract`); `verify` and `list` give the same link verdict as `extract` |
 | `--allow-solid-archives` | Allow solid 7z archives during verification |
 | `--zip-consistency` | `enforce` (default) reports ZIP structure that different readers interpret differently as issues; `ignore` raises no structural issue |
 | `--tar-sparse` | `refuse` (default) rejects old GNU sparse TAR entries; `expand` verifies them as regular files of their real size, reading only their archived bytes |
@@ -443,7 +443,7 @@ exarch is designed with security as a primary concern, protecting against common
 |--------------|------------|
 | **Path traversal** (CVE-2025-4517) | Blocks `../` and absolute paths by default |
 | **Symlink escape** (CVE-2024-12905) | Validates symlink targets stay within extraction dir |
-| **Hardlink attacks** (CVE-2025-48387) | Validates hardlink targets |
+| **Hardlink attacks** (CVE-2025-48387) | Validates hardlink targets; a target must be a file the same run wrote |
 | **Zip bombs** (42.zip) | Configurable compression ratio limit (default: 100:1) |
 | **Resource exhaustion** | File count and size quotas |
 | **Permission escalation** | Permission sanitization by default |

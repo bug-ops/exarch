@@ -7,72 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-21
+
 ### Breaking
 
-- Archive creation refuses a bare `.bz2`, `.xz` or `.zst` output name, as it already did for `.gz` (#1428, #1457).
-- Core: a hardlink target past the host limit is `Io`/`InvalidFilename` and one below a file is `InvalidArchive`/`LINK_TARGET`, in `verify` and in every `extract` mode; `list` reports the over-long one the same way (#1434, #1457).
-- Core: a hardlink whose target runs through a dangling symlink is reported as a missing target, not an escape (#1434, #1457).
-- Core: an entry that selection or the extension allowlist leaves out is refused when the place it would land lies below a file or dangling symlink; under `--strip-components` and `--flatten` only landings are judged, not the parent directories the rewrite removes (#1439, #1457).
-- Core: a symlink entry below a symlink is refused as `SymlinkParent`, not `SymlinkEscape` (#1445, #1457).
-- Core: entry patterns with leading or trailing Unicode whitespace or control characters are refused (#1440, #1457).
-- Core: a class cut off right after `-` (`[c-`) is `UnterminatedClass`, not `InvalidClassRange` (#1441, #1457).
-- Core: a link whose target runs through a symlink loop or cannot be resolved is `SecurityViolation`/`LINK_TARGET` (new `Violation::LinkTargetUnresolvable`), not `SymlinkEscape`; `verify` reports it as HIGH, not CRITICAL (#1453, #1464).
-- Core: archive creation fails closed on a source tree deeper than the process descriptor limit (about 250 levels at the macOS default) (#1423, #1464).
-- Core: an entry below, or a directory over, a symlink whose target has a component past the host name limit is refused as `SecurityViolation`/`EXISTING_SYMLINK` instead of `IoError` (#1450, #1464).
-- Core: an over-long link target is `IoError`/`InvalidFilename` in `list` and in ZIP and 7z extraction; `Malformation::LinkTargetTooLong` and `Violation::LinkTargetTooLarge` are removed (#1450, #1464).
-- Core: a hardlink to the destination root is `InvalidArchive`/`LINK_TARGET` in `extract`, as in `verify` (#1452, #1464).
-- Core: `OccupiedPath` has a new `role` field (`ConflictRole`) telling a conflict at the landing from one at a parent (#1456, #1464).
-- Core: on Windows a symlink entry below an escaping destination symlink is `EXISTING_SYMLINK`, not `SymlinkEscape`, as on Unix (#1451, #1464).
-- Core: `verify` and the in-memory sinks check a link before the occupancy of its parents, so a link entry may report a link refusal where it reported a parent conflict (#1451, #1464).
-- Core: a hardlink target must be a file the run itself wrote; a file already in the destination, a directory or a link written later is `InvalidArchive`/`LINK_TARGET` (`HardlinkTargetAbsent`), and a target whose carrier was skipped under `ExistingFiles::Skip` is `HardlinkTargetNotExtracted` (#1487, #1491, #1495, #1488, #1492, #1503).
-- Core: `verify` reports a link without a target as `InvalidArchive`/`LINK_TARGET` whatever the selection says; `Violation::LinkTargetMissing` is removed (#1483, #1503).
-- Core: a link target that runs through a regular file is `InvalidArchive`/`LINK_TARGET` for a hardlink in `verify`, as in `extract`, and a followed symlink that crosses a file is no longer `SecurityViolation` (#1485, #1503).
+- Core: `verify`, `list`, `extract` (every mode) and the in-memory sinks now give one verdict for links, checked in the same order, and a link is judged before the occupancy of its parents (#1434, #1451, #1453, #1457, #1464, #1486, #1503).
+- Core: a hardlink target must be a file the run itself wrote; a pre-existing file, a directory or a link written later is `InvalidArchive`/`LINK_TARGET` (`HardlinkTargetAbsent`), a target whose carrier was skipped under `ExistingFiles::Skip` is `HardlinkTargetNotExtracted`, and a hardlink to the destination root is refused (#1452, #1483, #1485, #1487, #1488, #1491, #1492, #1495, #1503).
+- Core: a link target past the host limit, below a file, through a dangling symlink, a symlink loop or an unresolvable component is reported the same way in `extract`, `verify` and `list`; `Malformation::LinkTargetTooLong`, `Violation::LinkTargetTooLarge` and `Violation::LinkTargetMissing` are removed and `Violation::LinkTargetUnresolvable` is new (#1434, #1450, #1453, #1483, #1457, #1464, #1503).
+- Core: an entry left out by selection or the extension allowlist is refused when its landing lies below a file or dangling symlink; under `--strip-components` and `--flatten` only landings are judged (#1439, #1457).
+- Core: a symlink entry below a symlink is `SymlinkParent`, and on Windows below an escaping destination symlink it is `EXISTING_SYMLINK`, as on Unix (#1445, #1451, #1457, #1464).
+- Core: an entry below, or a directory over, a symlink whose target has a component past the host name limit is `SecurityViolation`/`EXISTING_SYMLINK` (#1450, #1464).
+- Core: `OccupiedPath` has a new `role` field (`ConflictRole`) separating a conflict at the landing from one at a parent (#1456, #1464).
+- Core: entry patterns with leading or trailing Unicode whitespace or control characters are refused; a class cut off after `-` (`[c-`) is `UnterminatedClass` (#1440, #1441, #1457).
+- Core: archive creation refuses a bare `.bz2`, `.xz` or `.zst` output name, as it did for `.gz`, and fails closed on a source tree deeper than the process descriptor limit (#1423, #1428, #1457, #1464).
 
 ### Added
 
 - Core: `SeekableFormat`, `TarPathKey` and `TarExtensionKind` implement `ClosedEnum`; `SeekableFormat` also `Display` (#1430, #1457).
-- Tests: `verify` and `extract` parity test (#1436, #1457).
-- Tests: Lean 4 executable models under `formal/` as a differential-testing oracle for entry patterns, selection and extraction runs, with an opt-in `formal` CI job (#1442, #1497).
+- Tests: `verify`, `list` and `extract` parity suite, and Lean 4 executable models under `formal/` as a differential-testing oracle with an opt-in `formal` CI job (#1436, #1442, #1480, #1486, #1497, #1503).
 
 ### Changed
 
-- Core: 7z `max_decoder_memory` also covers the parsed header and charges a header dictionary only up to the size it decodes; `sevenz-rust2` 0.28 (#1427, #1457).
-- Core: on Linux, `expand` extraction of a sparse TAR entry checks for cancellation about every 8 MiB, as other entry copies do, instead of every 64 KiB (#1431, #1457).
-- CI: Dependabot no longer proposes `windows-sys` 0.62+ through the `/fuzz` update entry (#1418).
 - Core: archive creation walks sources with `walkdir` 3 through parent descriptors on Unix; the symlink loop error text changes (#1423, #1464).
-- CI: Dependabot no longer ignores `walkdir` 3 (#1423, #1464).
-- Core: `vet_unwritten_parents` takes a validated `LandingName` instead of a bare `Path` (#1476, #1486).
-- Core: the `zip` crate is built without its `deflate64` feature; READMEs and ZIP docs say Deflate64 is refused (#1471, #1486).
+- Core: 7z `max_decoder_memory` also covers the parsed header; on Linux, `expand` extraction of a sparse TAR entry checks for cancellation about every 8 MiB (#1427, #1431, #1457).
+- Core: the `zip` crate is built without `deflate64`; READMEs and ZIP docs say Deflate64 is refused (#1471, #1486).
 - Core: `tar` floor is 0.4.47; a TAR header checksum summed as signed bytes is refused as ambiguous (#1426, #1464).
+- Core: `vet_unwritten_parents` takes a validated `LandingName` instead of a bare `Path` (#1476, #1486).
+- Dependencies: `sevenz-rust2` 0.28, `zip` 9.10, minor and patch updates, Node (`@biomejs/biome`, `@napi-rs/cli`, `typescript`) and Python tooling, and CI action bumps (#1408-#1415, #1420, #1421, #1427, #1432, #1465-#1470, #1498, #1504).
+- CI: Dependabot ignores `windows-sys` 0.62+ for `/fuzz` and no longer holds `walkdir` below 3 (#1418, #1423, #1424, #1464).
 
 ### Fixed
 
-- Core: `list` with a selection no longer fails on an over-long hardlink target of an entry the selection leaves out (#1478, #1486).
-- Core: `verify` refuses a symlink entry on a host that cannot create symlinks, as `list` and `extract` do; both share one link-target judgement (#1473, #1486).
-- Tests: the verify/extract parity suite also compares `list` and covers a left-out hardlink (#1480, #1486).
-- CLI: the `--force` hint is no longer given for a conflict at a parent of the entry (#1456, #1464).
-- Core: `verify`, the sinks and every `extract` mode report the same first refusal for an entry with an occupied landing and a faulty link (#1451, #1464).
-- Core: `extract --allow-symlinks` no longer fails on a left-out entry below an unreadable directory (#1455, #1464).
-- Core: a link whose target runs through a still-dangling archive symlink is no longer refused as an escape (#1443, #1457).
-- Core: an entry landing on a looping archive symlink gets the typed occupant outcome instead of an I/O error (#1444, #1457).
+- Core: `list` with a selection no longer fails on an over-long hardlink target of a left-out entry; `verify` refuses a symlink entry on a host that cannot create symlinks, as `list` and `extract` do (#1473, #1478, #1486).
+- Core: a link whose target runs through a still-dangling archive symlink is not refused as an escape; an entry landing on a looping archive symlink gets the typed occupant outcome (#1443, #1444, #1457).
 - Core: `verify` and in-memory extraction refuse a symlink target component past the host limit, as `extract` does (#1433, #1457).
-- Core: a missing archive is reported as `SourceNotFound`, not `UnknownFormat`, when its name does not settle the format (#1428, #1457).
+- Core: `extract --allow-symlinks` no longer fails on a left-out entry below an unreadable directory (#1455, #1464).
+- Core: a missing archive is `SourceNotFound`, not `UnknownFormat`, when its name does not settle the format (#1428, #1457).
 - Core: compression ratio limits are compared exactly, also above 2^53 bytes (#1446, #1457).
 - Core: a listed ZIP or compressed TAR that has to be decoded again is read from the handle the listing opened (#1405, #1457).
-- Core: a valid ZIP with a 13-byte extended timestamp field and fewer than three flags is no longer refused; `zip` 9.10 (#1432, #1457).
+- Core: a valid ZIP with a 13-byte extended timestamp field and fewer than three flags is no longer refused (#1432, #1457).
 - Core: the typed TAR refusal for a global PAX header after an extension header no longer depends on the `tar` crate version (#1426, #1457).
+- CLI: the `--force` hint is no longer given for a conflict at a parent of the entry (#1456, #1464).
 - Node: the README states what a `null` `args` field throws and which functions lack `maxBytes` (#1435, #1457).
-- Core: the hardlink target check refuses a left-out target after the unmatched-include check and after every first-pass refusal, the same order in `extract`, `list` and `verify` (#1489, #1503).
-- Tests: `verify` and `extract` agree on a hardlink target below a symlink to a missing entry; the flaky parity case is gone (#1485, #1503).
-- Tests: the Lean oracle models every hardlink shape of the conformance exclusions; the known-divergence list and its test are removed (#1442, #1503).
 
 ### Security
 
-- Bump `serde_json` to 1.0.157 (RUSTSEC-2026-0649) (#1410).
-- Replace the yanked `serde` 1.0.229 with 1.0.228 (#1417).
 - Core: TAR `list`, `verify` and `extract` refuse a PAX record whose key starts with a space or tab or holds a NUL byte (#1449).
-- Core: under `tar_sparse = expand`, a GNU sparse map with more than 16384 map slots is refused (new `SparseMapDefect::TooManySegments`) (#1449).
-- Core: ZIP entries whose Unicode Path extra field states a version other than 1 are refused as inconsistent (new `ZipHeaderField::UnicodePathVersion`) (#1449).
+- Core: under `tar_sparse = expand`, a GNU sparse map with more than 16384 slots is refused (`SparseMapDefect::TooManySegments`) (#1449).
+- Core: ZIP entries whose Unicode Path extra field has a version other than 1 are refused (`ZipHeaderField::UnicodePathVersion`) (#1449).
+- Dependencies: `serde_json` 1.0.157 (RUSTSEC-2026-0649); yanked `serde` 1.0.229 replaced with 1.0.228 (#1410, #1417).
 
 ## [0.13.0] - 2026-12-06
 
@@ -2518,7 +2501,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 64KB reusable copy buffers
 - LRU cache for symlink target resolution
 
-[Unreleased]: https://github.com/bug-ops/exarch/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/bug-ops/exarch/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/bug-ops/exarch/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/bug-ops/exarch/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/bug-ops/exarch/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/bug-ops/exarch/compare/v0.10.0...v0.11.0

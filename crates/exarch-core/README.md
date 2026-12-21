@@ -14,7 +14,7 @@ This crate is part of the [exarch](https://github.com/bug-ops/exarch) workspace.
 
 ```toml
 [dependencies]
-exarch-core = "0.13"
+exarch-core = "0.14"
 ```
 
 > [!IMPORTANT]
@@ -83,7 +83,7 @@ exarch-core provides defense-in-depth protection against common archive vulnerab
 |------------|-------------|---------|
 | Path traversal | Blocks `../` and absolute paths | Enabled |
 | Symlink attacks | Prevents symlinks escaping extraction directory | Blocked |
-| Hardlink attacks | Validates hardlink targets within extraction directory | Blocked |
+| Hardlink attacks | Validates hardlink targets within extraction directory; a target must be a file the same run wrote | Blocked |
 | Zip bombs | Detects high compression ratios | Enabled (100x limit) |
 | TAR metadata bombs | Bounds GNU long-name/long-link and PAX header record reads | Enabled (4 MiB, 16 MiB for `permissive()`) |
 | Permission sanitization | Strips setuid/setgid/sticky bits | Enabled |
@@ -96,6 +96,9 @@ exarch-core provides defense-in-depth protection against common archive vulnerab
 
 > [!CAUTION]
 > Default configuration blocks symlinks and hardlinks. Enable only when you trust the archive source.
+
+> [!NOTE]
+> `verify`, `list` and `extract` (every mode, and the in-memory sinks) judge links the same way, in the same order, so `verify` and `list` predict what `extract` does. A hardlink target must be a file the extraction itself wrote: a file that already exists in the destination, a directory, a link written later in the archive, or the destination root is refused, as is a target whose carrier was skipped by `ExistingFiles::Skip`. In TAR, entries with malformed PAX records or an oversized GNU sparse map, and ZIP entries with an unsupported Unicode Path extra field, are refused (`ZipHeaderField::UnicodePathVersion` for a Unicode Path version other than 1).
 
 ## Encrypted Archives
 
@@ -154,6 +157,8 @@ let report = CreateRequest::new(&config).create(
 ```
 
 The output is staged in a temporary file in its directory (which must be writable), is never archived into itself, and must be absent, a regular file or a symlink to one.
+
+`create_archive` names a TAR archive only by a `tar.*` form or a short alias (`.tgz`, `.tbz2`, `.txz`, `.tzst`). A bare codec name (`.gz`, `.bz2`, `.xz`, `.zst`) is refused with `UnknownFormat` before anything is written. Sources are walked with `walkdir` 3 through parent descriptors on Unix; a source tree deeper than the process descriptor limit fails closed.
 
 ### CreationConfig Options
 

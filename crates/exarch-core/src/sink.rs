@@ -71,7 +71,7 @@ use crate::security::fs_view::PlaceError;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
 use crate::security::fs_view::name_too_long;
-use crate::security::hardlink::HardlinkTarget;
+use crate::security::hardlink::HardlinkPlan;
 use crate::security::hardlink::HardlinkTracker;
 use crate::security::hardlink::hardlink_target_missing;
 use crate::security::permissions::CreateMode;
@@ -895,7 +895,10 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
         if let Admission::Admit(validated) = &admission {
             self.check_limits(
                 validated.link.as_path(),
-                Some((validated.target.as_path(), LinkKind::Hardlink)),
+                validated
+                    .target
+                    .extracted()
+                    .map(|target| (target.as_path(), LinkKind::Hardlink)),
             )?;
         }
         Ok(admission)
@@ -1035,12 +1038,11 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
     fn hardlink(
         &mut self,
         link: &Unvetted<'static, Resolved>,
-        target: &HardlinkTarget,
+        target: &HardlinkPlan,
         counted: EntryCount,
         tally: &mut Tally<'_>,
     ) -> Result<()> {
-        self.core
-            .require_unambiguous_target(link.as_path(), target.as_path())?;
+        let target = self.core.settle_target(link.as_path(), target)?;
         let config = self.config;
         let target = &HardlinkTracker::new().validate_hardlink_in(
             link.as_path(),

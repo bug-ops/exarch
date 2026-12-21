@@ -29,7 +29,10 @@ use crate::security::fs_view::FsView;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::ModelRoot as _;
 use crate::security::fs_view::first_blocking_ancestor;
+use crate::security::hardlink::HardlinkPlan;
+use crate::security::hardlink::HardlinkTarget;
 use crate::security::hardlink::HardlinkTracker;
+use crate::security::hardlink::LinkNames;
 use crate::security::hardlink::require_hardlinks_allowed;
 use crate::security::permissions::RawMode;
 use crate::security::quota::EntryCount;
@@ -317,19 +320,50 @@ impl<'a> ValidatorCore<'a> {
             hardlink_tracker: HardlinkTracker::new(),
             symlink_seen: false,
             include_hits: IncludeHits::of(&config.selection),
-            claims: LandingClaims::default(),
+            claims: LandingClaims::new(config.allowed.hardlinks),
         }
     }
 
-    /// Refuses a hardlink whose target landing several entries map to.
+    /// The target of a hardlink the second pass materializes, once the
+    /// selection kept it and no two entries map to it.
     ///
     /// Called when the link is materialized, after every entry was seen.
     ///
     /// # Errors
     ///
-    /// Returns [`Violation::HardlinkTargetAmbiguous`].
-    pub(crate) fn require_unambiguous_target(&self, link: &Path, target: &Path) -> Result<()> {
-        self.claims.require_unambiguous(link, target)
+    /// Returns [`Violation::HardlinkTargetNotExtracted`] for a target the
+    /// selection leaves out and [`Violation::HardlinkTargetAmbiguous`] for one
+    /// several entries map to.
+    pub(crate) fn settle_target<'t>(
+        &self,
+        link: &Path,
+        plan: &'t HardlinkPlan,
+    ) -> Result<&'t HardlinkTarget> {
+        let target = plan.require_extracted()?;
+        self.claims.require_unambiguous(link, target.as_path())?;
+        Ok(target)
+    }
+
+    /// Fails unless the run wrote the file at `landing`, the location the
+    /// target `target` of the hardlink `link` resolved to.
+    ///
+    /// # Errors
+    ///
+    /// See [`LandingClaims::require_written`].
+    pub(crate) fn require_written_target(
+        &self,
+        link: &Path,
+        target: &Path,
+        landing: &Path,
+        made_by_run: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        self.claims
+            .require_written(link, target, landing, made_by_run)
+    }
+
+    /// Records that the run wrote a file at `landing`.
+    pub(crate) fn note_written(&self, landing: &Path) {
+        self.claims.note_written(landing);
     }
 
     /// Settles what only the whole scan decides: an include pattern that no
@@ -464,8 +498,9 @@ impl<'a> ValidatorCore<'a> {
     /// target.
     ///
     /// The target is an archive path, so it goes through the selection and
-    /// rewrite as entry names do; a target the extraction does not write
-    /// refuses the link.
+    /// rewrite as entry names do. A target the extraction does not write is
+    /// refused in the second pass ([`Self::settle_target`]), after every entry
+    /// was seen.
     pub(crate) fn validate_hardlink_in<V: FsView, P: ParentCheck>(
         &mut self,
         path: &Path,
@@ -481,16 +516,24 @@ impl<'a> ValidatorCore<'a> {
         };
         size.check_ratio(self.config)?;
         require_hardlinks_allowed(self.config)?;
-        let target = self.config.selection.mapped_link_target(
-            path,
-            target,
-            self.config.allowed.absolute_paths,
-        )?;
+        let mapping = self
+            .config
+            .selection
+            .map_link_target(target, self.config.allowed.absolute_paths)?;
         let counted = self.quota_tracker.reserve_count(self.config)?;
 
-        let checked =
-            HardlinkTracker::check_target_in(link.as_path(), &target, root, self.config, view)?;
-        let target = self.hardlink_tracker.record(checked, link.as_path());
+        let linked = HardlinkTracker::check_mapped_in(
+            LinkNames {
+                entry: path,
+                landing: link.as_path(),
+            },
+            target,
+            mapping,
+            root,
+            self.config,
+            view,
+        )?;
+        let target = self.hardlink_tracker.record(linked, link.as_path());
 
         Ok(Gated::Admit(ValidatedHardlink {
             link: link.into_owned(),
@@ -868,7 +911,10 @@ mod tests {
         let validated = harness.hardlink("link").unwrap();
 
         assert_eq!(validated.link.as_path(), Path::new("link"));
-        assert_eq!(validated.target.as_path(), Path::new("target.txt"));
+        assert_eq!(
+            validated.target.require_extracted().unwrap().as_path(),
+            Path::new("target.txt")
+        );
     }
 
     #[test]

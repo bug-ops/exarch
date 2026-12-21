@@ -269,6 +269,7 @@ enum Class {
     ReplacesSymlink,
     BelowFile,
     HardlinkTargetNotExtracted,
+    HardlinkTargetAbsent,
     HardlinkTargetAmbiguous,
     InvalidArchive,
     LinkUnderFlatten,
@@ -286,6 +287,7 @@ impl Class {
             "replaces_symlink" => Self::ReplacesSymlink,
             "below_file" => Self::BelowFile,
             "hardlink_target_not_extracted" => Self::HardlinkTargetNotExtracted,
+            "hardlink_target_absent" => Self::HardlinkTargetAbsent,
             "hardlink_target_ambiguous" => Self::HardlinkTargetAmbiguous,
             "hardlink_target_directory" => Self::InvalidArchive,
             "link_under_flatten" => Self::LinkUnderFlatten,
@@ -298,6 +300,9 @@ impl Class {
         match link_views::cause(error) {
             ArchiveError::PathTraversal { .. } => Self::PathTraversal,
             ArchiveError::UnmatchedInclude { .. } => Self::UnmatchedInclude,
+            ArchiveError::InvalidArchive(Malformation::HardlinkTargetAbsent { .. }) => {
+                Self::HardlinkTargetAbsent
+            }
             ArchiveError::InvalidArchive(
                 Malformation::HardlinkTargetDirectory { .. }
                 | Malformation::HardlinkTargetNotRegular { .. },
@@ -339,9 +344,10 @@ impl Class {
                 VerifyExpect::Code(ErrorCode::SecurityViolation, Some("LINK_POLICY"))
             }
             Self::UnmatchedInclude => VerifyExpect::Code(ErrorCode::InvalidConfiguration, None),
-            Self::BelowFile | Self::DestinationOccupied | Self::InvalidArchive => {
-                VerifyExpect::Category(IssueCategory::InvalidArchive)
-            }
+            Self::BelowFile
+            | Self::DestinationOccupied
+            | Self::HardlinkTargetAbsent
+            | Self::InvalidArchive => VerifyExpect::Category(IssueCategory::InvalidArchive),
             Self::ReplacesSymlink | Self::Other(_) => VerifyExpect::NotSilent,
         }
     }
@@ -1143,6 +1149,7 @@ pub fn regressions() -> Vec<RunCase> {
     all.extend(overwrite_regressions());
     all.extend(repeat_regressions());
     all.extend(link_regressions());
+    all.extend(hardlink_target_regressions());
     all
 }
 
@@ -1491,6 +1498,112 @@ fn link_regressions() -> Vec<RunCase> {
     ]
 }
 
+/// Shapes behind #1487, #1488, #1489, #1491, #1492 and #1495: a hardlink
+/// target is a file the run wrote, and is judged in the hardlink pass.
+fn hardlink_target_regressions() -> Vec<RunCase> {
+    use Existing::Skip;
+    use Repeats::KeepFirst;
+    use Rewrite::Keep;
+    use Rewrite::Strip;
+    vec![
+        // #1487: a file of the destination is no target, under a strip.
+        with(
+            case(Skip, KeepFirst, Strip(1)),
+            &[],
+            &[],
+            vec![pf("b")],
+            vec![h("a/a", "a/b")],
+        ),
+        with(
+            case(Skip, KeepFirst, Strip(1)),
+            &[],
+            &[],
+            vec![pd("a"), pf("a/b")],
+            vec![h("a/a", "a/a/b")],
+        ),
+        // #1491: nor without one.
+        with(
+            case(Skip, KeepFirst, Keep),
+            &[],
+            &[],
+            vec![pf("a")],
+            vec![h("b", "a")],
+        ),
+        // #1495: a carrier skipped over an existing file leaves the target
+        // not extracted.
+        with(
+            case(Skip, KeepFirst, Keep),
+            &[],
+            &[],
+            vec![pf("a")],
+            vec![f("a"), h("b", "a")],
+        ),
+        // A carrier skipped over an existing directory is not extracted either.
+        with(
+            case(Skip, KeepFirst, Keep),
+            &[],
+            &[],
+            vec![pd("c")],
+            vec![f("c"), h("a", "c")],
+        ),
+        with(
+            case(Skip, KeepFirst, Keep),
+            &[],
+            &[],
+            vec![pd("a")],
+            vec![f("a"), h("a", "a")],
+        ),
+        // A directory of the destination that no entry writes is absent.
+        with(
+            case(Skip, KeepFirst, Strip(1)),
+            &[],
+            &[],
+            vec![pd("a"), pf("a/b")],
+            vec![h("a/a", "a/a")],
+        ),
+        // #1488: no entry writes the target.
+        with(
+            case(Skip, KeepFirst, Keep),
+            &[],
+            &[],
+            Vec::new(),
+            vec![h("a", "b")],
+        ),
+        // #1489: a target the selection leaves out is refused after every
+        // entry was seen and the includes were checked.
+        with(
+            case(Skip, KeepFirst, Keep),
+            &[],
+            &["c"],
+            Vec::new(),
+            vec![h("a", "c"), f("z")],
+        ),
+        with(
+            case(Skip, KeepFirst, Keep),
+            &["a", "zz"],
+            &[],
+            Vec::new(),
+            vec![h("a", "q")],
+        ),
+        // #1492: hardlinks land in archive order, so a hardlink target is
+        // written before its dependent.
+        with(
+            case(Skip, KeepFirst, Keep),
+            &[],
+            &[],
+            Vec::new(),
+            vec![f("c"), h("a", "b"), h("b", "c")],
+        ),
+        with(
+            case(Skip, KeepFirst, Keep),
+            &[],
+            &[],
+            Vec::new(),
+            vec![f("c"), h("b", "c"), h("a", "b")],
+        ),
+    ]
+}
+
 /// Shapes the model answers `unmodeled`, with the token it names (spec 032
 /// FR-006): the open issues and the spec points no text decides. Each is
 /// narrow to its sub-case; the tokens are the model's, byte for byte.
@@ -1498,62 +1611,9 @@ pub fn open_issue_shapes() -> Vec<(RunCase, &'static str)> {
     use Existing::Skip;
     use Repeats::KeepFirst;
     use Rewrite::Keep;
-    use Rewrite::Strip;
     let base = |rewrite| case(Skip, KeepFirst, rewrite);
     let dotdot = "link_target_dot_dot (#1459, #1479)";
     vec![
-        (
-            with(
-                base(Strip(1)),
-                &[],
-                &[],
-                vec![pf("b")],
-                vec![h("a/a", "a/b")],
-            ),
-            "hardlink_to_installed_target_strip (#1487)",
-        ),
-        (
-            with(base(Keep), &[], &[], vec![pf("a")], vec![h("b", "a")]),
-            "hardlink_to_installed_target_no_strip (#1491)",
-        ),
-        (
-            with(
-                base(Keep),
-                &[],
-                &[],
-                vec![pf("a")],
-                vec![f("a"), h("b", "a")],
-            ),
-            "hardlink_to_skipped_carrier (#1495)",
-        ),
-        (
-            with(base(Keep), &[], &[], Vec::new(), vec![h("a", "b")]),
-            "hardlink_target_absent (#1488)",
-        ),
-        (
-            with(
-                base(Keep),
-                &[],
-                &["c"],
-                Vec::new(),
-                vec![h("a", "c"), f("z")],
-            ),
-            "hardlink_target_order (#1489)",
-        ),
-        (
-            with(base(Keep), &["a", "zz"], &[], Vec::new(), vec![h("a", "q")]),
-            "hardlink_target_order (#1489)",
-        ),
-        (
-            with(
-                base(Keep),
-                &[],
-                &[],
-                Vec::new(),
-                vec![f("c"), h("a", "b"), h("b", "c")],
-            ),
-            "hardlink_target_kind (#1492)",
-        ),
         (
             with(
                 base(Keep),
@@ -1595,101 +1655,4 @@ pub fn open_issue_shapes() -> Vec<(RunCase, &'static str)> {
             dotdot,
         ),
     ]
-}
-
-/// Known divergences between the code and the spec text (spec 032 FR-006):
-/// each is excluded from comparison by a narrow `unmodeled` answer and
-/// asserted to still hold in the code, so fixing the issue fails the test and
-/// forces the exclusion out in the same change.
-pub fn known_divergences() -> Vec<KnownDivergence> {
-    use Existing::Skip;
-    use Repeats::KeepFirst;
-    use Rewrite::Keep;
-    use Rewrite::Strip;
-    let accepted = |label, case| KnownDivergence {
-        label,
-        still: CodeAnswer::Accepts,
-        case,
-    };
-    vec![
-        accepted(
-            "installed-target-under-strip #1487",
-            with(
-                case(Skip, KeepFirst, Strip(1)),
-                &[],
-                &[],
-                vec![pf("b")],
-                vec![h("a/a", "a/b")],
-            ),
-        ),
-        accepted(
-            "installed-target-under-strip #1487 (below a directory)",
-            with(
-                case(Skip, KeepFirst, Strip(1)),
-                &[],
-                &[],
-                vec![pd("a"), pf("a/b")],
-                vec![h("a/a", "a/a/b")],
-            ),
-        ),
-        KnownDivergence {
-            label: "target-absent #1488",
-            still: CodeAnswer::RefusesAbsentTarget,
-            case: with(
-                case(Skip, KeepFirst, Keep),
-                &[],
-                &[],
-                Vec::new(),
-                vec![h("a", "b")],
-            ),
-        },
-    ]
-}
-
-/// What the code still does with a known-divergence shape.
-#[derive(Debug, Clone, Copy)]
-pub enum CodeAnswer {
-    /// Host extraction accepts the archive.
-    Accepts,
-    /// Host extraction refuses it as `InvalidArchive(HardlinkTargetAbsent)`.
-    RefusesAbsentTarget,
-}
-
-/// A shape on which the code and the spec text disagree, with the code answer
-/// the model's exclusion relies on.
-pub struct KnownDivergence {
-    /// The name and issue of the divergence.
-    pub label: &'static str,
-    /// The answer the code must still give.
-    pub still: CodeAnswer,
-    /// The shape.
-    pub case: RunCase,
-}
-
-impl KnownDivergence {
-    /// Whether the code still answers the way the divergence says.
-    pub fn holds(&self) -> bool {
-        match (self.still, host_result(&self.case)) {
-            (CodeAnswer::Accepts, Ok(())) => true,
-            (CodeAnswer::RefusesAbsentTarget, Err(error)) => matches!(
-                link_views::cause(&error),
-                ArchiveError::InvalidArchive(Malformation::HardlinkTargetAbsent { .. })
-            ),
-            _ => false,
-        }
-    }
-}
-
-fn host_result(case: &RunCase) -> Result<(), ArchiveError> {
-    let dir = TempDir::new().unwrap();
-    let archive = dir.path().join("a.tar");
-    std::fs::write(&archive, case.archive()).unwrap();
-    let out = dir.path().join("out");
-    std::fs::create_dir(&out).unwrap();
-    case.populate(&out);
-    let config = case.security_config();
-    ExtractRequest::new(&config)
-        .with_options(ExtractionOptions::default().with_existing_files(case.existing_files()))
-        .extract(&archive, &out)
-        .map(|_| ())
 }

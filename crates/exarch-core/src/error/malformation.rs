@@ -97,7 +97,12 @@ pub enum Malformation {
     },
     /// A symlink target is not valid UTF-8.
     SymlinkTargetNotUtf8,
-    /// A hardlink target does not exist when the link is created.
+    /// No entry of the run writes a hardlink target.
+    ///
+    /// Also raised when the target exists only in the destination (a file,
+    /// directory or other non-file that was there before the run), and when it
+    /// is a hardlink written later in the archive: a hardlink target must be
+    /// written by the run before the link is created.
     HardlinkTargetAbsent {
         /// The target path.
         target: PathBuf,

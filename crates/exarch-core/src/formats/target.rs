@@ -6,6 +6,7 @@
 //! [`ExtractTarget`], so the host filesystem ([`HostTarget`]) and an
 //! `EntrySink` run the same gates.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -37,6 +38,7 @@ use crate::security::fs_view::LinkBase;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::Occupant;
 use crate::security::fs_view::PinnedHostFs;
+use crate::security::hardlink::HardlinkPlan;
 use crate::security::hardlink::HardlinkTarget;
 use crate::security::hardlink::hardlink_target_missing;
 use crate::security::permissions::CreateMode;
@@ -57,6 +59,7 @@ use crate::types::safe_path::Walked;
 
 use super::common;
 use super::dir_walker::DirWalker;
+use super::file_identity::FileIdentity;
 use super::output_root::OutputRoot;
 use super::pinned_dir::PinnedRoot;
 use super::pinned_dir::TempFileGuard;
@@ -282,7 +285,7 @@ pub(crate) trait ExtractTarget {
     fn hardlink(
         &mut self,
         link: &Unvetted<'static, Self::Parent>,
-        target: &HardlinkTarget,
+        target: &HardlinkPlan,
         counted: EntryCount,
         tally: &mut Tally<'_>,
     ) -> Result<()>;
@@ -593,17 +596,33 @@ impl ExtractTarget for HostTarget<'_> {
     fn hardlink(
         &mut self,
         link: &Unvetted<'static, HostParent>,
-        target: &HardlinkTarget,
+        target: &HardlinkPlan,
         counted: EntryCount,
         tally: &mut Tally<'_>,
     ) -> Result<()> {
-        self.core
-            .require_unambiguous_target(link.as_path(), target.as_path())?;
+        let target = self.core.settle_target(link.as_path(), target)?;
         let OpenedTarget {
             file: target_file,
             len: target_size,
             mode: target_mode,
+            landing: target_landing,
+            kind,
         } = self.open_hardlink_target(link.as_path(), target)?;
+        self.core.require_written_target(
+            link.as_path(),
+            target.as_path(),
+            &target_landing,
+            || {
+                FileIdentity::of_file(&target_file)
+                    .key()
+                    .is_some_and(|key| self.root.created().created_with(key))
+            },
+        )?;
+        if matches!(kind, OpenedKind::Other) {
+            return Err(ArchiveError::from(Malformation::HardlinkTargetNotRegular {
+                target: target.as_path().to_path_buf(),
+            }));
+        }
         let ctx = host_context(&self.core, &self.root);
         let link = link.vet_in(
             self.root.dest(),
@@ -612,9 +631,9 @@ impl ExtractTarget for HostTarget<'_> {
             &PinnedHostFs::new(&self.root, self.dirs),
         )?;
         let link = &link;
-        // The target may be a pre-existing file of the destination, so its mode
-        // is sanitized like an archive mode: never setuid, setgid, sticky or
-        // (unless allowed) world-writable, and never wider than the target.
+        // The target's mode is sanitized like an archive mode: never setuid,
+        // setgid, sticky or (unless allowed) world-writable, and never wider
+        // than the target.
         let link_mode = target_mode
             .map(|mode| CreateMode::Exact(sanitize_permissions(RawMode::new(mode), self.config)));
 
@@ -695,6 +714,7 @@ impl ExtractTarget for HostTarget<'_> {
             copied
         };
         cleanup_guard.persist();
+        self.core.note_written(link.as_path());
 
         tally.record_file(bytes_copied)
     }
@@ -710,7 +730,7 @@ impl HostTarget<'_> {
         tally: &mut Tally<'_>,
     ) -> Result<()> {
         let (path, permit, mode) = admitted.into_parts();
-        common::extract_file_with_permit(
+        let outcome = common::extract_file_with_permit(
             source,
             faults,
             &path,
@@ -724,13 +744,21 @@ impl HostTarget<'_> {
                 mode,
                 progress: tally.progress,
             },
-        )
+        )?;
+        if outcome == common::FileOutcome::Written {
+            self.core.note_written(path.as_path());
+        }
+        Ok(())
     }
 
     /// Opens the content source of a hardlink and returns it with its `fstat`
     /// size and permission bits.
-    fn open_hardlink_target(&self, link: &Path, target: &HardlinkTarget) -> Result<OpenedTarget> {
-        let file = if target.has_parent_dir() {
+    fn open_hardlink_target<'t>(
+        &self,
+        link: &Path,
+        target: &'t HardlinkTarget,
+    ) -> Result<OpenedTarget<'t>> {
+        let (file, landing) = if target.has_parent_dir() {
             // A validated target may step out of a directory it entered
             // (`d/../f`); only the resolved form can be walked by name.
             self.open_through_symlink(link, target)?
@@ -738,11 +766,11 @@ impl HostTarget<'_> {
             self.open_direct(link, target)?
         };
         let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(ArchiveError::from(Malformation::HardlinkTargetNotRegular {
-                target: target.as_path().to_path_buf(),
-            }));
-        }
+        let kind = if meta.is_file() {
+            OpenedKind::Regular
+        } else {
+            OpenedKind::Other
+        };
         #[cfg(unix)]
         let mode = {
             use std::os::unix::fs::PermissionsExt;
@@ -754,25 +782,33 @@ impl HostTarget<'_> {
             len: meta.len(),
             mode,
             file,
+            landing,
+            kind,
         })
     }
 
     /// Opens a hardlink target by name, falling back to its resolved location
-    /// when the final component is a symlink.
-    fn open_direct(&self, link: &Path, target: &HardlinkTarget) -> Result<File> {
+    /// when the final component is a symlink, and returns the landing it
+    /// opened.
+    fn open_direct<'t>(
+        &self,
+        link: &Path,
+        target: &'t HardlinkTarget,
+    ) -> Result<(File, Cow<'t, Path>)> {
         let missing = || hardlink_target_missing(target.as_path());
-        let (dir, leaf) = match self.dirs.open_parent(&self.root, target.as_path()) {
-            Ok(opened) => opened,
-            // A pre-existing symlinked directory in the chain is read through
-            // like a leaf symlink: resolved, checked for containment in `dest`
-            // and walked again with every symlink refused.
-            Err(_) if self.has_symlink_parent(target) => {
-                return self.open_through_symlink(link, target);
-            }
-            Err(err) => return Err(absence_as(err, missing)),
-        };
+        // A symlinked directory in the chain is read through like a leaf
+        // symlink: resolved, checked for containment in `dest` and walked
+        // again with every symlink refused, which also names the location the
+        // file really is at.
+        if self.has_symlink_parent(target) {
+            return self.open_through_symlink(link, target);
+        }
+        let (dir, leaf) = self
+            .dirs
+            .open_parent(&self.root, target.as_path())
+            .map_err(|err| absence_as(err, missing))?;
         match dir.open_read(leaf) {
-            Ok(file) => Ok(file),
+            Ok(file) => Ok((file, Cow::Borrowed(target.as_path()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(missing()),
             Err(e) => match dir.probe(leaf) {
                 Ok(Some(Occupant::Symlink)) => self.open_through_symlink(link, target),
@@ -793,8 +829,13 @@ impl HostTarget<'_> {
     }
 
     /// Opens a hardlink target through its resolved, symlink-free location:
-    /// a symlink created earlier in this extraction, or a path with `..`.
-    fn open_through_symlink(&self, link: &Path, target: &HardlinkTarget) -> Result<File> {
+    /// a symlink created earlier in this extraction, or a path with `..`. The
+    /// landing returned is that resolved location.
+    fn open_through_symlink<'t>(
+        &self,
+        link: &Path,
+        target: &HardlinkTarget,
+    ) -> Result<(File, Cow<'t, Path>)> {
         let missing = || hardlink_target_missing(target.as_path());
         // The path-based `exists` only picks the error: a dangling link is a
         // missing target, not an escape.
@@ -807,7 +848,9 @@ impl HostTarget<'_> {
         let dest = self.root.dest();
         let resolved = PinnedHostFs::new(&self.root, self.dirs)
             .resolve_link_target(link, target.as_path(), LinkBase::Destination, dest)
-            .map_err(|refusal| refusal.into_link_error(link, LinkKind::Hardlink))?;
+            .map_err(|refusal| {
+                refusal.into_link_error(link, target.as_path(), LinkKind::Hardlink)
+            })?;
         let inside = resolved
             .strip_prefix(dest.as_path())
             .map_err(|_| escape())?;
@@ -816,16 +859,27 @@ impl HostTarget<'_> {
             .open_resolved_parent(&self.root, inside)
             .map_err(|e| absence_as(e, missing))?;
         match dir.open_read(leaf) {
-            Ok(file) => Ok(file),
+            Ok(file) => Ok((file, Cow::Owned(inside.to_path_buf()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(missing()),
             Err(e) => Err(ArchiveError::Io(e)),
         }
     }
 }
 
+/// What `fstat` found at a hardlink target.
+#[derive(Clone, Copy)]
+enum OpenedKind {
+    Regular,
+    Other,
+}
+
 /// A hardlink's content source, as `fstat` saw it.
-struct OpenedTarget {
+struct OpenedTarget<'t> {
+    kind: OpenedKind,
     file: File,
+    /// Where the file was opened: the target itself, or the location it
+    /// resolved to through symlinks.
+    landing: Cow<'t, Path>,
     len: u64,
     /// The permission bits (including setuid, setgid and sticky); `None` where
     /// the platform has none.
@@ -960,7 +1014,10 @@ mod tests {
         .into_admitted();
 
         let opened = target
-            .open_hardlink_target(validated.link.as_path(), &validated.target)
+            .open_hardlink_target(
+                validated.link.as_path(),
+                validated.target.require_extracted().unwrap(),
+            )
             .unwrap();
 
         let mut content = String::new();

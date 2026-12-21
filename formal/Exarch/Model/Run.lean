@@ -128,8 +128,11 @@ inductive ErrClass where
   | replacesSymlink
   /-- An entry, or a left-out entry's landing, lies below a file (022 FR-011). -/
   | belowFile
-  /-- A hardlink target is not extracted (022 FR-032). -/
+  /-- A hardlink target is not extracted: the selection leaves it out, or its carrier entry was
+  skipped over an existing file (022 FR-032). -/
   | hardlinkTargetNotExtracted
+  /-- No entry of the run writes a hardlink target (022 FR-032, 019 FR-065). -/
+  | hardlinkTargetAbsent
   /-- Several entries collided on a hardlink target under a strip (022 FR-032). -/
   | hardlinkTargetAmbiguous
   /-- A hardlink target is a directory (022 FR-032, 019 FR-065; no typed class in the spec). -/
@@ -148,6 +151,7 @@ def ErrClass.token : ErrClass → String
   | .replacesSymlink => "replaces_symlink"
   | .belowFile => "below_file"
   | .hardlinkTargetNotExtracted => "hardlink_target_not_extracted"
+  | .hardlinkTargetAbsent => "hardlink_target_absent"
   | .hardlinkTargetAmbiguous => "hardlink_target_ambiguous"
   | .hardlinkTargetDirectory => "hardlink_target_directory"
   | .linkUnderFlatten => "link_under_flatten"
@@ -162,24 +166,6 @@ inductive Unmodeled where
   /-- A directory entry meets a symlink that leads to a directory (or to another link): accepted
   by 001 FR-026, which needs link resolution. -/
   | dirOverSymlink
-  /-- Hardlink to a file already in the destination that the archive does not carry, under a
-  strip: 022 FR-032 says refuse, the code accepts. -/
-  | hardlinkToInstalledStrip
-  /-- Hardlink to a file already in the destination, no strip and no archive entry carrying it:
-  022 FR-032 names the strip case only. -/
-  | hardlinkToInstalledNoStrip
-  /-- Hardlink to a file already in the destination that an archive entry carries but skipped
-  over it: no spec text. -/
-  | hardlinkToSkippedCarrier
-  /-- Hardlink whose selected target no entry has made: 022 FR-032 says "not extracted"; the code
-  says the archive is invalid (`HardlinkTargetAbsent`, in no spec). -/
-  | hardlinkTargetAbsent
-  /-- Hardlink whose target is not selected or is stripped away, with a later entry or an
-  unmatched include: 019 FR-065 and 022 FR-043 order the target check after the scan, 022 FR-032
-  puts it at the link's own position. -/
-  | hardlinkTargetOrder
-  /-- Hardlink target that is a symlink or another hardlink: no spec text. -/
-  | hardlinkTargetKind
   /-- A link target with a `..` component: the open question of #1459 and #1479. -/
   | linkTargetDotDot
   deriving DecidableEq, Repr
@@ -188,12 +174,6 @@ inductive Unmodeled where
 def Unmodeled.token : Unmodeled → String
   | .linkInPath => "link_in_path (001 resolution, 032 out of scope)"
   | .dirOverSymlink => "dir_over_symlink_to_directory (001 FR-026 resolution)"
-  | .hardlinkToInstalledStrip => "hardlink_to_installed_target_strip (#1487)"
-  | .hardlinkToInstalledNoStrip => "hardlink_to_installed_target_no_strip (#1491)"
-  | .hardlinkToSkippedCarrier => "hardlink_to_skipped_carrier (#1495)"
-  | .hardlinkTargetAbsent => "hardlink_target_absent (#1488)"
-  | .hardlinkTargetOrder => "hardlink_target_order (#1489)"
-  | .hardlinkTargetKind => "hardlink_target_kind (#1492)"
   | .linkTargetDotDot => "link_target_dot_dot (#1459, #1479)"
 
 /-- A reason to stop before the end. -/
@@ -431,20 +411,13 @@ where
         else placed cfg s i p (.symlink t)
       | .hardlink t =>
         if targetDotDot t then .error (failAt s i (.unmodeled .linkTargetDotDot)) else
-        let tc := normComps t
-        if !selected cfg tc || (landing cfg.rewrite e.kind tc).isNone then
-          .error (failAt s i (.refused .hardlinkTargetNotExtracted))
-        else .ok { s with disp := s.disp ++ [.extract p], pending := s.pending ++ [⟨i, p, t⟩] }
+        .ok { s with disp := s.disp ++ [.extract p], pending := s.pending ++ [⟨i, p, t⟩] }
 
 /-- The first pass over all entries. -/
 def pass1 (cfg : Config) : Nat → List Entry → St → Except Fail St
   | _, [], s => .ok s
   | i, e :: es, s => do
-    let s' ← match step cfg s i e with
-      | .error ⟨.refused .hardlinkTargetNotExtracted, ix, st, c, u⟩ =>
-        if es.isEmpty then .error ⟨.refused .hardlinkTargetNotExtracted, ix, st, c, u⟩
-        else .error ⟨.unmodeled .hardlinkTargetOrder, ix, st, c, u⟩
-      | r => r
+    let s' ← step cfg s i e
     pass1 cfg (i + 1) es s'
 
 /-! ## Includes -/
@@ -473,7 +446,7 @@ def Rewrite.isStrip : Rewrite → Bool
   | _ => false
 
 /-- Materializes one hardlink. -/
-def link (cfg : Config) (es : List Entry) (later : List Pending) (s : St) (h : Pending) :
+def link (cfg : Config) (es : List Entry) (s : St) (h : Pending) :
     Except Fail St :=
   let fail := fun x => Except.error (Fail.mk x (some h.index) s true [])
   if targetDotDot h.target then fail (.unmodeled .linkTargetDotDot)
@@ -486,7 +459,6 @@ def link (cfg : Config) (es : List Entry) (later : List Pending) (s : St) (h : P
       | some q =>
         if claimants cfg es q > 1 && cfg.rewrite.isStrip then
           fail (.refused .hardlinkTargetAmbiguous)
-        else if later.any (fun x => x.landing == q) then fail (.unmodeled .hardlinkTargetKind)
         else match lookup s.tree q with
           | some ⟨_, .file c, true⟩ =>
             match place cfg s h.landing (.file c) true with
@@ -495,18 +467,17 @@ def link (cfg : Config) (es : List Entry) (later : List Pending) (s : St) (h : P
               let d := if s'.duplicate > s.duplicate then Disp.skip .duplicate else Disp.extract h.landing
               .ok { s' with disp := s.disp.set h.index d }
           | some ⟨_, .file _, false⟩ =>
-            fail (.unmodeled
-              (if claimants cfg es q > 0 then .hardlinkToSkippedCarrier
-               else if cfg.rewrite.isStrip then .hardlinkToInstalledStrip
-               else .hardlinkToInstalledNoStrip))
-          | some ⟨_, .dir _, _⟩ => fail (.refused .hardlinkTargetDirectory)
-          | some _ => fail (.unmodeled .hardlinkTargetKind)
-          | none => fail (.unmodeled .hardlinkTargetAbsent)
+            if claimants cfg es q > 0 then notExtracted else fail (.refused .hardlinkTargetAbsent)
+          | some ⟨_, .dir _, true⟩ => fail (.refused .hardlinkTargetDirectory)
+          | some ⟨_, .dir _, false⟩ =>
+            if claimants cfg es q > 0 then notExtracted else fail (.refused .hardlinkTargetAbsent)
+          | some _ => fail (.unmodeled .linkInPath)
+          | none => fail (.refused .hardlinkTargetAbsent)
 
-/-- The hardlink pass: each link is judged against the hardlinks still to come. -/
+/-- The hardlink pass: the links are materialized in archive order. -/
 def pass2 (cfg : Config) (es : List Entry) : List Pending → St → Except Fail St
   | [], s => .ok s
-  | h :: rest, s => do pass2 cfg es rest (← link cfg es rest s h)
+  | h :: rest, s => do pass2 cfg es rest (← link cfg es s h)
 
 /-- The landings of the symlinks of the run: archive entries and installed slots. -/
 def symlinkLandings (cfg : Config) (pre : List Slot) (es : List Entry) : List Path :=
@@ -544,20 +515,15 @@ def needsResolution (cfg : Config) (pre : List Slot) (es : List Entry) (symBound
           | none => false)
     | _ => false)
 
-/-- Runs the whole extraction: first pass (a link whose target is not selected or is stripped away
-is refused at its own position, 022 FR-032), include check, hardlink pass. -/
+/-- Runs the whole extraction: first pass, include check, hardlink pass. The target of a hardlink
+is judged in the hardlink pass only (019 FR-065, 022 FR-043): a target the selection leaves out
+is refused there, after every entry was seen and the includes were checked. -/
 def run (cfg : Config) (pre : List Slot) (es : List Entry) : Except Fail St :=
   let n := es.length
   let un := unmatchedIncludes cfg es
   let (r, symBound, hardBound) : Except Fail St × Nat × Nat :=
     match pass1 cfg 0 es { tree := pre } with
-    | .error f =>
-      let k := f.index.getD n
-      match f.halt with
-      | .refused .hardlinkTargetNotExtracted =>
-        if un.isEmpty then (.error f, k, 0)
-        else (.error { f with halt := .unmodeled .hardlinkTargetOrder }, k, 0)
-      | _ => (.error f, k, 0)
+    | .error f => (.error f, f.index.getD n, 0)
     | .ok s =>
       if !un.isEmpty then (.error ⟨.refused .unmatchedInclude, none, s, true, un⟩, n, 0)
       else match pass2 cfg es s.pending s with

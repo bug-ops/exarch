@@ -8,7 +8,7 @@
 
 use crate::Result;
 use crate::SecurityConfig;
-use crate::security::hardlink::HardlinkTarget;
+use crate::security::hardlink::HardlinkPlan;
 use crate::security::permissions::CreateMode;
 use crate::security::permissions::RawMode;
 use crate::security::permissions::sanitize_permissions;
@@ -143,8 +143,8 @@ pub(crate) struct ValidatedHardlink<P: ParentCheck = Resolved> {
     /// The link's name; its parents are vetted when the link is written, after
     /// the target is known to exist.
     pub link: Unvetted<'static, P>,
-    /// Validated target of the link.
-    pub target: HardlinkTarget,
+    /// What the second pass does with the link's target.
+    pub target: HardlinkPlan,
     /// Proof the hardlink was counted against `max_file_count`.
     pub counted: EntryCount,
 }
@@ -283,6 +283,9 @@ mod tests {
             .unwrap()
             .into_admitted();
         assert_eq!(hardlink.link.as_path(), Path::new("h"));
-        assert_eq!(hardlink.target.as_path(), Path::new("t"));
+        assert_eq!(
+            hardlink.target.require_extracted().unwrap().as_path(),
+            Path::new("t")
+        );
     }
 }

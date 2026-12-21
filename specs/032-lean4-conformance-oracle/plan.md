@@ -140,7 +140,7 @@ Generators must be biased toward collisions (small name alphabet, shared prefixe
 ## 9. Rollout Plan
 
 1. Package skeleton, `pattern` and `select` operations, differential test, CI job (non-required). **Done.**
-2. `run` operation; `list`, `verify` and sink comparisons; known-divergence entries for open issues. **Done**; the run model's bounds and approved deviations are in [[spec]] section 9.1.
+2. `run` operation; `list`, `verify` and sink comparisons; known-divergence entries for open issues (later removed: the list is empty). **Done**; the run model's bounds and approved deviations are in [[spec]] section 9.1.
 3. Spec delta: `Formal` tags and `### FR-NNN` headings for the traced requirements, through the spec maintenance process.
 4. L1 statements, witnesses, proof stubs, critic review, human approval, `trace.yaml`, gate in CI.
 5. Make the job required. L2 and L3 are decided separately; revisit L3 when a pure core is separated and Aeneas covers it.
@@ -162,7 +162,7 @@ The four L1 candidates are partly proved in the prototype only: `..` non-matchin
 | Trace ids collide: `trace.yaml` is keyed by the bare requirement id, and FR-002, FR-010 and FR-020 repeat across 001, 022, 023, 030 | high | high | Open. The four L1 ids are unique among themselves; list L0 coverage through their `modules` and `oracle_ops`. If the security effort needs a clashing id (FR-002 is likely), either namespace ids in the gate script and headings or choose other statements. Decide before step 4 |
 | Specs 022 and 023 list requirements in tables; the gate needs a `### FR-NNN` heading | medium | certain | Spec delta in step 3 |
 | Model copies the code instead of the spec | high | medium | FR-005; review model diffs against requirement text |
-| Open contradictions (#1441) block a final model | medium | certain | FR-006 entries; decide before approval |
+| Open contradictions (#1441) block a final model | medium | certain | FR-005: decide in an issue before approval; no exclusion list |
 | Shared approval digest: an edit in any area voids approval for all | medium | high | Batch model edits; reconsider per-area digests if it becomes a burden |
 | Weak generators give false confidence | high | medium | Bias, seeded-mutation check, FR-009 limit |
 | 030 FR-010 ("identical to today") has no model-checkable form | low | certain | Check `KeepFirst` outcomes against the model; keep existing Rust tests for identity |

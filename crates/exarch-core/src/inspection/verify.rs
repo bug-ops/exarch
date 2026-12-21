@@ -6,6 +6,8 @@ use std::path::Path;
 use crate::ArchiveError;
 use crate::EntrySelection;
 use crate::IntegrityCheck;
+use crate::LinkKind;
+use crate::Malformation;
 use crate::NoopProgress;
 use crate::ProgressCallback;
 use crate::RepeatedPaths;
@@ -130,7 +132,7 @@ fn verify_with_tree(
     let mut quota_tracker = QuotaTracker::new();
     let mut hardlink_tracker = HardlinkTracker::new();
     let include_hits = IncludeHits::of(manifest.selection());
-    let claims = LandingClaims::default();
+    let claims = LandingClaims::new(config.allowed.hardlinks);
     let routing = Routing {
         selection: manifest.selection(),
         claims: &claims,
@@ -380,6 +382,30 @@ impl Routing<'_> {
     }
 }
 
+/// The outcome for a link entry whose target the archive does not carry.
+///
+/// Extraction refuses it while reading the entry, before any selection, name or
+/// policy check, so nothing else is judged.
+fn missing_link_target_outcome(entry: &ArchiveEntry) -> Option<EntryOutcome> {
+    let kind = match &entry.kind {
+        ManifestEntryKind::Symlink {
+            target: LinkTarget::Missing,
+        } => LinkKind::Symlink,
+        ManifestEntryKind::Hardlink {
+            target: LinkTarget::Missing,
+        } => LinkKind::Hardlink,
+        _ => return None,
+    };
+    Some(EntryOutcome {
+        issues: vec![VerificationIssue::from_error(
+            &Malformation::LinkTargetMissing(kind).into(),
+            Some(entry.path.clone()),
+        )],
+        pending_hardlink: None,
+        left_out: true,
+    })
+}
+
 fn verify_entry(
     entry: &ArchiveEntry,
     config: &SecurityConfig,
@@ -389,6 +415,12 @@ fn verify_entry(
     quota_tracker: &mut QuotaTracker,
     hardlink_tracker: &mut HardlinkTracker,
 ) -> EntryOutcome {
+    if let Some(outcome) = missing_link_target_outcome(entry) {
+        // Routing runs for its include-hit side effect only: the entry matched
+        // its pattern, so the closing unmatched-include check must not fire.
+        drop(routing.route(entry, config, dest, tree));
+        return outcome;
+    }
     let mut issues = Vec::new();
     let mut pending_hardlink = None;
 
@@ -1925,10 +1957,10 @@ mod tests {
         assert_eq!(report.suspicious_entries(), 1);
         assert!(
             report.issues().iter().any(|i| {
-                i.category() == IssueCategory::SecurityPolicy
-                    && i.message().contains("hardlink target is missing")
+                i.category() == IssueCategory::InvalidArchive
+                    && i.message().contains("hardlink missing target")
             }),
-            "expected a SecurityPolicy issue citing the missing target, got: {:?}",
+            "expected an InvalidArchive issue citing the missing target, got: {:?}",
             report.issues()
         );
     }
@@ -2040,8 +2072,8 @@ mod tests {
             assert_eq!(report.status(), VerificationStatus::Fail);
             assert!(
                 report.issues().iter().any(|i| {
-                    i.category() == IssueCategory::SecurityPolicy
-                        && i.message().contains("symlink target is missing")
+                    i.category() == IssueCategory::InvalidArchive
+                        && i.message().contains("symlink missing target")
                 }),
                 "allowed={allowed}, got: {:?}",
                 report.issues()
@@ -2059,8 +2091,8 @@ mod tests {
             assert_eq!(report.status(), VerificationStatus::Fail);
             assert!(
                 report.issues().iter().any(|i| {
-                    i.category() == IssueCategory::SecurityPolicy
-                        && i.message().contains("hardlink target is missing")
+                    i.category() == IssueCategory::InvalidArchive
+                        && i.message().contains("hardlink missing target")
                 }),
                 "allowed={allowed}, got: {:?}",
                 report.issues()

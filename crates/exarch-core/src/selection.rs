@@ -18,6 +18,7 @@ mod landing_name;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
@@ -36,6 +37,8 @@ use crate::pattern::EntryPattern;
 use crate::pattern::PatternList;
 use crate::pattern::normalized;
 use crate::security::fs_view::LinkKind;
+use crate::security::hardlink::NotExtractedTarget;
+use crate::security::hardlink::hardlink_target_missing;
 use crate::security::validator::NodeKind;
 
 pub(crate) use landing_name::LandingName;
@@ -446,7 +449,7 @@ impl EntrySelection {
         match self.map_link_target(target, absolute)? {
             TargetMapping::Unchanged => Ok(Cow::Borrowed(target)),
             TargetMapping::Mapped(mapped) => Ok(Cow::Owned(mapped)),
-            TargetMapping::NotExtracted => Err(target_not_extracted(link, target)),
+            TargetMapping::NotExtracted => Err(NotExtractedTarget::new(link, target).refusal()),
         }
     }
 
@@ -650,30 +653,117 @@ impl IncludeHits {
     }
 }
 
-/// The landings of the regular files a rewriting selection admitted, and which
-/// of them more than one entry maps to.
+/// What the run knows about a landing a hardlink may name as its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Landed {
+    /// A file entry was admitted for the landing; nothing was written yet, or
+    /// the write was skipped over an occupant the run did not make.
+    Claimed,
+    /// The run wrote a file at the landing.
+    Written,
+}
+
+/// The landings of the regular files the run admitted and wrote.
 ///
-/// Stripping or flattening can make two entries land on one path, and only one
-/// of them wins. A hardlink names its target by archive path, so it cannot say
-/// which of the colliding entries it means; [`Self::require_unambiguous`]
-/// refuses it instead of copying the winner's bytes. Nothing is recorded
-/// under [`PathRewrite::Keep`], so a plain extraction pays nothing.
-#[derive(Debug, Default)]
+/// A hardlink names its target by archive path and copies a file the run
+/// itself wrote: a file already in the destination is never a target.
+/// [`Self::require_written`] tells a landing no entry writes
+/// ([`crate::Malformation::HardlinkTargetAbsent`]) from one an entry claimed
+/// but the run did not write, because the existing-files policy kept the
+/// occupant ([`Violation::HardlinkTargetNotExtracted`]).
+///
+/// Stripping or flattening can also make two entries land on one path, and
+/// only one of them wins. A hardlink cannot say which of them it means, so
+/// [`Self::require_unambiguous`] refuses it instead of copying the winner's
+/// bytes. Collisions are recorded only under a rewriting selection: without
+/// one a repeated name is a duplicate, handled by the existing-files policy.
+///
+/// Only a hardlink consults the record, so nothing is kept while hardlinks
+/// are refused. Otherwise it holds one slot per admitted file entry, which
+/// `max_file_count` bounds; `Limit::Unbounded` is the caller's opt-out of
+/// that bound, as for the run record.
+#[derive(Debug)]
 pub(crate) struct LandingClaims {
-    seen: RefCell<HashSet<PathBuf>>,
+    hardlinks: Admit,
+    landed: RefCell<HashMap<PathBuf, Landed>>,
     ambiguous: RefCell<HashSet<PathBuf>>,
 }
 
+/// The spelling a landing is recorded and looked up under: a leading `./`
+/// names the same file as its absence, and `SafePath` already drops it.
+fn landing_key(landing: &Path) -> &Path {
+    landing.strip_prefix(".").unwrap_or(landing)
+}
+
 impl LandingClaims {
-    /// Records that a file entry lands at `landing`.
+    /// Creates an empty record that keeps entries only when `hardlinks` is
+    /// admitted.
+    pub(crate) fn new(hardlinks: Admit) -> Self {
+        Self {
+            hardlinks,
+            landed: RefCell::default(),
+            ambiguous: RefCell::default(),
+        }
+    }
+
+    /// Records that a file entry is admitted for `landing`.
     pub(crate) fn claim(&self, selection: &EntrySelection, landing: &Path) {
-        if selection.rewrite == PathRewrite::Keep {
+        if !self.hardlinks.is_allowed() {
             return;
         }
-        let mut seen = self.seen.borrow_mut();
-        if !seen.insert(landing.to_path_buf()) {
-            self.ambiguous.borrow_mut().insert(landing.to_path_buf());
+        let landing = landing_key(landing);
+        let mut landed = self.landed.borrow_mut();
+        if landed.contains_key(landing) {
+            if selection.rewrite != PathRewrite::Keep {
+                self.ambiguous.borrow_mut().insert(landing.to_path_buf());
+            }
+        } else {
+            landed.insert(landing.to_path_buf(), Landed::Claimed);
         }
+    }
+
+    /// Records that the run wrote a file at `landing`.
+    pub(crate) fn note_written(&self, landing: &Path) {
+        if !self.hardlinks.is_allowed() {
+            return;
+        }
+        let landing = landing_key(landing);
+        let mut landed = self.landed.borrow_mut();
+        if let Some(held) = landed.get_mut(landing) {
+            *held = Landed::Written;
+        } else {
+            landed.insert(landing.to_path_buf(), Landed::Written);
+        }
+    }
+
+    /// Fails unless the run wrote the file at `landing`, where `target` is how
+    /// the link `link` names it.
+    ///
+    /// A landing the claims do not hold as written may still be a file the run
+    /// made under another spelling (a case variant on a case-insensitive
+    /// volume): `made_by_run` settles that from the file itself, and is asked
+    /// only then.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Violation::HardlinkTargetNotExtracted`] for a landing an
+    /// entry claimed but the run left to its existing occupant, and
+    /// [`crate::Malformation::HardlinkTargetAbsent`] for one no entry wrote.
+    pub(crate) fn require_written(
+        &self,
+        link: &Path,
+        target: &Path,
+        landing: &Path,
+        made_by_run: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        let held = self.landed.borrow().get(landing_key(landing)).copied();
+        if held == Some(Landed::Written) || made_by_run() {
+            return Ok(());
+        }
+        Err(match held {
+            Some(_) => NotExtractedTarget::new(link, target).refusal(),
+            None => hardlink_target_missing(target),
+        })
     }
 
     /// Fails when several entries map to `target`, the landing a hardlink
@@ -683,7 +773,7 @@ impl LandingClaims {
     ///
     /// Returns [`Violation::HardlinkTargetAmbiguous`].
     pub(crate) fn require_unambiguous(&self, link: &Path, target: &Path) -> Result<()> {
-        if self.ambiguous.borrow().contains(target) {
+        if self.ambiguous.borrow().contains(landing_key(target)) {
             return Err(Violation::HardlinkTargetAmbiguous {
                 link: crate::path_text(link).into(),
                 target: crate::path_text(target).into(),
@@ -692,15 +782,6 @@ impl LandingClaims {
         }
         Ok(())
     }
-}
-
-/// The hardlink refusal for a target that is not extracted.
-fn target_not_extracted(link: &Path, target: &Path) -> ArchiveError {
-    Violation::HardlinkTargetNotExtracted {
-        link: crate::path_text(link).into(),
-        target: crate::path_text(target).into(),
-    }
-    .into()
 }
 
 #[cfg(test)]
@@ -992,5 +1073,34 @@ mod tests {
             selection.map_link_target(Path::new("/top/orig"), Admit::Refuse).unwrap(),
             TargetMapping::Mapped(path) if path == Path::new("/orig")
         );
+    }
+
+    #[test]
+    fn claims_look_a_landing_up_without_its_leading_dot_slash() {
+        let claims = LandingClaims::new(Admit::Allow);
+        let selection = EntrySelection::default();
+        claims.claim(&selection, Path::new("./x"));
+        claims.note_written(Path::new("x"));
+
+        for spelling in ["x", "./x"] {
+            claims
+                .require_written(
+                    Path::new("h"),
+                    Path::new(spelling),
+                    Path::new(spelling),
+                    || false,
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn claims_keep_nothing_while_hardlinks_are_refused() {
+        let claims = LandingClaims::new(Admit::Refuse);
+        claims.claim(&EntrySelection::default(), Path::new("x"));
+        claims.note_written(Path::new("y"));
+
+        assert!(claims.landed.borrow().is_empty());
+        assert!(claims.ambiguous.borrow().is_empty());
     }
 }

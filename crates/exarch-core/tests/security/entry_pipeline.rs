@@ -312,9 +312,13 @@ fn hardlink_through_an_existing_destination_symlink_is_judged_where_it_lands() {
     );
     assert!(!out.join("copy").exists());
 
+    std::fs::remove_file(out.join("docs/readme")).unwrap();
     std::fs::write(
         &archive,
-        tar_archive(&[tar_hardlink("copy", "manuals/readme")]),
+        tar_archive(&[
+            tar_file("docs/readme", b"x"),
+            tar_hardlink("copy", "manuals/readme"),
+        ]),
     )
     .unwrap();
     extract_archive(&archive, &out, &config).unwrap();

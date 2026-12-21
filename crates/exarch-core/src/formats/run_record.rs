@@ -420,7 +420,6 @@ impl RunRecord {
     ///
     /// `false` for a saturated record, and for an entry recorded by path
     /// because its volume gave no identity: neither can vouch for an entry.
-    #[cfg(any(target_os = "macos", all(unix, test)))]
     pub(crate) fn created_with(&self, key: IdentityKey) -> bool {
         let created = self.created.borrow();
         created.completeness != Completeness::Saturated

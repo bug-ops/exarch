@@ -307,6 +307,15 @@ pub(crate) fn check_entry_name_limits(
     model.check_name_lengths(path)
 }
 
+/// What [`extract_file_with_permit`] did with the landing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileOutcome {
+    /// The run wrote the file.
+    Written,
+    /// The existing-files policy kept an occupant the run did not make.
+    KeptExisting,
+}
+
 /// Generic file extraction implementation used by all format adapters.
 ///
 /// This function consolidates file extraction logic to ensure consistent:
@@ -374,7 +383,8 @@ pub(crate) fn check_entry_name_limits(
 ///   against the quota tracker and, per the security note above, is enforced as
 ///   a hard streaming ceiling and exact post-copy match
 ///
-/// A skipped duplicate entry is recorded in `report.skipped`.
+/// A skipped duplicate entry is recorded in `report.skipped` and reported as
+/// [`FileOutcome::KeptExisting`].
 ///
 /// # Errors
 ///
@@ -399,7 +409,7 @@ pub(crate) fn extract_file_with_permit<C: CopyStep, P: ParentCheck>(
     dirs: DirWalker,
     options: SinkOptions,
     write: FileWrite<'_>,
-) -> Result<()> {
+) -> Result<FileOutcome> {
     let FileWrite {
         copy_buffer,
         permit,
@@ -435,7 +445,8 @@ pub(crate) fn extract_file_with_permit<C: CopyStep, P: ParentCheck>(
         root,
     )?
     else {
-        return record_duplicate_skip(report, safe_path.as_path());
+        return record_duplicate_skip(report, safe_path.as_path())
+            .map(|()| FileOutcome::KeptExisting);
     };
 
     // Removes the partial file when the copy aborts (forged `expected_size`);
@@ -449,7 +460,7 @@ pub(crate) fn extract_file_with_permit<C: CopyStep, P: ParentCheck>(
     }
     guard.persist();
 
-    record_file_written(report, progress, bytes_written)
+    record_file_written(report, progress, bytes_written).map(|()| FileOutcome::Written)
 }
 
 /// Counts one written file and its bytes, and reports the bytes to `progress`

@@ -45,6 +45,7 @@ use crate::security::fs_view::PathModel;
 use crate::security::fs_view::joined;
 use crate::security::fs_view::name_too_long;
 use crate::security::fs_view::projected_landing_within_limits;
+use crate::selection::LandingName;
 use crate::types::SafePath;
 use crate::types::safe_path::ParentCheck;
 
@@ -283,11 +284,8 @@ impl<'c> DirWalker<'c> {
     /// # Errors
     ///
     /// Same as [`Self::ensure_parent`].
-    pub(crate) fn vet_unwritten(self, root: &PinnedRoot, landing: &Path) -> Result<()> {
-        let rel: PathBuf = landing
-            .components()
-            .filter(|component| matches!(component, std::path::Component::Normal(_)))
-            .collect();
+    pub(crate) fn vet_unwritten(self, root: &PinnedRoot, landing: &LandingName<'_>) -> Result<()> {
+        let rel = landing.as_path();
         let Some(parent) = rel.parent() else {
             return Ok(());
         };
@@ -300,7 +298,7 @@ impl<'c> DirWalker<'c> {
             links: LinkPolicy::ContainedOnly,
             ..self
         };
-        let outcome = match walker.walk(root, parent, &rel, Missing::Vet, Links::Policy) {
+        let outcome = match walker.walk(root, parent, rel, Missing::Vet, Links::Policy) {
             // A directory that may not be searched hides no verdict worth
             // failing the run over: nothing is written there.
             Err(ArchiveError::Io(e))

@@ -39,6 +39,7 @@ use crate::selection::Decision;
 use crate::selection::EntryShape;
 use crate::selection::IncludeHits;
 use crate::selection::LandingClaims;
+use crate::selection::LandingName;
 use crate::selection::Placement;
 use crate::selection::SelectionRun;
 use crate::types::SafePath;
@@ -280,7 +281,8 @@ pub(crate) fn route_validated<'a, V: FsView, P: ParentCheck>(
     }
     match run.decide(original.as_path(), shape)? {
         Decision::Skip(kind) => {
-            if let Some(landing) = run.selection.landing_if_selected(original.as_path(), shape) {
+            let name = LandingName::of_unvetted(&original);
+            if let Some(landing) = run.selection.landing_if_selected(&name, shape) {
                 view.vet_unwritten_parents(&landing, root)?;
             }
             Ok(Gated::Skip(kind))
@@ -390,7 +392,7 @@ impl<'a> ValidatorCore<'a> {
             Gated::Skip(kind) => return Ok(Gated::Skip(kind)),
         };
         if !is_extension_allowed(safe_path.as_path(), self.config) {
-            view.vet_unwritten_parents(safe_path.as_path(), root)?;
+            view.vet_unwritten_parents(&LandingName::of(&safe_path), root)?;
             self.charge_skipped()?;
             return Ok(Gated::Skip(SkipKind::ExtensionNotAllowed));
         }

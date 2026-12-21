@@ -26,6 +26,7 @@ use crate::formats::occupant::tree_occupant_refusal;
 use crate::formats::run_record::Maker;
 use crate::inspection::integrity::IntegrityOutcome;
 use crate::inspection::integrity::IntegrityPass;
+use crate::inspection::landing::check_link_target;
 use crate::inspection::list::ListPass;
 use crate::inspection::list::list_detected;
 use crate::inspection::manifest::ArchiveEntry;
@@ -49,7 +50,6 @@ use crate::security::fs_view::CollisionRecording;
 use crate::security::fs_view::Conflict;
 use crate::security::fs_view::FsView;
 use crate::security::fs_view::LandingLimits;
-use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::ModelRoot as _;
 use crate::security::fs_view::NameCollision;
 use crate::security::fs_view::Node;
@@ -60,9 +60,7 @@ use crate::security::fs_view::PlaceError;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
 use crate::security::fs_view::name_too_long;
-use crate::security::hardlink::CheckedHardlink;
 use crate::security::hardlink::HardlinkTracker;
-use crate::security::hardlink::require_hardlinks_allowed;
 use crate::security::permissions::sanitize_permissions;
 use crate::security::quota::QuotaTracker;
 use crate::security::validator::Gated;
@@ -71,12 +69,11 @@ use crate::security::zipbomb::validate_entry_compression;
 use crate::selection::EntryShape;
 use crate::selection::IncludeHits;
 use crate::selection::LandingClaims;
+use crate::selection::LandingName;
 use crate::selection::SelectionRun;
 use crate::types::SafePath;
-use crate::types::SafeSymlink;
 use crate::types::safe_path::Resolved;
 use crate::types::safe_path::Unvetted;
-use crate::types::safe_symlink::require_symlinks_allowed;
 
 /// Verifies an already-listed manifest against the security config.
 ///
@@ -429,7 +426,7 @@ fn verify_entry(
     if let (ManifestEntryKind::File { .. }, Some(landing)) = (&entry.kind, path_result) {
         if !allowlist_skipped {
             routing.claims.claim(routing.selection, landing.as_path());
-        } else if let Err(e) = tree.vet_unwritten_parents(landing.as_path(), dest) {
+        } else if let Err(e) = tree.vet_unwritten_parents(&LandingName::of(landing), dest) {
             issues.push(VerificationIssue::from_error(&e, Some(entry.path.clone())));
         }
     }
@@ -451,8 +448,8 @@ fn verify_entry(
 
     let mut vetted_link = None;
     if let Some(unvetted) = link {
-        let vetted =
-            check_link_entry(entry, &unvetted, routing, dest, tree, config).and_then(|checked| {
+        let vetted = check_link_target(entry, &unvetted, routing.selection, config, dest, tree)
+            .and_then(|checked| {
                 checked.map_or_else(
                     || unvetted.vet_in(dest, config, &ctx, tree).map(Some),
                     |checked| {
@@ -530,59 +527,6 @@ fn oversized_entry_issues(oversized: &[OversizedEntry]) -> Vec<VerificationIssue
         )));
     }
     issues
-}
-
-/// Checks the target of a link entry at its unvetted landing; a hardlink's
-/// checked target is returned for the caller to track.
-fn check_link_entry(
-    entry: &ArchiveEntry,
-    link: &Unvetted<'_, Resolved>,
-    routing: &Routing<'_>,
-    dest: &VirtualRoot,
-    tree: &VirtualTree,
-    config: &SecurityConfig,
-) -> Result<Option<CheckedHardlink>> {
-    match &entry.kind {
-        ManifestEntryKind::Symlink { target } => {
-            // A missing target is a malformed entry that extraction refuses
-            // before the policy; any other target is judged after it.
-            if matches!(target, LinkTarget::Missing) {
-                usable_link_target(target, LinkKind::Symlink)?;
-            }
-            require_symlinks_allowed(config)?;
-            match target {
-                // Counted once by `unread_targets_issue`; the tree keeps the
-                // link opaque.
-                LinkTarget::Unread => Ok(()),
-                _ => usable_link_target(target, LinkKind::Symlink).and_then(|t| {
-                    SafeSymlink::<Resolved>::check_target_in(link.as_path(), t, dest, config, tree)
-                }),
-            }
-            .map(|()| None)
-        }
-        ManifestEntryKind::Hardlink { target } => {
-            if matches!(target, LinkTarget::Missing) {
-                usable_link_target(target, LinkKind::Hardlink)?;
-            }
-            require_hardlinks_allowed(config)?;
-            let t = usable_link_target(target, LinkKind::Hardlink)?;
-            let mapped = routing.link_target(entry, t, config)?;
-            HardlinkTracker::check_target_in(link.as_path(), &mapped, dest, config, tree).map(Some)
-        }
-        ManifestEntryKind::File { .. } | ManifestEntryKind::Directory => Ok(None),
-    }
-}
-
-/// Returns the target to validate, or the error a missing or oversized
-/// target is reported as.
-fn usable_link_target(target: &LinkTarget, kind: LinkKind) -> Result<&Path> {
-    match target {
-        LinkTarget::Recorded(path) => Ok(path),
-        LinkTarget::Missing => Err(Violation::LinkTargetMissing(kind).into()),
-        LinkTarget::Unread => Err(Violation::LinkTargetUnread(kind).into()),
-        LinkTarget::Unreadable => Err(Violation::LinkTargetUnreadable(kind).into()),
-        LinkTarget::Oversized { .. } => Err(ArchiveError::Io(name_too_long())),
-    }
 }
 
 /// Drains the name collisions the tree recorded since the last call into
@@ -2084,6 +2028,57 @@ mod tests {
                 report.issues()
             );
         }
+    }
+
+    #[test]
+    fn test_verify_hardlink_missing_target_reports_policy_issue() {
+        for allowed in [false, true] {
+            let archive = link_tar(tar::EntryType::Link, &[("link", None)]);
+            let config = SecurityConfig::default().with_allow_hardlinks(allowed);
+            let report = verify_archive(archive.path(), &config).unwrap();
+
+            assert_eq!(report.status(), VerificationStatus::Fail);
+            assert!(
+                report.issues().iter().any(|i| {
+                    i.category() == IssueCategory::SecurityPolicy
+                        && i.message().contains("hardlink target is missing")
+                }),
+                "allowed={allowed}, got: {:?}",
+                report.issues()
+            );
+        }
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn verify_reports_a_symlink_where_symlinks_cannot_be_created() {
+        use crate::error::messages::FfiKind;
+        use crate::error::messages::SubCode;
+
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_path("s").unwrap();
+        header.set_size(0);
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_link_name("ok.txt").unwrap();
+        header.set_cksum();
+        builder.append(&header, &[][..]).unwrap();
+        let mut file = NamedTempFile::with_suffix(".tar").unwrap();
+        file.write_all(&builder.into_inner().unwrap()).unwrap();
+        file.flush().unwrap();
+
+        let config = SecurityConfig::default().with_allow_symlinks(true);
+        let report = verify_archive(file.path(), &config).unwrap();
+        assert_eq!(report.status(), VerificationStatus::Fail);
+        assert!(
+            report.issues().iter().any(|i| i
+                .ffi_kind()
+                .and_then(FfiKind::sub_code)
+                .map(SubCode::as_str)
+                == Some("PLATFORM")),
+            "{:?}",
+            report.issues()
+        );
     }
 
     // Note: Full CVE regression tests for path traversal require real malicious

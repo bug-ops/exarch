@@ -179,8 +179,8 @@ The walk is sorted by file name and ZIP entries carry the source modification ti
 | `.tar.bz2`, `.tbz2` | TAR | Bzip2 | ✅ | ✅ | ✅ | ✅ |
 | `.tar.xz`, `.txz` | TAR | XZ | ✅ | ✅ | ✅ | ✅ |
 | `.tar.zst`, `.tzst` | TAR | Zstd | ✅ | ✅ | ✅ | ✅ |
-| `.zip` | ZIP | Deflate, Deflate64, Bzip2, Zstd | ✅ | ✅ | ✅ | ✅ |
-| `.jar`, `.war`, `.ear`, `.nar`, `.nbm`, `.apk`, `.aab`, `.ipa`, `.appx`, `.msix`, `.whl`, `.vsix`, `.xpi`, `.epub` | ZIP-family | Deflate, Deflate64, Bzip2, Zstd | ✅ | — | ✅ | ✅ |
+| `.zip` | ZIP | Deflate, Bzip2, Zstd (Deflate64 refused) | ✅ | ✅ | ✅ | ✅ |
+| `.jar`, `.war`, `.ear`, `.nar`, `.nbm`, `.apk`, `.aab`, `.ipa`, `.appx`, `.msix`, `.whl`, `.vsix`, `.xpi`, `.epub` | ZIP-family | Deflate, Bzip2, Zstd (Deflate64 refused) | ✅ | — | ✅ | ✅ |
 | `.7z` | 7z | LZMA/LZMA2 | ✅ | — | ✅ | ✅ |
 
 > [!NOTE]

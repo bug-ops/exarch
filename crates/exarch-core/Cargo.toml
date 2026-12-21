@@ -28,7 +28,7 @@ typed-path.workspace = true
 unicode-normalization.workspace = true
 walkdir.workspace = true
 zeroize = { workspace = true, optional = true }
-zip = { workspace = true, features = ["deflate", "deflate64", "bzip2", "zstd", "time"] }
+zip = { workspace = true, features = ["deflate", "bzip2", "zstd", "time"] }
 zstd.workspace = true
 
 [target.'cfg(unix)'.dependencies]

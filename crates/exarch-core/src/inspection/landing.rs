@@ -57,6 +57,7 @@ use crate::security::validator::Gated;
 use crate::security::validator::route_validated;
 use crate::selection::EntryShape;
 use crate::selection::LandingClaims;
+use crate::selection::LandingName;
 use crate::selection::SelectionRun;
 use crate::sink::place_error;
 use crate::types::SafePath;
@@ -779,7 +780,10 @@ fn mapped_hardlink_target<'a>(
 ///
 /// A hardlink's checked target is returned for the caller to track once the
 /// landing is vetted.
-fn check_link_target(
+///
+/// The one judgement `list` and `verify` share: a target the archive does not
+/// carry is refused before the policy, as extraction refuses it.
+pub(crate) fn check_link_target(
     entry: &ArchiveEntry,
     link: &Unvetted<'_, Resolved>,
     selection: &EntrySelection,
@@ -788,6 +792,12 @@ fn check_link_target(
     tree: &VirtualTree,
 ) -> Result<Option<CheckedHardlink>> {
     match &entry.kind {
+        ManifestEntryKind::Hardlink {
+            target: target @ LinkTarget::Missing,
+        } => Err(unusable_target(LinkKind::Hardlink, target)),
+        ManifestEntryKind::Symlink {
+            target: target @ LinkTarget::Missing,
+        } => Err(unusable_target(LinkKind::Symlink, target)),
         ManifestEntryKind::Hardlink { target } => {
             let mapped = mapped_hardlink_target(entry, target, selection, config)?;
             HardlinkTracker::check_target_in(link.as_path(), &mapped, root, config, tree).map(Some)
@@ -860,7 +870,7 @@ fn land(
     let shape = entry.kind.shape();
     let is_file = matches!(entry.kind, ManifestEntryKind::File { .. });
     if is_file && !is_extension_allowed(safe.as_path(), config) {
-        tree.vet_unwritten_parents(safe.as_path(), root)?;
+        tree.vet_unwritten_parents(&LandingName::of(safe), root)?;
         return Ok(Disposition::Skip(SkipKind::ExtensionNotAllowed));
     }
     if is_file {
@@ -1417,6 +1427,53 @@ mod tests {
             .find(|(entry, _)| entry.path == Path::new("hl"))
             .unwrap();
         assert_matches!(disposition, Disposition::Refuse);
+    }
+
+    #[test]
+    fn left_out_hardlink_with_an_over_long_target_is_skipped() {
+        use crate::test_utils::tar_with_nonutf8_name;
+        use crate::test_utils::tar_with_pax_linkpath;
+
+        let mut bytes = tar_with_pax_linkpath(&[b'n'; 300], b'1');
+        bytes.truncate(bytes.len() - 1024);
+        bytes.extend(tar_with_nonutf8_name(b"keep.txt", b"x"));
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.tar");
+        std::fs::write(&archive, bytes).unwrap();
+        let selection = EntrySelection::default().with_include("keep.txt".parse().unwrap());
+        let config = config()
+            .with_allow_hardlinks(true)
+            .with_selection(selection);
+
+        let manifest = list_archive(&archive, &config).unwrap();
+        let skipped: Vec<_> = manifest.dispositions(&config).map(|(_, d)| d).collect();
+        assert_matches!(skipped[0], Disposition::Skip(SkipKind::NotSelected));
+        assert_matches!(skipped[1], Disposition::Extract(_));
+        assert!(extract_archive(&archive, dir.path().join("out"), &config).is_ok());
+    }
+
+    #[test]
+    fn left_out_link_without_a_target_is_refused_as_extraction_refuses_it() {
+        for kind in [HARD, tar::EntryType::Symlink] {
+            let mut builder = tar::Builder::new(Vec::new());
+            tar_entry(&mut builder, b"keep.txt", FILE, "");
+            tar_entry(&mut builder, b"skip/l", kind, "");
+            let dir = tempfile::tempdir().unwrap();
+            let archive = dir.path().join("a.tar");
+            std::fs::write(&archive, builder.into_inner().unwrap()).unwrap();
+            let config = config()
+                .with_allow_hardlinks(true)
+                .with_allow_symlinks(true)
+                .with_selection(
+                    EntrySelection::default().with_include("keep.txt".parse().unwrap()),
+                );
+
+            assert!(list_archive(&archive, &config).is_err(), "{kind:?}");
+            assert!(
+                extract_archive(&archive, dir.path().join("out"), &config).is_err(),
+                "{kind:?}"
+            );
+        }
     }
 
     fn strip_one() -> SecurityConfig {

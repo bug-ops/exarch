@@ -63,6 +63,7 @@ use crate::formats::handle_resolution::Refusal;
 use crate::formats::occupant::OccupiedSite;
 use crate::formats::pinned_dir::PinnedRoot;
 use crate::formats::short_name::AliasedName;
+use crate::selection::LandingName;
 use crate::types::DestDir;
 use crate::types::SafePath;
 use crate::types::safe_path::ParentCheck;
@@ -505,13 +506,14 @@ pub(crate) trait FsView {
     /// # Errors
     ///
     /// Returns the refusal a written entry gets for the same parent.
-    fn vet_unwritten_parents(&self, landing: &Path, root: &Self::Root) -> crate::Result<()> {
-        let rel: PathBuf = landing
-            .components()
-            .filter(|component| matches!(component, Component::Normal(_)))
-            .collect();
-        match first_blocking_ancestor_of(self, root, &rel) {
-            Some((parent, blocker)) => Err(blocker.error(&rel, &parent, self.occupant_maker())),
+    fn vet_unwritten_parents(
+        &self,
+        landing: &LandingName<'_>,
+        root: &Self::Root,
+    ) -> crate::Result<()> {
+        let rel = landing.as_path();
+        match first_blocking_ancestor_of(self, root, rel) {
+            Some((parent, blocker)) => Err(blocker.error(rel, &parent, self.occupant_maker())),
             None => Ok(()),
         }
     }
@@ -705,7 +707,11 @@ impl FsView for PinnedHostFs<'_> {
         resolve_pinned(self.root, link, target, base)
     }
 
-    fn vet_unwritten_parents(&self, landing: &Path, _root: &DestDir) -> crate::Result<()> {
+    fn vet_unwritten_parents(
+        &self,
+        landing: &LandingName<'_>,
+        _root: &DestDir,
+    ) -> crate::Result<()> {
         self.dirs.vet_unwritten(self.root, landing)
     }
 }
@@ -2037,11 +2043,12 @@ impl FsView for VirtualTree {
 
     /// The verdict of the provided method, reached by descending the tree once
     /// instead of resolving every prefix from the root.
-    fn vet_unwritten_parents(&self, landing: &Path, _: &VirtualRoot) -> crate::Result<()> {
-        let rel: PathBuf = landing
-            .components()
-            .filter(|component| matches!(component, Component::Normal(_)))
-            .collect();
+    fn vet_unwritten_parents(
+        &self,
+        landing: &LandingName<'_>,
+        _: &VirtualRoot,
+    ) -> crate::Result<()> {
+        let rel = landing.as_path();
         let Some(parent) = rel.parent() else {
             return Ok(());
         };
@@ -2073,7 +2080,7 @@ impl FsView for VirtualTree {
                     }
                 }
             };
-            return Err(blocker.error(&rel, &prefix, self.occupant_maker()));
+            return Err(blocker.error(rel, &prefix, self.occupant_maker()));
         }
         Ok(())
     }
@@ -3171,7 +3178,7 @@ mod tests {
                 blocker.error(rel, &parent, t.occupant_maker()).to_string()
             });
             let descended = t
-                .vet_unwritten_parents(rel, &root)
+                .vet_unwritten_parents(&LandingName::of(&SafePath::for_test(path)), &root)
                 .err()
                 .map(|e| e.to_string());
             assert_eq!(descended, provided, "{path}");

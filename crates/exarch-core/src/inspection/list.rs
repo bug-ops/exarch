@@ -569,7 +569,7 @@ fn list_tar_entries<R: std::io::Read>(
             let mode = crate::formats::tar::tar_permission_bits(entry.header());
             let modified = entry.modified();
 
-            let target = tar_link_target(entry, list_mode)?;
+            let target = tar_link_target(entry, &path, config, list_mode)?;
 
             let archive_entry = ArchiveEntry {
                 path,
@@ -613,7 +613,12 @@ fn list_tar_entries<R: std::io::Read>(
 
 /// Classifies the target of a TAR symlink or hardlink entry; any other entry
 /// has none.
-fn tar_link_target<R: Read>(entry: &tar::Entry<'_, R>, list_mode: ListMode) -> Result<LinkTarget> {
+fn tar_link_target<R: Read>(
+    entry: &tar::Entry<'_, R>,
+    path: &Path,
+    config: &SecurityConfig,
+    list_mode: ListMode,
+) -> Result<LinkTarget> {
     let kind = match entry.header().entry_type() {
         tar::EntryType::Symlink => LinkKind::Symlink,
         tar::EntryType::Link => LinkKind::Hardlink,
@@ -628,7 +633,7 @@ fn tar_link_target<R: Read>(entry: &tar::Entry<'_, R>, list_mode: ListMode) -> R
         })?
         .map(std::borrow::Cow::into_owned);
     match target {
-        Some(t) => classify_link_target(t, kind, list_mode),
+        Some(t) => classify_link_target(t, kind, link_target_mode(config, path, list_mode)),
         // `link_name()` returns `None` when neither the ustar linkname field
         // nor a PAX `linkpath` override is present — a structurally different
         // case from an empty-string target (see `validate_link_target`).
@@ -865,7 +870,11 @@ pub(crate) fn list_zip_reader<R: Read + Seek>(
                     }
                     None => read_zip_symlink_target(&mut sym_entry)?,
                 };
-                classify_link_target(target, LinkKind::Symlink, list_mode)?
+                classify_link_target(
+                    target,
+                    LinkKind::Symlink,
+                    link_target_mode(config, &path, list_mode),
+                )?
             }
         } else {
             LinkTarget::Missing
@@ -1023,6 +1032,18 @@ fn is_left_out(config: &SecurityConfig, path: &Path) -> bool {
         .is_none()
 }
 
+/// The mode a present link target is classified in: an entry the selection
+/// leaves out has its target kept as the pre-flight keeps it, never judged, as
+/// extraction never reads it. A target the header lacks is refused whatever the
+/// selection says, as extraction refuses it before the selection runs.
+fn link_target_mode(config: &SecurityConfig, path: &Path, mode: ListMode) -> ListMode {
+    if is_left_out(config, path) {
+        ListMode::VerifyPreflight
+    } else {
+        mode
+    }
+}
+
 /// What a link target that was asked for becomes in the manifest.
 ///
 /// A bare listing refuses an oversized target (as ZIP does) and checks the
@@ -1031,7 +1052,14 @@ fn is_left_out(config: &SecurityConfig, path: &Path) -> bool {
 /// corrupt or refused data never fails the listing.
 fn link_target_of(outcome: LinkOutcome, mode: ListMode, left_out: bool) -> Result<LinkTarget> {
     match outcome {
-        Ok(StoredLinkTarget::Read(target)) => classify_link_target(target, LinkKind::Symlink, mode),
+        Ok(StoredLinkTarget::Read(target)) => {
+            let mode = if left_out {
+                ListMode::VerifyPreflight
+            } else {
+                mode
+            };
+            classify_link_target(target, LinkKind::Symlink, mode)
+        }
         Ok(StoredLinkTarget::Oversized { bytes }) => match mode {
             ListMode::Strict if !left_out => Err(stored_target_too_long()),
             ListMode::Strict | ListMode::VerifyPreflight => Ok(LinkTarget::Oversized {

@@ -13,6 +13,8 @@
 //! [`SafePath`](crate::types::SafePath), so a stripped name never reaches a
 //! writer unchecked.
 
+mod landing_name;
+
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -35,6 +37,16 @@ use crate::pattern::PatternList;
 use crate::pattern::normalized;
 use crate::security::fs_view::LinkKind;
 use crate::security::validator::NodeKind;
+
+pub(crate) use landing_name::LandingName;
+
+/// The normal components of a raw archive name, for matching it against
+/// patterns before it is validated.
+fn normal_components(raw: &Path) -> PathBuf {
+    raw.components()
+        .filter(|component| matches!(component, Component::Normal(_)))
+        .collect()
+}
 
 /// How many leading path components extraction drops from every entry.
 ///
@@ -314,12 +326,14 @@ impl EntrySelection {
     /// leaves it no landing.
     pub(crate) fn landing_if_selected<'a>(
         &self,
-        original: &'a Path,
+        original: &LandingName<'a>,
         shape: EntryShape,
-    ) -> Option<Cow<'a, Path>> {
-        match self.rewrite_of(original, shape) {
-            Ok(Decision::Extract(Placement::Unchanged)) => Some(Cow::Borrowed(original)),
-            Ok(Decision::Extract(Placement::Rewritten(rewritten))) => Some(Cow::Owned(rewritten.0)),
+    ) -> Option<LandingName<'a>> {
+        match self.rewrite_of(original.as_path(), shape) {
+            Ok(Decision::Extract(Placement::Unchanged)) => Some(original.clone()),
+            Ok(Decision::Extract(Placement::Rewritten(rewritten))) => {
+                Some(LandingName::of_rewritten(rewritten))
+            }
             Ok(Decision::Skip(_)) | Err(_) => None,
         }
     }
@@ -360,10 +374,7 @@ impl EntrySelection {
         if self.is_default() {
             return Some(Cow::Borrowed(raw));
         }
-        let normal: PathBuf = raw
-            .components()
-            .filter(|component| matches!(component, Component::Normal(_)))
-            .collect();
+        let normal = normal_components(raw);
         let shape = match kind {
             NodeKind::Directory => EntryShape::Directory,
             NodeKind::NonDirectory => EntryShape::File,
@@ -411,10 +422,7 @@ impl EntrySelection {
         }
         let hits = IncludeHits::of(self);
         for raw in entries {
-            let normal: PathBuf = raw
-                .components()
-                .filter(|component| matches!(component, Component::Normal(_)))
-                .collect();
+            let normal = normal_components(raw);
             self.record_includes(normalized(&normal).as_deref(), Some(&hits));
         }
         hits.require_all_matched(self)

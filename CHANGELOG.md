@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Core: `SeekableFormat`, `TarPathKey` and `TarExtensionKind` implement `ClosedEnum`; `SeekableFormat` also `Display` (#1430, #1457).
 - Tests: `verify` and `extract` parity test (#1436, #1457).
+- Tests: Lean 4 executable models under `formal/` as a differential-testing oracle for entry patterns, selection and extraction runs, with an opt-in `formal` CI job (#1442, #1497).
 
 ### Changed
 

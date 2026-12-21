@@ -7,15 +7,16 @@ tags:
   - formal-verification
   - testing
 created: 2026-12-20
-status: draft
+status: in-progress
 related:
   - "[[plan]]"
+  - "[[tasks]]"
 ---
 
 # Feature: Lean 4 executable models as a conformance oracle
 
 > [!info] Tracking
-> Draft, not implemented. Tracked by [#1442](https://github.com/bug-ops/exarch/issues/1442).
+> Rollout steps 1-2 implemented (pattern, select and run operations, differential test, CI job); steps 3-5 pending, tracked by [#1494](https://github.com/bug-ops/exarch/issues/1494). Tracked by [#1442](https://github.com/bug-ops/exarch/issues/1442). See [[tasks]].
 
 ## 1. Overview
 
@@ -273,13 +274,35 @@ A failing run SHALL be reproducible from its output: seed, case count, toolchain
 
 ## 9. Open Questions
 
-- [NEEDS CLARIFICATION: how each of the five contradictions in #1441, and #1439 and #1440, is decided; the model cannot be final for those points until then]
+- [x] Resolved: #1439, #1440 and #1441 were decided by PR #1457 (closed); their shapes are regression inputs, not FR-006 entries.
+- [x] Resolved (user decision): CI uses a fixed seed on `pull_request` and `github.run_id` on push to `main`, `PROPTEST_CASES=1024`, and the job is not a required check until rollout step 5.
 - [NEEDS CLARIFICATION: who gives statement approval, and whether L2 proofs are wanted for any of the four statements]
-- [NEEDS CLARIFICATION: CI cases per operation, fixed or rotating seed, and whether the job is a required check]
 - [NEEDS CLARIFICATION: how traced requirement ids stay unique across specs, see plan section 11]
+
+## 9.1 Implementation Notes (rollout steps 1-2)
+
+Facts recorded from the implementing branch; requirement text above is unchanged.
+
+**Approved deviations**
+
+- L1: the `list` disposition comparison of the `run` operation runs only for `ExistingFiles::Refuse`, the policy `ArchiveManifest::dispositions` models (its rustdoc); the list error rules (path traversal, unmatched include) apply in every mode (FR-010).
+- L3: generic JSON field and type helpers live in a shared `formal/Exarch/Wire/Json.lean`, and the Rust process client and helpers in `tests/oracle_support/mod.rs` (DRY); per-area decoding stays in `Wire/Pattern.lean` and `Wire/Run.lean`, outside the hashed `Model/` tree.
+- D2: no `occupantConflict` class; the class follows the occupant kind, with `replacesSymlink` added to the run model's `ErrClass` members.
+- D3: the sink leg compares directories by origin (named, implicit, named over implicit), since 020 FR-013 says parents are not announced; the one undecided shape is the sink-leg exclusion tracked as #1490.
+- D4: for `[a-b-` followed by a non-ASCII member after a completed range, the model allows both `unsupported_class` and `invalid_class_range` (023 FR-011 gives no order); the pattern scan returns a list of allowed refusals.
+- The run model adds the `ErrClass` members `replacesSymlink` and `hardlinkTargetAbsent` beyond the spec's classes; details are in the developer handoffs of the run.
+
+**Bounds of the run model**: TAR only; Linux and Unix semantics; UTF-8 names. The model answers `unmodeled` for narrow shapes whose spec or code behaviour is open, tracked as #1487, #1488, #1489, #1490, #1491, #1492, #1493 and #1495. Each shape is pinned by an open-issue test so a code change that closes one is noticed.
+
+**FR-009 limit**: 0 for `pattern` and `select`; 0.15 for `run`. The measured `run` share is about 0.075 (20 seeds at 1024 cases: 0.065-0.093); the limit is about 3 standard deviations above the mean at 256 cases.
+
+**FR-006 as implemented**: known-divergence entries are asserted by a default-run test (`known_divergences_still_hold`), which fails when the code stops showing the divergence; the entry must be removed in the change that closes its issue.
+
+**CI (FR-013)**: the job `Lean oracle` in `.github/workflows/formal.yml` installs a pinned `lean-4.37.1-linux.tar.zst` tarball verified by sha256, with no `lean-action` and no elan (supply chain); the extracted directory is cached keyed on the digest. The job installs the Rust toolchain, uses `rust-cache`, and has `timeout-minutes: 20`. Hardening follow-up: #1496.
 
 ## 10. See Also
 
 - [[plan]] — technical plan
 - `specs/022-extract-entry-selection/spec.md`, `specs/023-entry-selection-glob-patterns/spec.md`, `specs/030-duplicate-entry-repeated-paths/spec.md`
-- #1436, #1439, #1440, #1441
+- [[tasks]] — implementation tasks
+- #1436, #1439, #1440, #1441, #1494

@@ -131,30 +131,31 @@ inductive St where
   /-- Inside a class after a member or a range; `afterRange` forbids a further `-` (FR-002). -/
   | body (prev : Char) (acc : List (UInt8 × UInt8)) (afterRange : Bool)
 
-/-- Scans one component; `toks` accumulates the finished tokens in reverse. -/
-def scan : St → List Tok → List Char → Except Refusal (List Tok)
+/-- Scans one component; an error lists every refusal the spec allows (FR-011 does not order
+`[a-b-é` between a non-ASCII member and a `-` after a range); `toks` accumulates the finished tokens in reverse. -/
+def scan : St → List Tok → List Char → Except (List Refusal) (List Tok)
   | .out, toks, [] => .ok toks.reverse
   | .out, toks, '*' :: cs => scan .out (.star :: toks) cs
   | .out, toks, '?' :: cs => scan .out (.any1 :: toks) cs
   | .out, toks, '[' :: cs => scan .start toks cs
   | .out, toks, c :: cs =>
       scan .out (((String.singleton c).toUTF8.toList.map Tok.lit).reverse ++ toks) cs
-  | .start, _, [] => .error .unterminatedClass
+  | .start, _, [] => .error [.unterminatedClass]
   | .start, toks, c :: cs =>
-      if c == '!' || c == '^' || !isAscii c then .error .unsupportedClass
-      else if c == '[' && cs.head? == some ':' then .error .unsupportedClass
+      if c == '!' || c == '^' || !isAscii c then .error [.unsupportedClass]
+      else if c == '[' && cs.head? == some ':' then .error [.unsupportedClass]
       else scan (.body c [(byteOf c, byteOf c)] false) toks cs
-  | .body _ _ _, _, [] => .error .unterminatedClass
+  | .body _ _ _, _, [] => .error [.unterminatedClass]
   | .body _ acc _, toks, ']' :: cs => scan .out (.cls acc :: toks) cs
-  | .body _ _ _, _, ['-'] => .error .unterminatedClass
+  | .body _ _ _, _, ['-'] => .error [.unterminatedClass]
   | .body _ acc _, toks, '-' :: ']' :: cs => scan .out (.cls ((byteOf '-', byteOf '-') :: acc) :: toks) cs
   | .body prev acc afterRange, toks, '-' :: hi :: cs =>
-      if !isAscii hi then .error .unsupportedClass
-      else if afterRange || !rangeOk prev hi then .error .invalidClassRange
+      if !isAscii hi then .error (if afterRange then [.unsupportedClass, .invalidClassRange] else [.unsupportedClass])
+      else if afterRange || !rangeOk prev hi then .error [.invalidClassRange]
       else scan (.body hi ((byteOf prev, byteOf hi) :: acc) true) toks cs
   | .body _ acc _, toks, c :: cs =>
-      if !isAscii c then .error .unsupportedClass
-      else if c == '[' && cs.head? == some ':' then .error .unsupportedClass
+      if !isAscii c then .error [.unsupportedClass]
+      else if c == '[' && cs.head? == some ':' then .error [.unsupportedClass]
       else scan (.body c ((byteOf c, byteOf c) :: acc) false) toks cs
 
 /-- `**` occurs inside the component. -/
@@ -175,7 +176,7 @@ def segmentRefusals (s : List Char) : List Refusal :=
   else
     (if hasDoubleStar s then [Refusal.unsupportedWildcard] else []) ++
       (match scan .out [] s with
-       | .error e => [e]
+       | .error es => es
        | .ok _ => [])
 
 /-- Component to segment, for a component that passed `segmentRefusals`. -/

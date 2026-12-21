@@ -15,10 +15,11 @@ def errorReply (kind detail : String) : Json :=
   Json.mkObj [("error", Json.mkObj [("kind", toJson kind), ("detail", toJson detail)])]
 
 /-- Runs a decoded operation and wraps its outcome. -/
-def reply (r : Except String Json) : Json :=
+def reply (r : Except Failure Json) : Json :=
   match r with
   | .ok j => Json.mkObj [("ok", j)]
-  | .error e => errorReply "malformed" e
+  | .error (.malformed e) => errorReply "malformed" e
+  | .error (.unmodeled e) => errorReply "unmodeled" e
 
 /-- Answers one request line. -/
 def handle (line : String) : Json :=
@@ -34,8 +35,9 @@ def handle (line : String) : Json :=
         match op with
         | "version" => if input == Json.null then reply (.ok (Json.mkObj [("lean", toJson Lean.versionString)]))
                        else errorReply "malformed" "version takes null"
-        | "pattern" => reply (patternOp input)
-        | "select" => reply (selectOp input)
+        | "pattern" => reply (decoded (patternOp input))
+        | "select" => reply (decoded (selectOp input))
+        | "run" => reply (runOp input)
         | other => errorReply "unknown_op" other
 
 /-- Serves requests until end of input; each reply is flushed so a client can wait on it.

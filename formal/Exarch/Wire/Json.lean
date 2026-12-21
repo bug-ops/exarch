@@ -11,6 +11,13 @@ namespace Exarch.Wire
 
 open Lean
 
+/-- Why an operation gave no answer. -/
+inductive Failure where
+  /-- The request is not well-formed. -/
+  | malformed (detail : String)
+  /-- The model gives no answer for the case (spec 032 FR-005). -/
+  | unmodeled (detail : String)
+
 /-- Requires an object with exactly the named fields and returns it. -/
 def exactObject (j : Json) (fields : List String) : Except String Json := do
   let node ← j.getObj?
@@ -50,5 +57,11 @@ def bytesJson (b : List UInt8) : Json := Json.arr (b.map (fun x => toJson x.toNa
 
 /-- The UTF-8 bytes of characters. -/
 def charBytes (cs : List Char) : List UInt8 := (String.ofList cs).toUTF8.toList
+
+/-- A decoding error as a failure. -/
+def decoded {α : Type} (r : Except String α) : Except Failure α := r.mapError .malformed
+
+/-- A string. -/
+def str (j : Json) : Except String String := j.getStr?
 
 end Exarch.Wire

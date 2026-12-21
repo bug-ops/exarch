@@ -1,7 +1,10 @@
 //! Differential test of `exarch-core` against the executable Lean model in
-//! `formal/` (spec 032, issue #1442). Every test is ignored: it needs the
-//! oracle binary built by `lake build` in `formal/`, named by `FORMAL_ORACLE`
-//! (no default path; a default would reach outside the package).
+//! `formal/` (spec 032, issue #1442). Every test but one is ignored: they need
+//! the oracle binary built by `lake build` in `formal/`, named by
+//! `FORMAL_ORACLE` (no default path; a default would reach outside the
+//! package). The exception, `known_divergences_still_hold`, needs no oracle
+//! and runs by default, so that fixing a divergence the model excludes fails
+//! CI until the exclusion is removed (spec 032 FR-006).
 //!
 //! ```text
 //! (cd formal && lake build --wfail)
@@ -19,21 +22,33 @@
 //!   `EntryPattern` (spec 023).
 //! - `select`: the include and exclude lists as the combined `PatternList`
 //!   judges entries of an in-memory manifest (spec 022 FR-006, 023 FR-105).
+//! - `run`: one TAR extraction (Linux, links allowed) against the model's
+//!   accept/refuse, refused class and entry, skip counts and resulting tree,
+//!   through host extraction, the in-memory sink, `list` and `verify` (spec
+//!   022, 030, 019, 020). The sink, `list` and `verify` are compared only with
+//!   an empty destination; `list` dispositions only under
+//!   `ExistingFiles::Refuse`; `verify` by containment of the named refusal.
 //!
 //! The model answers `unmodeled` where the spec has not decided a point
 //! (spec 032 FR-005); each operation here has a committed limit on that share
-//! (FR-009), which is 0 for these two.
+//! (FR-009), which is 0 for `pattern` and `select` and `RUN_UNMODELED_LIMIT`
+//! for `run`.
 
 #![cfg(unix)]
+#![expect(clippy::disallowed_methods, reason = "test fixture setup")]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
     reason = "integration test helpers"
 )]
 
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
+mod link_views;
+mod oracle_run;
 mod oracle_support;
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
+mod sink_support;
 
-use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -54,7 +69,9 @@ use exarch_core::PatternRefusal;
 use exarch_core::SecurityConfig;
 use exarch_core::SkipKind;
 use oracle_support::Oracle;
+use oracle_support::Reach;
 use oracle_support::Settings;
+use oracle_support::Tally;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
@@ -111,23 +128,6 @@ fn refusal_of(error: ArchiveError) -> PatternRefusal {
             ..
         } => reason,
         other => panic!("a pattern refusal was expected, got {other}"),
-    }
-}
-
-/// Counts of what the generator reached, printed at the end of a run so a
-/// generator that stopped exercising a branch is visible.
-#[derive(Default)]
-struct Tally(Mutex<BTreeMap<&'static str, u64>>);
-
-impl Tally {
-    fn count(&self, what: &'static str) {
-        let mut counts = self.0.lock().unwrap();
-        *counts.entry(what).or_default() += 1;
-    }
-
-    fn print(&self, op: &str, settings: &Settings) {
-        let counts = format!("{:?}", self.0.lock().unwrap());
-        eprintln!("{}: reached {counts}, unmodeled 0", settings.describe(op));
     }
 }
 
@@ -196,7 +196,7 @@ fn check_pattern(oracle: &mut Oracle, tally: &Tally, case: &PatternCase) -> Resu
     let code = code_pattern(case);
     match (&code, model.get("refusals")) {
         (PatternOutcome::Refused(reason), Some(set)) => {
-            tally.count("refused");
+            tally.count(Reach::Refused);
             let set = tokens_of(set);
             if set.iter().any(|t| t == reason.as_str()) {
                 Ok(())
@@ -207,9 +207,9 @@ fn check_pattern(oracle: &mut Oracle, tally: &Tally, case: &PatternCase) -> Resu
             }
         }
         (PatternOutcome::Accepted { display, matches }, None) => {
-            tally.count("accepted");
+            tally.count(Reach::Accepted);
             if matches.iter().any(|m| *m) {
-                tally.count("accepted and matched");
+                tally.count(Reach::AcceptedAndMatched);
             }
             let model_display = bytes_of(&model["display"]);
             let model_matches = flags_of(&model["matches"]);
@@ -407,6 +407,7 @@ fn pattern_regressions() -> Vec<PatternCase> {
         "c/.",
         "c/",
         "[a-c-e]",
+        "[a-b-\u{2003}b",
         "[c-",
         "src/[a-",
         "[a\\b]",
@@ -473,6 +474,7 @@ fn pattern_agrees_with_the_model() {
         |oracle, case| check_pattern(oracle, &tally, case),
     );
     tally.print("pattern", &settings);
+    tally.limit_unmodeled("pattern", 0.0);
 }
 
 // ----------------------------------------------------------------- select
@@ -575,7 +577,7 @@ fn check_select(oracle: &mut Oracle, tally: &Tally, case: &SelectCase) -> Result
     );
     match (code_select(case)?, model.get("refused")) {
         (SelectOutcome::Refused(code), Some(set)) => {
-            tally.count("refused");
+            tally.count(Reach::Refused);
             let model = model_refusals(set);
             let code_keys: Vec<_> = code.iter().map(|(l, i, _)| ((*l).to_owned(), *i)).collect();
             let model_keys: Vec<_> = model.iter().map(|(l, i, _)| (l.clone(), *i)).collect();
@@ -594,12 +596,12 @@ fn check_select(oracle: &mut Oracle, tally: &Tally, case: &SelectCase) -> Result
             Ok(())
         }
         (SelectOutcome::Selected(code), None) => {
-            tally.count("selected list");
+            tally.count(Reach::SelectedList);
             if code.iter().any(|s| *s) {
-                tally.count("some selected");
+                tally.count(Reach::SomeSelected);
             }
             if code.iter().any(|s| !*s) {
-                tally.count("some left out");
+                tally.count(Reach::SomeLeftOut);
             }
             let model = flags_of(&model["selected"]);
             if code == model {
@@ -685,4 +687,58 @@ fn select_agrees_with_the_model() {
         |oracle, case| check_select(oracle, &tally, case),
     );
     tally.print("select", &settings);
+    tally.limit_unmodeled("select", 0.0);
+}
+
+// -------------------------------------------------------------------- run
+
+/// Largest share of generated `run` cases the model may leave `unmodeled`
+/// (spec 032 FR-009). The measured share is about 0.08 (see the tally); the
+/// limit leaves room for the binomial spread of the default 256 cases (about
+/// 3 standard deviations) without letting a generator that drifts off target
+/// pass: above 0.15 fix the generator or the model, not this limit.
+const RUN_UNMODELED_LIMIT: f64 = 0.15;
+
+/// A fix of #1487 must remove its exclusion from the model in the same
+/// change (spec 032 FR-006): while the code still accepts the shape, the
+/// model's `unmodeled` answer stands; once it refuses, this test fails.
+#[test]
+fn known_divergences_still_hold() {
+    for divergence in oracle_run::known_divergences() {
+        assert!(
+            divergence.holds(),
+            "{} no longer diverges: remove its `unmodeled` answer from formal/Exarch/Model/Run.lean and from `known_divergences`",
+            divergence.label
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs the Lean oracle: set FORMAL_ORACLE (see the module docs)"]
+fn run_agrees_with_the_model() {
+    let mut oracle = Oracle::start();
+    let settings = Settings::new(&mut oracle);
+    let oracle = Mutex::new(oracle);
+    let tally = Tally::default();
+    for (case, reason) in oracle_run::open_issue_shapes() {
+        let answered = oracle_run::model_unmodeled(&mut oracle.lock().unwrap(), &case);
+        assert_eq!(answered.as_deref(), Some(reason), "{case:#?}");
+    }
+    for case in oracle_run::regressions() {
+        let answered = oracle_run::model_unmodeled(&mut oracle.lock().unwrap(), &case);
+        assert_eq!(
+            answered, None,
+            "a regression the model leaves unmodeled compares nothing; list it among the open-issue shapes: {case:#?}"
+        );
+    }
+    differ(
+        "run",
+        &oracle,
+        &settings,
+        oracle_run::run_case(),
+        &oracle_run::regressions(),
+        |oracle, case| oracle_run::check(oracle, &tally, case),
+    );
+    tally.print("run", &settings);
+    tally.limit_unmodeled("run", RUN_UNMODELED_LIMIT);
 }

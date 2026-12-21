@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Core: the `zip` crate is built without `deflate64`; READMEs and ZIP docs say Deflate64 is refused (#1471, #1486).
 - Core: `tar` floor is 0.4.47; a TAR header checksum summed as signed bytes is refused as ambiguous (#1426, #1464).
 - Core: `vet_unwritten_parents` takes a validated `LandingName` instead of a bare `Path` (#1476, #1486).
-- Dependencies: `sevenz-rust2` 0.28, `zip` 9.10, minor and patch updates, and CI action and tooling bumps (#1408-#1415, #1420, #1421, #1427, #1432, #1465-#1470, #1498).
+- Dependencies: `sevenz-rust2` 0.28, `zip` 9.10, minor and patch updates, Node (`@biomejs/biome`, `@napi-rs/cli`, `typescript`) and Python tooling, and CI action bumps (#1408-#1415, #1420, #1421, #1427, #1432, #1465-#1470, #1498, #1504).
 - CI: Dependabot ignores `windows-sys` 0.62+ for `/fuzz` and no longer holds `walkdir` below 3 (#1418, #1423, #1424, #1464).
 
 ### Fixed

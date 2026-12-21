@@ -11,6 +11,7 @@ mod link_views;
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
+use std::assert_matches;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 
@@ -218,10 +219,7 @@ fn a_hardlink_to_a_left_out_target_is_refused_in_the_second_pass() {
     let views = run(Format::Tar, &bytes, &config);
     for (view, outcome) in [("extract", &views.extract), ("sink", &views.sink)] {
         let error = link_views::cause(outcome.as_ref().unwrap_err());
-        assert!(
-            matches!(error, ArchiveError::PathTraversal { .. }),
-            "{view}: {error}"
-        );
+        assert_matches!(error, ArchiveError::PathTraversal { .. }, "{view}: {error}");
     }
     let expected = link_views::refusal(link_views::cause(views.extract.as_ref().unwrap_err()));
     let (listed, verified) = listed_and_verified_first(&bytes, &config);
@@ -244,8 +242,9 @@ fn an_unmatched_include_comes_before_a_left_out_hardlink_target() {
     let views = run(Format::Tar, &bytes, &config);
     for (view, outcome) in [("extract", &views.extract), ("sink", &views.sink)] {
         let error = link_views::cause(outcome.as_ref().unwrap_err());
-        assert!(
-            matches!(error, ArchiveError::UnmatchedInclude { .. }),
+        assert_matches!(
+            error,
+            ArchiveError::UnmatchedInclude { .. },
             "{view}: {error}"
         );
     }
@@ -261,13 +260,11 @@ fn a_destination_file_is_no_hardlink_target_under_a_strip() {
     let bytes = tar_archive(&[tar_hardlink("a/a", "a/b")]);
     let config = stripping(1);
     let (dir, outcome) = extract_over(&[("b", b"old")], &bytes, &config, ExistingFiles::Skip);
-    assert!(
-        matches!(
-            refused_with(&outcome),
-            Some(ArchiveError::InvalidArchive(
-                Malformation::HardlinkTargetAbsent { .. }
-            ))
-        ),
+    assert_matches!(
+        refused_with(&outcome),
+        Some(ArchiveError::InvalidArchive(
+            Malformation::HardlinkTargetAbsent { .. }
+        )),
         "{outcome:?}"
     );
     assert!(!dir.path().join("out/a").exists());
@@ -286,13 +283,11 @@ fn a_destination_file_is_no_hardlink_target_without_a_strip() {
         ExistingFiles::Overwrite,
     ] {
         let (dir, outcome) = extract_over(&[("a", b"old")], &bytes, &config(), policy);
-        assert!(
-            matches!(
-                refused_with(&outcome),
-                Some(ArchiveError::InvalidArchive(
-                    Malformation::HardlinkTargetAbsent { .. }
-                ))
-            ),
+        assert_matches!(
+            refused_with(&outcome),
+            Some(ArchiveError::InvalidArchive(
+                Malformation::HardlinkTargetAbsent { .. }
+            )),
             "{policy:?}: {outcome:?}"
         );
         assert!(!dir.path().join("out/b").exists(), "{policy:?}");
@@ -309,14 +304,12 @@ fn a_destination_file_is_no_hardlink_target_without_a_strip() {
 fn a_target_skipped_over_a_destination_file_is_not_extracted() {
     let bytes = tar_archive(&[tar_file("a", b"new"), tar_hardlink("b", "a")]);
     let (dir, outcome) = extract_over(&[("a", b"old")], &bytes, &config(), ExistingFiles::Skip);
-    assert!(
-        matches!(
-            refused_with(&outcome),
-            Some(ArchiveError::SecurityViolation {
-                kind: Violation::HardlinkTargetNotExtracted { .. },
-                ..
-            })
-        ),
+    assert_matches!(
+        refused_with(&outcome),
+        Some(ArchiveError::SecurityViolation {
+            kind: Violation::HardlinkTargetNotExtracted { .. },
+            ..
+        }),
         "{outcome:?}"
     );
     assert!(!dir.path().join("out/b").exists());
@@ -348,13 +341,11 @@ fn a_destination_file_below_the_links_directory_is_no_target() {
     let bytes = tar_archive(&[tar_hardlink("a/a", "a/a/b")]);
     let config = stripping(1);
     let (dir, outcome) = extract_over(&[("a/b", b"old")], &bytes, &config, ExistingFiles::Skip);
-    assert!(
-        matches!(
-            refused_with(&outcome),
-            Some(ArchiveError::InvalidArchive(
-                Malformation::HardlinkTargetAbsent { .. }
-            ))
-        ),
+    assert_matches!(
+        refused_with(&outcome),
+        Some(ArchiveError::InvalidArchive(
+            Malformation::HardlinkTargetAbsent { .. }
+        )),
         "{outcome:?}"
     );
     assert_eq!(std::fs::read(dir.path().join("out/a/b")).unwrap(), b"old");
@@ -371,13 +362,11 @@ fn a_destination_directory_no_entry_writes_is_an_absent_target() {
         ExistingFiles::Overwrite,
     ] {
         let (dir, outcome) = extract_over(&[("d/f", b"old")], &bytes, &config(), policy);
-        assert!(
-            matches!(
-                refused_with(&outcome),
-                Some(ArchiveError::InvalidArchive(
-                    Malformation::HardlinkTargetAbsent { .. }
-                ))
-            ),
+        assert_matches!(
+            refused_with(&outcome),
+            Some(ArchiveError::InvalidArchive(
+                Malformation::HardlinkTargetAbsent { .. }
+            )),
             "{policy:?}: {outcome:?}"
         );
         assert!(!dir.path().join("out/h").exists(), "{policy:?}");
@@ -424,13 +413,11 @@ fn a_skipped_link_entry_is_no_carrier() {
         tar_hardlink("d", "b"),
     ]);
     let (_dir, outcome) = extract_over(&[("b", b"old")], &bytes, &config(), ExistingFiles::Skip);
-    assert!(
-        matches!(
-            refused_with(&outcome),
-            Some(ArchiveError::InvalidArchive(
-                Malformation::HardlinkTargetAbsent { .. }
-            ))
-        ),
+    assert_matches!(
+        refused_with(&outcome),
+        Some(ArchiveError::InvalidArchive(
+            Malformation::HardlinkTargetAbsent { .. }
+        )),
         "{outcome:?}"
     );
 }
@@ -441,14 +428,12 @@ fn a_skipped_link_entry_is_no_carrier() {
 fn a_target_skipped_over_a_destination_directory_is_not_extracted() {
     let bytes = tar_archive(&[tar_file("c", b"new"), tar_hardlink("a", "c")]);
     let (dir, outcome) = extract_over(&[("c/f", b"old")], &bytes, &config(), ExistingFiles::Skip);
-    assert!(
-        matches!(
-            refused_with(&outcome),
-            Some(ArchiveError::SecurityViolation {
-                kind: Violation::HardlinkTargetNotExtracted { .. },
-                ..
-            })
-        ),
+    assert_matches!(
+        refused_with(&outcome),
+        Some(ArchiveError::SecurityViolation {
+            kind: Violation::HardlinkTargetNotExtracted { .. },
+            ..
+        }),
         "{outcome:?}"
     );
     assert!(dir.path().join("out/c").is_dir());

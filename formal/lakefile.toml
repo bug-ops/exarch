@@ -1,0 +1,14 @@
+name = "exarch"
+defaultTargets = ["Exarch", "oracle"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+linter.missingDocs = true
+
+[[lean_lib]]
+name = "Exarch"
+
+[[lean_exe]]
+name = "oracle"
+root = "Oracle"

@@ -716,6 +716,7 @@ dependencies = [
  "lzma-rust2",
  "proptest",
  "rustix",
+ "serde_json",
  "sevenz-rust2",
  "sha2",
  "smallvec",

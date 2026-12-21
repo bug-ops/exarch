@@ -74,3 +74,6 @@ benches/fixtures/*.7z
 
 # Profiling
 dhat-heap.json
+
+# Lean
+formal/.lake/

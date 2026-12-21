@@ -1,0 +1,82 @@
+name: Formal
+
+# Differential test of exarch-core against the Lean model in formal/ (spec 032).
+# Not a required check.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main, develop]
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+  RUSTUP_MAX_RETRIES: 10
+  LEAN_VERSION: 4.37.1
+  LEAN_SHA256: dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  oracle:
+    name: Lean oracle
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check the toolchain pin
+        run: test "$(cat formal/lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}"
+
+      - name: Cache Lean toolchain
+        id: lean-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/lean-${{ env.LEAN_VERSION }}-linux
+          key: lean-${{ runner.os }}-${{ env.LEAN_SHA256 }}
+
+      - name: Install Lean toolchain
+        if: steps.lean-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --proto '=https' --tlsv1.2 -o lean.tar.zst \
+            "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst"
+          echo "${LEAN_SHA256}  lean.tar.zst" | sha256sum -c -
+          tar --zstd -xf lean.tar.zst -C ~
+          rm lean.tar.zst
+
+      - name: Put Lean on the path
+        run: |
+          echo "$HOME/lean-${LEAN_VERSION}-linux/bin" >> "$GITHUB_PATH"
+          "$HOME/lean-${LEAN_VERSION}-linux/bin/lean" --version | grep -F "version ${LEAN_VERSION}"
+
+      - name: Build the oracle
+        working-directory: formal
+        run: lake build --wfail
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "formal"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run the differential test
+        run: cargo test -p exarch-core --test oracle_diff -- --ignored --nocapture
+        env:
+          FORMAL_ORACLE: ${{ github.workspace }}/formal/.lake/build/bin/oracle
+          PROPTEST_CASES: "1024"
+          PROPTEST_RNG_SEED: ${{ github.event_name == 'pull_request' && '20261221' || format('{0}', github.run_id) }}

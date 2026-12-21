@@ -91,6 +91,7 @@ enum Setup {
     Defaults,
     Links,
     LinksExcludingB,
+    LinksIncludingB,
     LinksFlattened,
 }
 
@@ -102,6 +103,11 @@ impl Setup {
             Self::LinksExcludingB => {
                 config().with_selection(EntrySelection::default().with_exclude(
                     EntryPattern::parse_for(ConfigSetting::EntryExclude, "b").unwrap(),
+                ))
+            }
+            Self::LinksIncludingB => {
+                config().with_selection(EntrySelection::default().with_include(
+                    EntryPattern::parse_for(ConfigSetting::EntryInclude, "b").unwrap(),
                 ))
             }
             Self::LinksFlattened => {
@@ -307,23 +313,22 @@ enum Divergence {
     RepeatedLandingWarning,
     /// An entry whose own name is past the host limit never reaches the
     /// manifest, so `verify` reports the name where extraction judges the entry
-    /// by the selection first.
+    /// by the selection, or by a missing linkname, first.
     OverLongEntryName,
-    /// A TAR link without a linkname: extraction refuses it first, as an
-    /// invalid archive, before the name routing and policy `verify` reports
-    /// first, and `verify` reports the target as a security violation (#1483).
-    AbsentLinkTarget,
-    /// Defect: `verify` passes a TAR link without a linkname that the
-    /// selection leaves out, which extraction and `list` refuse (#1483).
-    AbsentLinkTargetUnreported,
+    /// A TAR link without a linkname, named `../x`: `verify` reports
+    /// `PathTraversal` for the name, because the listing refuses the name
+    /// before the link is read; extraction reports `InvalidArchive` /
+    /// `LINK_TARGET` for the missing linkname, which it reads first.
+    TraversalNameWithoutTarget,
 }
 
-/// A link whose target is empty, which a TAR header cannot tell from an
-/// absent linkname.
-fn has_empty_target(items: &[Item]) -> bool {
-    items.iter().any(
-        |item| matches!(item, Item::Sym(_, target) | Item::Hard(_, target) if target.is_empty()),
-    )
+fn has_traversal_link_without_target(items: &[Item]) -> bool {
+    items.iter().any(|item| match item {
+        Item::Sym(name, target) | Item::Hard(name, target) => {
+            target.is_empty() && name.starts_with("../")
+        }
+        Item::File(_) | Item::Dir(_) | Item::Anti(_) => false,
+    })
 }
 
 fn is_over_long(text: &str) -> bool {
@@ -350,20 +355,21 @@ fn listed(items: &[Item], v: &Verdicts) -> Option<Divergence> {
         r.code == ErrorCode::IoError && r.io_kind == Some(std::io::ErrorKind::InvalidFilename)
     };
     // Both refuse: `verify` only for the name, extraction first for a policy
-    // the selection decides. Any other extraction outcome is a real mismatch.
+    // the selection decides or for a link without a linkname. Any other
+    // extraction outcome is a real mismatch.
     let routed_first = v.extract.as_ref().is_some_and(|r| {
-        r.code == ErrorCode::SecurityViolation && r.sub_code == Some("LINK_POLICY")
+        (r.code == ErrorCode::SecurityViolation && r.sub_code == Some("LINK_POLICY"))
+            || (r.code == ErrorCode::InvalidArchive && r.sub_code == Some("LINK_TARGET"))
     });
-    let absent_target = has_empty_target(items)
-        && v.extract.as_ref().is_some_and(|r| {
-            r.code == ErrorCode::InvalidArchive && r.sub_code == Some("LINK_TARGET")
-        });
-    if absent_target {
-        return Some(if v.verify.is_empty() {
-            Divergence::AbsentLinkTargetUnreported
-        } else {
-            Divergence::AbsentLinkTarget
-        });
+    let missing_linkname = v
+        .extract
+        .as_ref()
+        .is_some_and(|r| r.code == ErrorCode::InvalidArchive && r.sub_code == Some("LINK_TARGET"));
+    if has_traversal_link_without_target(items)
+        && missing_linkname
+        && v.verify.iter().all(|r| r.code == ErrorCode::PathTraversal)
+    {
+        return Some(Divergence::TraversalNameWithoutTarget);
     }
     (has_over_long_entry_name(items) && routed_first && v.verify.iter().all(name_too_long))
         .then_some(Divergence::OverLongEntryName)
@@ -632,6 +638,10 @@ fn verify_and_extract_agree_on_the_regression_shapes() {
             Setup::LinksExcludingB,
         ),
     ];
+    assert_shapes_agree(shapes);
+}
+
+fn assert_shapes_agree(shapes: Vec<(&str, Vec<Item>, Setup)>) {
     for (label, items, setup) in shapes {
         let tar_only = items.iter().any(|item| matches!(item, Item::Hard(..)));
         for format in [Format::Tar, Format::Zip, Format::SevenZ] {
@@ -644,10 +654,48 @@ fn verify_and_extract_agree_on_the_regression_shapes() {
     }
 }
 
+/// Hardlink targets that run through an absent component, and links without a
+/// target (#1485, #1483).
+#[test]
+fn verify_and_extract_agree_on_absent_link_targets() {
+    assert_shapes_agree(vec![
+        (
+            "#1485 hardlink target through a hardlink that is a file",
+            vec![file("l"), sym("d", "a/x"), hard("a", "l"), hard("a", "d/x")],
+            Setup::Links,
+        ),
+        (
+            "#1485 hardlink to a symlink through a file its own landing holds",
+            vec![file("d"), sym("l", "d/x"), hard("d", "l")],
+            Setup::Links,
+        ),
+        (
+            "#1485 hardlink through a symlink that crosses a file",
+            vec![sym("d", "a/x"), file("a"), hard("a", "d/x")],
+            Setup::Links,
+        ),
+        (
+            "#1483 left-out symlink without a target",
+            vec![file("f"), sym("b", "")],
+            Setup::LinksExcludingB,
+        ),
+        (
+            "#1483 left-out hardlink without a target",
+            vec![file("f"), hard("b", "")],
+            Setup::LinksExcludingB,
+        ),
+        (
+            "#1483 hardlink without a target",
+            vec![hard("h", "")],
+            Setup::Links,
+        ),
+    ]);
+}
+
 #[test]
 fn every_listed_divergence_still_diverges() {
     let long = "n".repeat(300);
-    let cases: [(Divergence, Format, Vec<Item>, Setup); 4] = [
+    let cases: [(Divergence, Format, Vec<Item>, Setup); 3] = [
         (
             Divergence::RepeatedLandingWarning,
             Format::Tar,
@@ -661,16 +709,10 @@ fn every_listed_divergence_still_diverges() {
             Setup::LinksFlattened,
         ),
         (
-            Divergence::AbsentLinkTargetUnreported,
+            Divergence::TraversalNameWithoutTarget,
             Format::Tar,
-            vec![file("f"), sym("b", "")],
-            Setup::LinksExcludingB,
-        ),
-        (
-            Divergence::AbsentLinkTarget,
-            Format::Tar,
-            vec![hard("h", "")],
-            Setup::Links,
+            vec![sym("../x", "")],
+            Setup::Defaults,
         ),
     ];
     for (expected, format, items, setup) in cases {
@@ -690,5 +732,34 @@ fn list_refuses_a_left_out_link_without_a_target() {
     for link in [hard("b", ""), sym("b", "")] {
         let v = verdicts(Format::Tar, &[file("f"), link], Setup::LinksExcludingB);
         assert!(v.extract.is_some() && v.list_refuses, "{}", v.detail);
+    }
+}
+
+/// A hardlink whose target runs through a directory-named symlink that crosses
+/// a file an earlier hardlink creates is an absent target for extraction and
+/// for `verify` alike, not an unresolvable one (#1485).
+#[test]
+fn hardlink_target_through_an_earlier_hardlink_is_absent() {
+    let items = [file("l"), sym("d", "a/x"), hard("a", "l"), hard("a", "d/x")];
+    let v = verdicts(Format::Tar, &items, Setup::Links);
+    let extract = v.extract.as_ref().expect("extraction refuses the archive");
+    assert_eq!(extract.code, ErrorCode::InvalidArchive);
+    assert_eq!(extract.sub_code, Some("LINK_TARGET"));
+    assert!(v.verify.contains(extract), "{:?}", v.verify);
+}
+
+/// `verify` refuses a link without a linkname as extraction does, whatever the
+/// selection decides, with the same invalid-archive kind (#1483).
+#[test]
+fn verify_refuses_a_link_without_a_target_as_extraction_does() {
+    for link in [hard("b", ""), sym("b", "")] {
+        for setup in [Setup::Links, Setup::LinksExcludingB, Setup::LinksIncludingB] {
+            let v = verdicts(Format::Tar, &[file("f"), link.clone()], setup);
+            let extract = v.extract.as_ref().expect("extraction refuses the link");
+            assert_eq!(extract.code, ErrorCode::InvalidArchive, "{setup:?}");
+            assert_eq!(extract.sub_code, Some("LINK_TARGET"), "{setup:?}");
+            assert!(!v.passes, "{setup:?}: {}", v.detail);
+            assert_eq!(v.verify, std::slice::from_ref(extract), "{setup:?}");
+        }
     }
 }

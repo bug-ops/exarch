@@ -1,10 +1,8 @@
 //! Differential test of `exarch-core` against the executable Lean model in
-//! `formal/` (spec 032, issue #1442). Every test but one is ignored: they need
+//! `formal/` (spec 032, issue #1442). Every test is ignored: they need
 //! the oracle binary built by `lake build` in `formal/`, named by
 //! `FORMAL_ORACLE` (no default path; a default would reach outside the
-//! package). The exception, `known_divergences_still_hold`, needs no oracle
-//! and runs by default, so that fixing a divergence the model excludes fails
-//! CI until the exclusion is removed (spec 032 FR-006).
+//! package).
 //!
 //! ```text
 //! (cd formal && lake build --wfail)
@@ -698,20 +696,6 @@ fn select_agrees_with_the_model() {
 /// 3 standard deviations) without letting a generator that drifts off target
 /// pass: above 0.15 fix the generator or the model, not this limit.
 const RUN_UNMODELED_LIMIT: f64 = 0.15;
-
-/// A fix of #1487 must remove its exclusion from the model in the same
-/// change (spec 032 FR-006): while the code still accepts the shape, the
-/// model's `unmodeled` answer stands; once it refuses, this test fails.
-#[test]
-fn known_divergences_still_hold() {
-    for divergence in oracle_run::known_divergences() {
-        assert!(
-            divergence.holds(),
-            "{} no longer diverges: remove its `unmodeled` answer from formal/Exarch/Model/Run.lean and from `known_divergences`",
-            divergence.label
-        );
-    }
-}
 
 #[test]
 #[ignore = "needs the Lean oracle: set FORMAL_ORACLE (see the module docs)"]

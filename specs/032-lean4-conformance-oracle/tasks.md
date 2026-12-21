@@ -26,7 +26,7 @@ related:
 - [x] T004: CI job `formal.yml` (step 1)
 - [x] T005: `run` model and operation (step 2)
 - [x] T006: Run differential with host, sink, `list` and `verify` legs (step 2)
-- [x] T007: Regression lists and known-divergence handling (steps 1-2)
+- [x] T007: Regression lists (steps 1-2; the known-divergence list was removed)
 - [x] T008: Seeded-mutation check (SC-003, steps 1-2)
 - [ ] T009: Spec delta, `Formal` tags and `### FR-NNN` headings (step 3, #1494)
 - [ ] T010: L1 statements, witnesses, proof stubs, `trace.yaml` and gate scripts (step 4, #1494)
@@ -102,7 +102,7 @@ graph TD
 **Spec reference**: [[spec#FR-004]], [[spec#FR-005]]
 **Acceptance criteria**:
 - [x] `Model/Run.lean` covers selection, strip, flatten, collisions, repeated paths and two-pass hardlinks
-- [x] The `run` operation answers `unmodeled` for shapes whose behaviour is open (#1487, #1488, #1489, #1490, #1491, #1492, #1493, #1495)
+- [x] The `run` operation answers `unmodeled` only for shapes outside the model (link in path, directory over symlink, `..` in a hardlink target) and for the open #1490 and #1493; #1487, #1488, #1489, #1491, #1492 and #1495 are modeled
 - [x] `Wire/Run.lean` decodes strictly; no default for a missing field
 **Dependencies**: T002
 **Files**: `formal/Exarch/Model/Run.lean`, `formal/Exarch/Wire/Run.lean`, `formal/Oracle.lean`
@@ -120,14 +120,14 @@ graph TD
 **Files**: `crates/exarch-core/tests/oracle_run/mod.rs`, `crates/exarch-core/tests/oracle_diff.rs`
 **Complexity**: high
 
-### T007: Regression lists and known divergences
+### T007: Regression lists
 
-**Context**: Shrunk inputs replay on every run; open divergences are pinned.
-**Spec reference**: [[spec#FR-006]], [[spec#FR-008]]
+**Context**: Shrunk inputs replay on every run; the known-divergence list is empty and removed.
+**Spec reference**: [[spec#FR-008]]
 **Acceptance criteria**:
 - [x] Regression lists for `pattern`, `select` and `run` replay on every run and each needs a real model answer
 - [x] Shapes behind #1439, #1440 and #1441 are regressions, not exclusions
-- [x] `known_divergences_still_hold` runs by default and asserts that each open entry still holds
+- [x] No known-divergence entries remain; the shapes of the closed issues are regressions
 **Dependencies**: T006
 **Files**: `crates/exarch-core/tests/oracle_diff.rs`, `crates/exarch-core/tests/oracle_run/mod.rs`
 **Complexity**: medium

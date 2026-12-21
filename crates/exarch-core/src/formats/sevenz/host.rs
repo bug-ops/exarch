@@ -47,7 +47,7 @@ use crate::security::admitted::ValidatedHardlink;
 use crate::security::context::ValidationContext;
 use crate::security::fs_view::HostFs;
 use crate::security::fs_view::Occupant;
-use crate::security::hardlink::HardlinkTarget;
+use crate::security::hardlink::HardlinkPlan;
 use crate::security::validator::EntryPath;
 use crate::security::validator::Gated;
 use crate::security::validator::LinkTargetSource;
@@ -315,7 +315,7 @@ impl ExtractTarget for SevenZHostTarget<'_> {
     fn hardlink(
         &mut self,
         link: &Unvetted<'static, HostParent>,
-        target: &HardlinkTarget,
+        target: &HardlinkPlan,
         counted: crate::security::quota::EntryCount,
         tally: &mut Tally<'_>,
     ) -> Result<()> {

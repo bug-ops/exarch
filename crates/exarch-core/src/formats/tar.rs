@@ -111,10 +111,10 @@ use crate::Violation;
 use crate::inspection::integrity::TarTrailer;
 #[cfg(test)]
 use crate::inspection::list::ListPass;
-use crate::security::HardlinkTarget;
 use crate::security::RawMode;
 use crate::security::Uncompressed;
 use crate::security::admitted::EntrySize;
+use crate::security::hardlink::HardlinkPlan;
 use crate::security::quota::EntryCount;
 use crate::security::validator::NodeKind;
 use crate::security::validator::check_root_entry_is_directory;
@@ -524,7 +524,7 @@ enum EntryOutcome<P: ParentCheck> {
 
 struct HardlinkInfo<P: ParentCheck> {
     link_path: Unvetted<'static, P>,
-    target_path: HardlinkTarget,
+    target_path: HardlinkPlan,
     counted: EntryCount,
 }
 
@@ -1841,7 +1841,12 @@ mod tests {
             .expect("hardlink must not block on a FIFO target")
             .expect("setup");
         let err = outcome.expect_err("a FIFO target must be refused");
-        assert_matches!(&err, ArchiveError::InvalidArchive(m) if m.to_string().contains("not a regular file"));
+        // No entry writes `pipe`, so it is absent, not merely irregular
+        // (#1487).
+        assert_matches!(
+            &err,
+            ArchiveError::InvalidArchive(Malformation::HardlinkTargetAbsent { .. })
+        );
         assert!(!temp.path().join("loot.txt").exists());
     }
 
@@ -1872,9 +1877,46 @@ mod tests {
         )
     }
 
+    /// A TAR with the file `file` (mode `mode`, content `data`) followed by the
+    /// hardlink `h` to `link_name`.
+    #[cfg(unix)]
+    fn file_then_hardlink_tar(file: &str, mode: u32, data: &[u8], link_name: &str) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut file_header = tar::Header::new_gnu();
+        file_header.set_entry_type(tar::EntryType::Regular);
+        file_header.set_size(data.len() as u64);
+        file_header.set_mode(mode);
+        file_header.set_cksum();
+        builder.append_data(&mut file_header, file, data).unwrap();
+        let mut link_header = tar::Header::new_gnu();
+        link_header.set_entry_type(tar::EntryType::Link);
+        link_header.set_link_name(link_name).unwrap();
+        link_header.set_size(0);
+        link_header.set_cksum();
+        builder
+            .append_data(&mut link_header, "h", &[] as &[u8])
+            .unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    #[cfg(unix)]
+    fn extract_tar_bytes(
+        dest: &Path,
+        bytes: Vec<u8>,
+        config: &SecurityConfig,
+    ) -> Result<ExtractionReport> {
+        TarArchive::new(Cursor::new(bytes), config).extract(
+            dest,
+            &ExtractionOptions::default(),
+            &mut crate::NoopProgress,
+        )
+    }
+
     /// Issue #818: a pre-existing symlink inside `dest` is read through for a
     /// hardlink target however the path is spelled (a directory in the chain,
     /// `..` after a directory, or the leaf), as before the pinned directories.
+    /// The file it leads to is written by the archive: a file the run did not
+    /// write is never a target (#1487).
     #[test]
     #[cfg(unix)]
     fn test_hardlink_target_through_preexisting_symlinks_is_copied() {
@@ -1882,11 +1924,11 @@ mod tests {
             let temp = TempDir::new().unwrap();
             std::fs::create_dir(temp.path().join("real")).unwrap();
             std::fs::create_dir(temp.path().join("x")).unwrap();
-            std::fs::write(temp.path().join("real/f.txt"), b"data").unwrap();
             std::os::unix::fs::symlink("real", temp.path().join("alias")).unwrap();
             std::os::unix::fs::symlink("real/f.txt", temp.path().join("lnk")).unwrap();
 
-            extract_hardlink_only(temp.path(), spelling).unwrap();
+            let bytes = file_then_hardlink_tar("real/f.txt", 0o644, b"data", spelling);
+            extract_tar_bytes(temp.path(), bytes, &hardlink_config()).unwrap();
 
             assert_eq!(
                 std::fs::read(temp.path().join("h")).unwrap(),
@@ -1903,50 +1945,80 @@ mod tests {
         }
     }
 
-    /// The copy of a pre-existing target never gets wider permissions than the
-    /// target, and never setuid, setgid, sticky or (unless allowed)
-    /// world-writable bits.
+    /// Issues #1487 and #1491: a file already in the destination is never a
+    /// hardlink target, whatever route reaches it; only a file the archive
+    /// wrote is.
     #[test]
     #[cfg(unix)]
-    fn test_hardlink_copy_sanitizes_the_mode_of_a_preexisting_target() {
+    fn test_hardlink_to_a_preexisting_file_is_refused_as_absent() {
+        for spelling in ["f.txt", "alias/f.txt", "lnk"] {
+            let temp = TempDir::new().unwrap();
+            std::fs::create_dir(temp.path().join("real")).unwrap();
+            std::fs::write(temp.path().join("f.txt"), b"old").unwrap();
+            std::fs::write(temp.path().join("real/f.txt"), b"old").unwrap();
+            std::os::unix::fs::symlink("real", temp.path().join("alias")).unwrap();
+            std::os::unix::fs::symlink("real/f.txt", temp.path().join("lnk")).unwrap();
+
+            let error = extract_hardlink_only(temp.path(), spelling).unwrap_err();
+            assert_eq!(std::fs::read(temp.path().join("f.txt")).unwrap(), b"old");
+            assert_eq!(
+                std::fs::read(temp.path().join("real/f.txt")).unwrap(),
+                b"old"
+            );
+            let error = match &error {
+                ArchiveError::PartialExtraction(partial) => partial.cause(),
+                other => other,
+            };
+
+            assert_matches!(
+                error,
+                ArchiveError::InvalidArchive(Malformation::HardlinkTargetAbsent { .. }),
+                "{spelling}: {error}"
+            );
+            assert!(!temp.path().join("h").exists(), "{spelling}");
+        }
+    }
+
+    /// The copy of a target the archive wrote gets the target's permissions on
+    /// disk, whatever the policy keeps of the mode the archive recorded:
+    /// never setuid, setgid or sticky, and world-writable only when allowed.
+    #[test]
+    #[cfg(unix)]
+    fn test_hardlink_copy_takes_the_mode_of_its_target() {
         use std::os::unix::fs::PermissionsExt;
 
-        let allow_world_writable = {
-            let mut config = SecurityConfig::default();
-            config.allowed.hardlinks = crate::Admit::Allow;
-            config.allowed.world_writable = crate::Admit::Allow;
-            config
-        };
-        for (target_mode, config, expected) in [
-            (0o4755, hardlink_config(), 0o755),
-            (0o2755, hardlink_config(), 0o755),
-            (0o1755, hardlink_config(), 0o755),
-            (0o777, hardlink_config(), 0o775),
-            (0o777, allow_world_writable, 0o777),
-            (0o600, hardlink_config(), 0o600),
-            (0o444, hardlink_config(), 0o444),
-        ] {
-            let temp = TempDir::new().unwrap();
-            let target = temp.path().join("t");
-            std::fs::write(&target, b"data").unwrap();
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(target_mode))
-                .unwrap();
+        for preserve in [false, true] {
+            for world_writable in [false, true] {
+                for archive_mode in [0o4755, 0o2755, 0o1755, 0o777, 0o600, 0o444] {
+                    let temp = TempDir::new().unwrap();
+                    let config = hardlink_config()
+                        .with_preserve_permissions(preserve)
+                        .with_allow_world_writable(world_writable);
+                    let label = format!(
+                        "preserve {preserve} world_writable {world_writable} mode {archive_mode:o}"
+                    );
 
-            TarArchive::new(Cursor::new(hardlink_only_tar("t")), &config)
-                .extract(
-                    temp.path(),
-                    &ExtractionOptions::default(),
-                    &mut crate::NoopProgress,
-                )
-                .unwrap();
+                    let bytes = file_then_hardlink_tar("t", archive_mode, b"data", "t");
+                    extract_tar_bytes(temp.path(), bytes, &config).unwrap();
 
-            let copy = std::fs::metadata(temp.path().join("h")).unwrap();
-            assert_eq!(
-                copy.permissions().mode() & 0o7777,
-                expected,
-                "target mode {target_mode:o}"
-            );
-            assert_eq!(std::fs::read(temp.path().join("h")).unwrap(), b"data");
+                    let mode_of = |name: &str| {
+                        std::fs::metadata(temp.path().join(name))
+                            .unwrap()
+                            .permissions()
+                            .mode()
+                            & 0o7777
+                    };
+                    assert_eq!(mode_of("h"), mode_of("t"), "{label}");
+                    assert_eq!(mode_of("h") & 0o7000, 0, "{label}");
+                    if !world_writable {
+                        assert_eq!(mode_of("h") & 0o002, 0, "{label}");
+                    }
+                    if preserve && world_writable && archive_mode == 0o777 {
+                        assert_eq!(mode_of("h"), 0o777, "{label}");
+                    }
+                    assert_eq!(std::fs::read(temp.path().join("h")).unwrap(), b"data");
+                }
+            }
         }
     }
 

@@ -1,5 +1,6 @@
 //! Hardlink security validation and tracking.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ use crate::security::fs_view::ModelRoot;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
 use crate::security::fs_view::relative_below;
+use crate::selection::TargetMapping;
 #[cfg(any(test, feature = "testing"))]
 use crate::types::DestDir;
 #[cfg(any(test, feature = "testing"))]
@@ -83,6 +85,78 @@ pub(crate) struct CheckedHardlink {
     target: HardlinkTarget,
 }
 
+/// A hardlink whose target the selection leaves out: it is not selected or is
+/// stripped away.
+///
+/// Extraction refuses the link only in its second pass, after every entry was
+/// seen, so the refusal is carried until then instead of being raised at the
+/// link's own position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotExtractedTarget {
+    link: Box<str>,
+    target: Box<str>,
+}
+
+impl NotExtractedTarget {
+    /// The target of the link entry `link`, as the archive names it.
+    pub(crate) fn new(link: &Path, target: &Path) -> Self {
+        Self {
+            link: crate::path_text(link).into(),
+            target: crate::path_text(target).into(),
+        }
+    }
+
+    /// The refusal of the link.
+    pub(crate) fn refusal(&self) -> ArchiveError {
+        Violation::HardlinkTargetNotExtracted {
+            link: self.link.clone(),
+            target: self.target.clone(),
+        }
+        .into()
+    }
+}
+
+/// The first-pass verdict on a hardlink's target.
+#[derive(Debug)]
+pub(crate) enum LinkedTarget {
+    /// The target passed its checks.
+    Checked(CheckedHardlink),
+    /// The selection leaves the target out.
+    NotExtracted(NotExtractedTarget),
+}
+
+/// What the second pass does with a hardlink's target.
+#[derive(Debug)]
+pub(crate) enum HardlinkPlan {
+    /// The target passed validation and is copied.
+    Extracted(HardlinkTarget),
+    /// The link is refused when the second pass reaches it.
+    NotExtracted(NotExtractedTarget),
+}
+
+impl HardlinkPlan {
+    /// The validated target, or the refusal of a target the selection left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Violation::HardlinkTargetNotExtracted`] for a target the
+    /// selection leaves out.
+    pub(crate) fn require_extracted(&self) -> Result<&HardlinkTarget> {
+        match self {
+            Self::Extracted(target) => Ok(target),
+            Self::NotExtracted(left_out) => Err(left_out.refusal()),
+        }
+    }
+
+    /// The validated target, if the selection keeps it.
+    pub(crate) const fn extracted(&self) -> Option<&HardlinkTarget> {
+        match self {
+            Self::Extracted(target) => Some(target),
+            Self::NotExtracted(_) => None,
+        }
+    }
+}
+
 /// A hardlink target that passed `HardlinkTracker` validation.
 ///
 /// The path is relative, non-empty and free of NUL bytes, root and prefix
@@ -136,6 +210,15 @@ impl HardlinkTarget {
                 dest.probe(&prefix)
             })
     }
+}
+
+/// The two names of a link entry: as the archive spells it and where it lands.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LinkNames<'a> {
+    /// The entry's name in the archive.
+    pub entry: &'a Path,
+    /// The entry's landing, validated or about to be.
+    pub landing: &'a Path,
 }
 
 /// Tracks hardlink targets during extraction.
@@ -270,17 +353,55 @@ impl HardlinkTracker {
         view: &V,
     ) -> Result<HardlinkTarget> {
         let checked = Self::check_target_in(link_path, target, root, config, view)?;
-        Ok(self.record(checked, link_path))
+        Ok(self.record_checked(checked, link_path))
     }
 
     /// Tracks a checked target for the link at `link_path`, whose parents were
     /// vetted.
-    pub(crate) fn record(&mut self, checked: CheckedHardlink, link_path: &Path) -> HardlinkTarget {
+    fn record_checked(&mut self, checked: CheckedHardlink, link_path: &Path) -> HardlinkTarget {
         // H-PERF-6: use entry API
         self.seen_targets
             .entry(checked.resolved)
             .or_insert_with(|| link_path.to_path_buf());
         checked.target
+    }
+
+    /// Tracks the first-pass verdict on the target of the link at `link_path`;
+    /// a target the selection leaves out is not tracked.
+    pub(crate) fn record(&mut self, linked: LinkedTarget, link_path: &Path) -> HardlinkPlan {
+        match linked {
+            LinkedTarget::Checked(checked) => {
+                HardlinkPlan::Extracted(self.record_checked(checked, link_path))
+            }
+            LinkedTarget::NotExtracted(left_out) => HardlinkPlan::NotExtracted(left_out),
+        }
+    }
+
+    /// Checks the target `mapping` makes of `raw_target`, the target of the
+    /// link entry `link`: a target the selection leaves out is carried as
+    /// [`LinkedTarget::NotExtracted`] instead of being refused here.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the checked target.
+    pub(crate) fn check_mapped_in<V: FsView>(
+        link: LinkNames<'_>,
+        raw_target: &Path,
+        mapping: TargetMapping,
+        root: &V::Root,
+        config: &SecurityConfig,
+        view: &V,
+    ) -> Result<LinkedTarget> {
+        let target = match mapping {
+            TargetMapping::Unchanged => Cow::Borrowed(raw_target),
+            TargetMapping::Mapped(mapped) => Cow::Owned(mapped),
+            TargetMapping::NotExtracted => {
+                return Ok(LinkedTarget::NotExtracted(NotExtractedTarget::new(
+                    link.entry, raw_target,
+                )));
+            }
+        };
+        Self::check_target_in(link.landing, &target, root, config, view).map(LinkedTarget::Checked)
     }
 
     /// Checks the target of a hardlink at `link_path` without vetting the
@@ -350,7 +471,7 @@ impl HardlinkTracker {
         // GHSA-83g3-92jg-28cx variant — #116).
         let resolved = view
             .resolve_link_target(link_path, target, LinkBase::Destination, root)
-            .map_err(|refusal| refusal.into_link_error(link_path, LinkKind::Hardlink))?;
+            .map_err(|refusal| refusal.into_link_error(link_path, target, LinkKind::Hardlink))?;
 
         // The literal target passed above; the location it resolves to may run
         // through a symlink already on disk, so it is checked too.
@@ -391,7 +512,7 @@ impl HardlinkTracker {
         tree: &VirtualTree,
     ) -> Result<()> {
         let checked = Self::check_target_in(link_path, target, root, config, tree)?;
-        self.record(checked, link_path);
+        self.record_checked(checked, link_path);
         require_target_present(target, root, tree)
     }
 

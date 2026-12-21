@@ -342,8 +342,6 @@ pub enum Violation {
         /// The component.
         component: Box<str>,
     },
-    /// A link entry has no target.
-    LinkTargetMissing(LinkKind),
     /// A link target was not read, so it cannot be validated.
     LinkTargetUnread(LinkKind),
     /// A link target could not be read, so it cannot be validated.
@@ -542,7 +540,6 @@ impl Violation {
             | Self::StreamSeparator { .. }
             | Self::LinkTargetEmpty(_)
             | Self::LinkTargetNul(_)
-            | Self::LinkTargetMissing(_)
             | Self::LinkTargetUnread(_)
             | Self::LinkTargetUnreadable(_)
             | Self::LinkTargetUnresolvable(_)
@@ -591,7 +588,6 @@ impl Violation {
             Self::LinkTargetEmpty(_)
             | Self::LinkTargetNul(_)
             | Self::LinkTargetBannedComponent { .. }
-            | Self::LinkTargetMissing(_)
             | Self::LinkTargetUnread(_)
             | Self::LinkTargetUnreadable(_)
             | Self::LinkTargetUnresolvable(_)
@@ -704,7 +700,6 @@ impl fmt::Display for Violation {
             Self::LinkTargetBannedComponent { kind, component } => {
                 write!(f, "{kind} target contains banned component: {component}")
             }
-            Self::LinkTargetMissing(kind) => write!(f, "{kind} target is missing"),
             Self::LinkTargetUnread(kind) => {
                 write!(f, "{kind} target was not read, so it cannot be validated")
             }
@@ -897,7 +892,6 @@ mod tests {
                 C::LinkTarget,
                 Some(PolicySetting::BannedComponents),
             ),
-            (Violation::LinkTargetMissing(link), C::LinkTarget, None),
             (Violation::LinkTargetUnread(link), C::LinkTarget, None),
             (Violation::LinkTargetUnreadable(link), C::LinkTarget, None),
             (Violation::LinkTargetUnresolvable(link), C::LinkTarget, None),
@@ -1103,7 +1097,7 @@ mod tests {
     /// The text of each `one_of_each` row, in order; byte-identical to the
     /// pre-typing messages (verified by the security audit), and callers match
     /// on them, so a wording change must be a deliberate edit here.
-    const EXPECTED_TEXT: [&str; 49] = [
+    const EXPECTED_TEXT: [&str; 48] = [
         "empty path not allowed",
         "path contains null bytes: p",
         "path contains null bytes - potential security issue",
@@ -1119,7 +1113,6 @@ mod tests {
         "symlink target is empty",
         "symlink target contains null bytes",
         "symlink target contains banned component: c",
-        "symlink target is missing",
         "symlink target was not read, so it cannot be validated",
         "symlink target could not be read, so it cannot be validated",
         "symlink target cannot be resolved",

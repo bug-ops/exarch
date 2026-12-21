@@ -27,9 +27,10 @@
 //!   or, on Unix, the root as the caller wrote it (`/var/x` for
 //!   `/private/var/x`); any other spelling of the same place (a bind mount, a
 //!   `SUBST` drive, a short name, another alias) is an escape;
-//! - more than [`MAX_SYMLINK_HOPS`] links, or a link that runs through a file,
-//!   is unresolvable; a link that dangles is unresolvable for the walker, and
-//!   for link validation is followed lexically;
+//! - more than [`MAX_SYMLINK_HOPS`] links is unresolvable; a component that is
+//!   missing, or a file where a directory is needed, is absent
+//!   ([`Refusal::Absent`]) for the walker, and for link validation a missing
+//!   component is followed lexically;
 //! - a symlink among the parents of the link being validated is refused.
 
 use std::collections::VecDeque;
@@ -58,6 +59,7 @@ use crate::security::fs_view::ParentBlocker;
 use crate::security::fs_view::name_too_long;
 #[cfg(windows)]
 use crate::security::fs_view::strip_prefix_folded;
+use crate::security::hardlink::hardlink_target_missing;
 use crate::types::DestDir;
 
 /// The most ancestor handles a cursor keeps open at once, so a deep path
@@ -70,8 +72,12 @@ pub(crate) enum Refusal {
     /// The path leaves the destination, or maps through a spelling of it the
     /// cursor does not trust.
     Escape,
-    /// A link dangles, loops, runs through a file, or could not be inspected.
+    /// A link loops, or the path could not be inspected; a missing component or
+    /// a file where a directory is needed is [`Refusal::Absent`] instead.
     Unresolvable,
+    /// Nothing exists at a component of the target, or a file stands where a
+    /// directory is needed: the target is absent, not hostile.
+    Absent,
     /// The directory of the link being validated runs through the symlink at
     /// `parent`, relative to the root, which `by` made.
     ParentSymlink { parent: PathBuf, by: OccupiedBy },
@@ -92,6 +98,7 @@ impl Refusal {
         match self {
             Self::Escape => ParentBlocker::Escape,
             Self::Unresolvable
+            | Self::Absent
             | Self::ParentSymlink { .. }
             | Self::NameTooLong(_)
             | Self::Resource(_)
@@ -122,7 +129,12 @@ impl Refusal {
     /// [`Violation::LinkTargetUnresolvable`]; a failure
     /// that says nothing about the path stays an I/O error for both kinds, so
     /// a retry with more resources is told apart from a hostile archive.
-    pub(crate) fn into_link_error(self, link: &Path, kind: LinkKind) -> ArchiveError {
+    pub(crate) fn into_link_error(
+        self,
+        link: &Path,
+        target: &Path,
+        kind: LinkKind,
+    ) -> ArchiveError {
         match self {
             Self::NameTooLong(error) | Self::Resource(error) | Self::Unopenable(error) => {
                 ArchiveError::Io(error)
@@ -136,7 +148,8 @@ impl Refusal {
                     LinkKind::Hardlink => ArchiveError::HardlinkEscape { path },
                 }
             }
-            Self::Unresolvable => Violation::LinkTargetUnresolvable(kind).into(),
+            Self::Absent if kind == LinkKind::Hardlink => hardlink_target_missing(target),
+            Self::Absent | Self::Unresolvable => Violation::LinkTargetUnresolvable(kind).into(),
         }
     }
 
@@ -145,6 +158,11 @@ impl Refusal {
             Self::Resource(io::Error::new(error.kind(), error.to_string()))
         } else if error.kind() == io::ErrorKind::InvalidFilename {
             Self::NameTooLong(name_too_long())
+        } else if matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ) {
+            Self::Absent
         } else {
             Self::Unresolvable
         }
@@ -267,7 +285,7 @@ impl<'r> LinkCursor<'r> {
     ///
     /// # Errors
     ///
-    /// Returns a [`Refusal`] when the link dangles, loops, does not name a
+    /// Returns a [`Refusal`] when the link is absent, loops, does not name a
     /// directory or leaves the destination.
     pub(crate) fn at_site(
         root: &'r PinnedRoot,
@@ -602,7 +620,7 @@ impl<'r> LinkCursor<'r> {
                 self.tail.push(name.clone());
                 Ok(())
             }
-            Some(Occupant::File) | None => Err(Refusal::Unresolvable),
+            Some(Occupant::File) | None => Err(Refusal::Absent),
         }
     }
 
@@ -703,19 +721,40 @@ mod tests {
             kind(io::ErrorKind::InvalidFilename),
             Refusal::NameTooLong(_)
         );
+        assert_matches!(kind(io::ErrorKind::NotFound), Refusal::Absent);
+        assert_matches!(kind(io::ErrorKind::NotADirectory), Refusal::Absent);
         assert_matches!(kind(io::ErrorKind::PermissionDenied), Refusal::Unresolvable);
         assert_matches!(kind(io::ErrorKind::Other), Refusal::Unresolvable);
         for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM] {
             let refusal = Refusal::of_probe(&io::Error::from_raw_os_error(errno));
             assert_matches!(refusal, Refusal::Resource(_), "{errno}");
             assert_matches!(
-                refusal.into_link_error(Path::new("l"), LinkKind::Symlink),
+                refusal.into_link_error(Path::new("l"), Path::new("t"), LinkKind::Symlink),
                 ArchiveError::Io(_),
                 "{errno}"
             );
         }
         assert_matches!(
-            Refusal::Unresolvable.into_link_error(Path::new("l"), LinkKind::Symlink),
+            Refusal::Unresolvable.into_link_error(
+                Path::new("l"),
+                Path::new("t"),
+                LinkKind::Symlink
+            ),
+            ArchiveError::SecurityViolation {
+                kind: Violation::LinkTargetUnresolvable(LinkKind::Symlink)
+            }
+        );
+    }
+
+    #[test]
+    fn an_absent_target_is_a_missing_hardlink_target_and_unresolvable_for_a_symlink() {
+        assert_matches!(
+            Refusal::Absent.into_link_error(Path::new("l"), Path::new("t"), LinkKind::Hardlink),
+            ArchiveError::InvalidArchive(crate::Malformation::HardlinkTargetAbsent { target })
+                if target == Path::new("t")
+        );
+        assert_matches!(
+            Refusal::Absent.into_link_error(Path::new("l"), Path::new("t"), LinkKind::Symlink),
             ArchiveError::SecurityViolation {
                 kind: Violation::LinkTargetUnresolvable(LinkKind::Symlink)
             }
@@ -734,28 +773,34 @@ mod tests {
         };
         for kind in [LinkKind::Symlink, LinkKind::Hardlink] {
             for failure in failures() {
-                assert_matches!(failure.into_link_error(link, kind), ArchiveError::Io(_));
+                assert_matches!(
+                    failure.into_link_error(link, Path::new("t"), kind),
+                    ArchiveError::Io(_)
+                );
             }
             assert_matches!(
-                Refusal::ShortNameAlias(AliasedName::of(OsStr::new("LONGNA~1")))
-                    .into_link_error(link, kind),
+                Refusal::ShortNameAlias(AliasedName::of(OsStr::new("LONGNA~1"))).into_link_error(
+                    link,
+                    Path::new("t"),
+                    kind
+                ),
                 ArchiveError::SecurityViolation {
                     kind: Violation::ShortNameAlias { .. }
                 }
             );
         }
         assert_matches!(
-            Refusal::Escape.into_link_error(link, LinkKind::Hardlink),
+            Refusal::Escape.into_link_error(link, Path::new("t"), LinkKind::Hardlink),
             ArchiveError::HardlinkEscape { path } if path == link
         );
         assert_matches!(
-            Refusal::Unresolvable.into_link_error(link, LinkKind::Hardlink),
+            Refusal::Unresolvable.into_link_error(link, Path::new("t"), LinkKind::Hardlink),
             ArchiveError::SecurityViolation {
                 kind: Violation::LinkTargetUnresolvable(LinkKind::Hardlink)
             }
         );
         assert_matches!(
-            Refusal::Escape.into_link_error(link, LinkKind::Symlink),
+            Refusal::Escape.into_link_error(link, Path::new("t"), LinkKind::Symlink),
             ArchiveError::SymlinkEscape { path } if path == link
         );
     }
@@ -765,7 +810,7 @@ mod tests {
         let alias = || Refusal::ShortNameAlias(AliasedName::of(OsStr::new("LONGNA~1")));
 
         assert_matches!(
-            alias().into_link_error(Path::new("l"), LinkKind::Hardlink),
+            alias().into_link_error(Path::new("l"), Path::new("t"), LinkKind::Hardlink),
             ArchiveError::SecurityViolation {
                 kind: Violation::ShortNameAlias { .. }
             }
@@ -857,8 +902,8 @@ mod tests {
                 .map(|(position, _)| position)
         };
         assert_eq!(at("to_dir").unwrap(), Path::new("d"));
-        assert_matches!(at("to_file"), Err(Refusal::Unresolvable));
-        assert_matches!(at("to_missing"), Err(Refusal::Unresolvable));
+        assert_matches!(at("to_file"), Err(Refusal::Absent));
+        assert_matches!(at("to_missing"), Err(Refusal::Absent));
     }
 
     #[test]

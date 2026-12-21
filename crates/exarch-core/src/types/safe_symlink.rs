@@ -260,7 +260,7 @@ impl<P: ParentCheck> SafeSymlink<P> {
         // GHSA-83g3-92jg-28cx variant — issue #116).
         let resolved = view
             .resolve_link_target(link, target, LinkBase::LinkDirectory, root)
-            .map_err(|refusal| refusal.into_link_error(link, LinkKind::Symlink))?;
+            .map_err(|refusal| refusal.into_link_error(link, target, LinkKind::Symlink))?;
         config.check_landing(&resolved, root.as_path(), Landing::Link(site))
     }
 
@@ -1585,7 +1585,10 @@ mod tests {
             if let Err(error) = result {
                 assert_matches!(
                     error,
-                    Refusal::Escape | Refusal::Unresolvable | Refusal::ParentSymlink { .. },
+                    Refusal::Escape
+                        | Refusal::Unresolvable
+                        | Refusal::Absent
+                        | Refusal::ParentSymlink { .. },
                     "{}",
                     case.name
                 );

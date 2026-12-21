@@ -141,9 +141,9 @@ THE model SHALL be written from the requirement text. WHEN the text is ambiguous
 
 ### FR-006
 
-WHEN a divergence is known and still open THE SYSTEM SHALL exclude it only through a named entry that cites its issue, is as narrow as the reproducing input class, and is reported in the test output; the entry SHALL be removed in the change that closes the issue.
+Removed (#1487, #1488, #1489, #1491, #1492, #1495): the known-divergence mechanism no longer exists because the list is empty and all six shapes are modeled. A new open divergence is recorded as an issue and the spec or the code is decided first (FR-005); the harness has no exclusion list.
 
-**Priority**: must
+**Priority**: must (the id is kept so that references stay valid)
 
 ### FR-007
 
@@ -269,12 +269,12 @@ A failing run SHALL be reproducible from its output: seed, case count, toolchain
 ### Never
 
 - Record a statement approval without an explicit human answer.
-- Resolve a divergence by weakening the comparison or narrowing the generator without an FR-006 entry.
+- Resolve a divergence by weakening the comparison or narrowing the generator without a decision recorded in an issue (FR-005).
 - Edit specs or `Formal` tags outside the spec maintenance process (dedicated worktree and pull request).
 
 ## 9. Open Questions
 
-- [x] Resolved: #1439, #1440 and #1441 were decided by PR #1457 (closed); their shapes are regression inputs, not FR-006 entries.
+- [x] Resolved: #1439, #1440 and #1441 were decided by PR #1457 (closed); their shapes are regression inputs, not exclusions.
 - [x] Resolved (user decision): CI uses a fixed seed on `pull_request` and `github.run_id` on push to `main`, `PROPTEST_CASES=1024`, and the job is not a required check until rollout step 5.
 - [NEEDS CLARIFICATION: who gives statement approval, and whether L2 proofs are wanted for any of the four statements]
 - [NEEDS CLARIFICATION: how traced requirement ids stay unique across specs, see plan section 11]
@@ -292,11 +292,11 @@ Facts recorded from the implementing branch; requirement text above is unchanged
 - D4: for `[a-b-` followed by a non-ASCII member after a completed range, the model allows both `unsupported_class` and `invalid_class_range` (023 FR-011 gives no order); the pattern scan returns a list of allowed refusals.
 - The run model adds the `ErrClass` members `replacesSymlink` and `hardlinkTargetAbsent` beyond the spec's classes; details are in the developer handoffs of the run.
 
-**Bounds of the run model**: TAR only; Linux and Unix semantics; UTF-8 names. The model answers `unmodeled` for narrow shapes whose spec or code behaviour is open, tracked as #1487, #1488, #1489, #1490, #1491, #1492, #1493 and #1495. Each shape is pinned by an open-issue test so a code change that closes one is noticed.
+**Bounds of the run model**: TAR only; Linux and Unix semantics; UTF-8 names. The model answers `unmodeled` for narrow shapes it does not cover: links resolved through another link in the path (001 resolution), a directory over a symlink, and a hardlink target with `..`; the open issues #1490 and #1493 stay. The behaviour of #1487, #1488, #1489, #1491, #1492 and #1495 is decided (hardlink target must be a file written by the run, `HardlinkTargetAbsent` / `HardlinkTargetNotExtracted`, second-pass order, [[022-extract-entry-selection/spec]] FR-032 and FR-043) and modeled, with the shapes in the regression list; the `ErrClass` `hardlinkTargetAbsent` was added to the run model.
 
 **FR-009 limit**: 0 for `pattern` and `select`; 0.15 for `run`. The measured `run` share is about 0.075 (20 seeds at 1024 cases: 0.065-0.093); the limit is about 3 standard deviations above the mean at 256 cases.
 
-**FR-006 as implemented**: known-divergence entries are asserted by a default-run test (`known_divergences_still_hold`), which fails when the code stops showing the divergence; the entry must be removed in the change that closes its issue.
+**FR-006 as implemented**: the known-divergence entries, `known_divergences_still_hold` and its helpers were removed with the last entry; `oracle_diff` keeps its ignored differential tests and the regression lists.
 
 **CI (FR-013)**: the job `Lean oracle` in `.github/workflows/formal.yml` installs a pinned `lean-4.37.1-linux.tar.zst` tarball verified by sha256, with no `lean-action` and no elan (supply chain); the extracted directory is cached keyed on the digest. The job installs the Rust toolchain, uses `rust-cache`, and has `timeout-minutes: 20`. Hardening follow-up: #1496.
 

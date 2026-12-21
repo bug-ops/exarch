@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use crate::ArchiveError;
 use crate::DestinationStep;
 use crate::EntrySelection;
+use crate::Malformation;
 use crate::RepeatedPaths;
 use crate::Result;
 use crate::SecurityConfig;
@@ -49,8 +50,9 @@ use crate::security::fs_view::PlaceError;
 use crate::security::fs_view::Placement;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
-use crate::security::hardlink::CheckedHardlink;
 use crate::security::hardlink::HardlinkTracker;
+use crate::security::hardlink::LinkNames;
+use crate::security::hardlink::LinkedTarget;
 use crate::security::hardlink::require_hardlinks_allowed;
 use crate::security::hardlink::require_target_present;
 use crate::security::validator::Gated;
@@ -592,7 +594,7 @@ impl ArchiveManifest {
         let mut state = JudgeRun {
             hardlinks: HardlinkTracker::new(),
             keys: RunKeys::new(volume),
-            claims: LandingClaims::default(),
+            claims: LandingClaims::new(config.allowed.hardlinks),
         };
         let selection = self.selection();
         // Extraction validates every path at the entry's own position but
@@ -725,7 +727,9 @@ impl ArchiveManifest {
 /// pass a recorded target never, so it reads as missing.
 fn unusable_target(kind: LinkKind, target: &LinkTarget) -> ArchiveError {
     match target {
-        LinkTarget::Recorded(_) | LinkTarget::Missing => Violation::LinkTargetMissing(kind).into(),
+        LinkTarget::Recorded(_) | LinkTarget::Missing => {
+            Malformation::LinkTargetMissing(kind).into()
+        }
         LinkTarget::Unread => Violation::LinkTargetUnread(kind).into(),
         LinkTarget::Unreadable => Violation::LinkTargetUnreadable(kind).into(),
         LinkTarget::Oversized { .. } => stored_target_too_long(),
@@ -756,6 +760,18 @@ fn screen<'a>(
     route_validated(run, original, entry.kind.shape(), root, config, tree)
 }
 
+/// The target a hardlink entry records, once the policy admits hardlinks.
+fn recorded_hardlink_target<'a>(
+    target: &'a LinkTarget,
+    config: &SecurityConfig,
+) -> Result<&'a Path> {
+    require_hardlinks_allowed(config)?;
+    let LinkTarget::Recorded(recorded) = target else {
+        return Err(unusable_target(LinkKind::Hardlink, target));
+    };
+    Ok(recorded)
+}
+
 /// The hardlink target extraction resolves for `entry`, after the policy and
 /// the selection's mapping.
 fn mapped_hardlink_target<'a>(
@@ -764,10 +780,7 @@ fn mapped_hardlink_target<'a>(
     selection: &EntrySelection,
     config: &SecurityConfig,
 ) -> Result<Cow<'a, Path>> {
-    require_hardlinks_allowed(config)?;
-    let LinkTarget::Recorded(target) = target else {
-        return Err(unusable_target(LinkKind::Hardlink, target));
-    };
+    let target = recorded_hardlink_target(target, config)?;
     selection.mapped_link_target(&entry.path, target, config.allowed.absolute_paths)
 }
 
@@ -793,7 +806,7 @@ pub(crate) fn check_link_target(
     config: &SecurityConfig,
     root: &VirtualRoot,
     tree: &VirtualTree,
-) -> Result<Option<CheckedHardlink>> {
+) -> Result<Option<LinkedTarget>> {
     match &entry.kind {
         ManifestEntryKind::Hardlink {
             target: target @ LinkTarget::Missing,
@@ -802,8 +815,20 @@ pub(crate) fn check_link_target(
             target: target @ LinkTarget::Missing,
         } => Err(unusable_target(LinkKind::Symlink, target)),
         ManifestEntryKind::Hardlink { target } => {
-            let mapped = mapped_hardlink_target(entry, target, selection, config)?;
-            HardlinkTracker::check_target_in(link.as_path(), &mapped, root, config, tree).map(Some)
+            let target = recorded_hardlink_target(target, config)?;
+            let mapping = selection.map_link_target(target, config.allowed.absolute_paths)?;
+            HardlinkTracker::check_mapped_in(
+                LinkNames {
+                    entry: &entry.path,
+                    landing: link.as_path(),
+                },
+                target,
+                mapping,
+                root,
+                config,
+                tree,
+            )
+            .map(Some)
         }
         ManifestEntryKind::Symlink { target } => {
             require_symlinks_allowed(config)?;

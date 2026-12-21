@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Core: the docs.rs build no longer fails on `doc(cfg(unix))` (`doc_cfg` feature enabled under `docsrs`) (#1505).
+- Core: the docs.rs build no longer fails on `doc(cfg(unix))` (`doc_cfg` feature enabled under `docsrs`) (#1505, #1506).
 
 ## [0.14.0] - 2026-12-21
 

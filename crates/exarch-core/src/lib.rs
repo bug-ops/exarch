@@ -27,6 +27,7 @@
     clippy::redundant_pub_crate,
     reason = "contradicts unreachable_pub, which this crate enables"
 )]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(
     test,
     expect(clippy::disallowed_methods, reason = "test fixture setup")

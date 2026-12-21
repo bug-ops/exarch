@@ -48,6 +48,7 @@ use crate::security::validator::Gated;
 use crate::security::validator::LinkTargetSource;
 use crate::security::validator::ValidatorCore;
 use crate::selection::EntryShape;
+use crate::selection::OpenedKind;
 use crate::types::SafePath;
 use crate::types::SafeSymlink;
 use crate::types::safe_path::ParentCheck;
@@ -612,17 +613,14 @@ impl ExtractTarget for HostTarget<'_> {
             link.as_path(),
             target.as_path(),
             &target_landing,
+            kind,
             || {
                 FileIdentity::of_file(&target_file)
                     .key()
                     .is_some_and(|key| self.root.created().created_with(key))
             },
         )?;
-        if matches!(kind, OpenedKind::Other) {
-            return Err(ArchiveError::from(Malformation::HardlinkTargetNotRegular {
-                target: target.as_path().to_path_buf(),
-            }));
-        }
+        require_regular(kind, target.as_path())?;
         let ctx = host_context(&self.core, &self.root);
         let link = link.vet_in(
             self.root.dest(),
@@ -768,6 +766,8 @@ impl HostTarget<'_> {
         let meta = file.metadata()?;
         let kind = if meta.is_file() {
             OpenedKind::Regular
+        } else if meta.is_dir() {
+            OpenedKind::Directory
         } else {
             OpenedKind::Other
         };
@@ -866,11 +866,15 @@ impl HostTarget<'_> {
     }
 }
 
-/// What `fstat` found at a hardlink target.
-#[derive(Clone, Copy)]
-enum OpenedKind {
-    Regular,
-    Other,
+/// Fails with the typed refusal of a hardlink target that is not a regular
+/// file.
+fn require_regular(kind: OpenedKind, target: &Path) -> Result<()> {
+    let target = target.to_path_buf();
+    match kind {
+        OpenedKind::Regular => Ok(()),
+        OpenedKind::Directory => Err(Malformation::HardlinkTargetDirectory { target }.into()),
+        OpenedKind::Other => Err(Malformation::HardlinkTargetNotRegular { target }.into()),
+    }
 }
 
 /// A hardlink's content source, as `fstat` saw it.

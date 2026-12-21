@@ -57,7 +57,7 @@ fn symlink_target_total_past_the_host_limit_is_one_io_refusal_in_every_view() {
 }
 
 #[test]
-fn symlink_target_component_looked_up_is_refused_by_strict_list_whatever_the_link_policy() {
+fn symlink_target_component_looked_up_is_refused_by_strict_list_after_the_link_policy() {
     let looked_up = tar_archive(&[tar_long_link(
         tar::EntryType::Symlink,
         "l",
@@ -73,15 +73,16 @@ fn symlink_target_component_looked_up_is_refused_by_strict_list_whatever_the_lin
     let archive = views.dir.path().join("a.tar");
 
     views.assert_refused("comp", &name_too_long());
-    for (label, config) in [
-        ("default", SecurityConfig::default()),
-        ("links allowed", config()),
+    let link_policy = Refusal {
+        code: ErrorCode::SecurityViolation,
+        sub_code: Some("LINK_POLICY"),
+        io_kind: None,
+    };
+    for (label, config, expected) in [
+        ("default", SecurityConfig::default(), link_policy),
+        ("links allowed", config(), name_too_long()),
     ] {
-        assert_eq!(
-            list_refusal(&archive, &config),
-            Some(name_too_long()),
-            "{label}"
-        );
+        assert_eq!(list_refusal(&archive, &config), Some(expected), "{label}");
     }
     run(Format::Tar, &below_missing, &config()).assert_accepted("below a missing name");
 }

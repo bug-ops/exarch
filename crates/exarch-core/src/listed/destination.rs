@@ -39,6 +39,7 @@ use crate::inspection::LandingKind;
 use crate::inspection::LinkTarget;
 use crate::inspection::ManifestEntryKind;
 use crate::security::fs_view::Occupant;
+use crate::security::fs_view::ParentBlocker;
 use crate::types::DestDir;
 
 /// What a landing finds at its path.
@@ -299,8 +300,9 @@ struct Visit<'r> {
 }
 
 impl Visit<'_> {
-    /// Inspects one landing; `entry` is the entry whose extraction creates it.
-    fn landing(&mut self, landing: &Landing<'_>, entry: &Path) -> Result<()> {
+    /// Inspects one landing; `entry` is the entry whose extraction creates it
+    /// and `by_symlink` tells that this entry is a symlink.
+    fn landing(&mut self, landing: &Landing<'_>, entry: &Path, by_symlink: bool) -> Result<()> {
         let rel = landing.path().as_path();
         match inspect(
             self.walker,
@@ -319,6 +321,11 @@ impl Visit<'_> {
             }
             Err(ArchiveError::Io(error))
                 if is_below_a_conflict(&error, !self.conflicts.is_empty()) => {}
+            // The write phase gives a symlink entry below a destination symlink
+            // the typed parent refusal, not the walker's escape.
+            Err(ArchiveError::SymlinkEscape { path }) if by_symlink => {
+                return Err(ParentBlocker::Symlink.error(entry, &path, OccupiedBy::Existing));
+            }
             Err(error) => return Err(error),
         }
         Ok(())
@@ -362,14 +369,15 @@ pub(super) fn check(
             continue;
         }
         let entry = landing.path().as_path();
+        let by_symlink = matches!(Arrival::of(landing.kind()), Arrival::Symlink(_));
         for parent in &implied {
-            visit.landing(parent, entry)?;
+            visit.landing(parent, entry, by_symlink)?;
         }
         implied.clear();
-        visit.landing(&landing, entry)?;
+        visit.landing(&landing, entry, by_symlink)?;
     }
     for parent in implied {
-        visit.landing(&parent, parent.path().as_path())?;
+        visit.landing(&parent, parent.path().as_path(), false)?;
     }
     let mut conflicts = visit.conflicts;
     conflicts.sort_by(|a, b| a.path.cmp(&b.path));

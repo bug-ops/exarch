@@ -40,10 +40,7 @@ fn symlink_with_a_component_looked_up_after_a_directory_hop_is_refused_by_strict
     let views = run(Format::Tar, &bytes, &config());
 
     assert_eq!(
-        list_refusal(
-            &views.dir.path().join("a.tar"),
-            &exarch_core::SecurityConfig::default()
-        ),
+        list_refusal(&views.dir.path().join("a.tar"), &config()),
         Some(name_too_long())
     );
 }

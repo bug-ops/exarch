@@ -255,6 +255,45 @@ mod symlinks {
     }
 
     #[test]
+    fn a_symlink_entry_below_an_escaping_symlink_is_a_symlink_parent_refusal_as_in_extraction() {
+        let config = SecurityConfig::default().with_allow_symlinks(true);
+        let (_dir, archive, listed) = listed(&[sink_support::tar_symlink("s/l", "t")], &config);
+        let root = TempDir::new().unwrap();
+        let dest = root.path().join("dest");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        symlink("../outside", dest.join("s")).unwrap();
+
+        let checked = listed
+            .check_destination(&dest, DestinationCheck::Replaceable)
+            .unwrap_err();
+        let extracted = ExtractRequest::new(&config)
+            .with_options(
+                ExtractionOptions::default().with_existing_files(ExistingFiles::Overwrite),
+            )
+            .extract(&archive, &dest)
+            .unwrap_err();
+
+        assert_matches!(
+            &checked,
+            ArchiveError::SecurityViolation {
+                kind: Violation::SymlinkParent {
+                    by: exarch_core::OccupiedBy::Existing,
+                    ..
+                },
+                ..
+            }
+        );
+        assert_eq!(
+            sink_support::signature(&checked),
+            sink_support::signature(&extracted),
+            "check: {checked}, extraction: {extracted}"
+        );
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
     fn a_symlink_parent_is_refused_when_symlinks_are_not_allowed() {
         let (_dir, _, listed) = listed(&[tar_file("d/f", b"x")], &SecurityConfig::default());
         let dest = TempDir::new().unwrap();

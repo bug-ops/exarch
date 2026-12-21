@@ -496,26 +496,16 @@ impl Model {
             .collect()
     }
 
-    /// What a sink holds: no implicit parent (020 FR-013) and every named
-    /// directory; a directory entry that named a directory an earlier entry
-    /// made as a parent is undecided and left to `undecided_dirs`.
+    /// What a sink holds: no implicit parent and every named directory, also
+    /// one an earlier entry made as a parent (020 FR-013).
     fn sink_tree(&self) -> Tree {
         self.tree
             .iter()
             .filter(|(_, observed, origin)| {
-                *observed != Observed::Dir || matches!(origin, Origin::Named)
+                *observed != Observed::Dir
+                    || matches!(origin, Origin::Named | Origin::NamedOverImplicit)
             })
             .map(|(p, o, _)| (p.clone(), o.clone()))
-            .collect()
-    }
-
-    /// The directories whose presence in a sink 020 FR-013 does not decide
-    /// (#1490): excluded from both sides of the sink tree comparison.
-    fn undecided_dirs(&self) -> Vec<&str> {
-        self.tree
-            .iter()
-            .filter(|(_, _, origin)| matches!(origin, Origin::NamedOverImplicit))
-            .map(|(p, _, _)| p.as_str())
             .collect()
     }
 }
@@ -635,22 +625,20 @@ fn check_host(case: &RunCase, model: &Model, dir: &TempDir) -> Result<(), String
     compare_extraction("host", model, &model.host_tree(), &result, &host_tree(&out))
 }
 
-fn check_sink(case: &RunCase, model: &Model, tally: &Tally) -> Result<(), String> {
+fn check_sink(case: &RunCase, model: &Model) -> Result<(), String> {
     let config = case.security_config();
     let reader = ArchiveReader::tar(Cursor::new(case.archive()), None);
     let mut sink = MemorySink::default().with_path_model(PathModel::Host);
     let result = SinkExtractRequest::new(&config)
         .with_options(SinkOptions::default().with_existing_files(case.existing_files()))
         .extract(reader, &mut sink);
-    let mut actual = sink_tree(&sink);
-    let undecided = model.undecided_dirs();
-    if !undecided.is_empty() {
-        tally.count(Reach::SinkDirOverImplicitParent);
-    }
-    for path in undecided {
-        actual.remove(path);
-    }
-    compare_extraction("sink", model, &model.sink_tree(), &result, &actual)
+    compare_extraction(
+        "sink",
+        model,
+        &model.sink_tree(),
+        &result,
+        &sink_tree(&sink),
+    )
 }
 
 fn disposition_matches(code: &Disposition, model: &Disp) -> bool {
@@ -883,7 +871,7 @@ pub fn check(oracle: &mut Oracle, tally: &Tally, case: &RunCase) -> Result<(), S
     let dir = TempDir::new().unwrap();
     check_host(case, &model, &dir)?;
     if case.pre.is_empty() {
-        check_sink(case, &model, tally)?;
+        check_sink(case, &model)?;
         check_list(case, &model, &dir)?;
         check_verify(case, &model, &dir)?;
     }

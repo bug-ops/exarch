@@ -1929,10 +1929,11 @@ impl SecurityConfig {
     /// The config of a list pass that precedes extraction: the same quota,
     /// path, allowlist and decoder limits, with the flags that only matter once
     /// bytes are written reset to their deny-by-default values.
+    ///
+    /// The link policy is kept: the list pass refuses a link the policy
+    /// forbids before it judges the link's target, as extraction does.
     pub(crate) fn for_listing(&self) -> Self {
         let mut listing = self.clone();
-        listing.allowed.symlinks = Admit::Refuse;
-        listing.allowed.hardlinks = Admit::Refuse;
         listing.allowed.world_writable = Admit::Refuse;
         listing.permissions = PermissionPolicy::Normalize;
         listing
@@ -2988,10 +2989,10 @@ mod tests {
     }
 
     #[test]
-    fn for_listing_resets_write_time_flags_only() {
+    fn for_listing_resets_write_time_flags_and_keeps_the_link_policy() {
         let listing = SecurityConfig::permissive().for_listing();
-        assert_eq!(listing.allowed.symlinks, Admit::Refuse);
-        assert_eq!(listing.allowed.hardlinks, Admit::Refuse);
+        assert_eq!(listing.allowed.symlinks, Admit::Allow);
+        assert_eq!(listing.allowed.hardlinks, Admit::Allow);
         assert_eq!(listing.allowed.world_writable, Admit::Refuse);
         assert!(!listing.permissions.preserves());
         assert_eq!(listing.allowed.absolute_paths, Admit::Allow);

@@ -222,8 +222,6 @@ pub enum Reach {
     RepeatsRefuse,
     /// A repeat skipped as a duplicate.
     DuplicateSkip,
-    /// A sink directory left out of the comparison (#1490).
-    SinkDirOverImplicitParent,
 }
 
 impl Reach {
@@ -249,9 +247,6 @@ impl Reach {
             Self::PreExistingDestination => "pre-existing destination",
             Self::RepeatsRefuse => "repeats refuse",
             Self::DuplicateSkip => "duplicate skip",
-            Self::SinkDirOverImplicitParent => {
-                "sink: dir entry over an implicit parent not compared (#1490)"
-            }
         }
     }
 }

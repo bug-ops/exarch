@@ -18,10 +18,12 @@ mod landing_name;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
+use std::ops::Bound;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -389,6 +391,13 @@ impl EntrySelection {
         }
     }
 
+    /// Whether the rewrite refuses the link entry `raw` outright, as
+    /// [`Violation::LinkUnderFlatten`] under [`PathRewrite::Flatten`].
+    pub(crate) fn refuses_link(&self, raw: &Path, link: LinkKind) -> bool {
+        self.decide(&normal_components(raw), EntryShape::Link(link), None)
+            .is_err()
+    }
+
     /// Records which include patterns match `path` and tells whether the entry
     /// is included: some pattern matched, or there is none.
     fn record_includes(&self, path: Option<&[u8]>, hits: Option<&IncludeHits>) -> bool {
@@ -661,16 +670,34 @@ enum Landed {
     Claimed,
     /// The run wrote a file at the landing.
     Written,
+    /// A directory entry was admitted for the landing.
+    Directory,
 }
 
-/// The landings of the regular files the run admitted and wrote.
+/// What `fstat` found at a hardlink target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenedKind {
+    /// A regular file, the only kind a hardlink can copy.
+    Regular,
+    /// A directory.
+    Directory,
+    /// Anything else (FIFO, device, socket).
+    Other,
+}
+
+/// The landings of the regular files the run admitted and wrote, and of the
+/// directories it admitted.
 ///
 /// A hardlink names its target by archive path and copies a file the run
 /// itself wrote: a file already in the destination is never a target.
 /// [`Self::require_written`] tells a landing no entry writes
 /// ([`crate::Malformation::HardlinkTargetAbsent`]) from one an entry claimed
 /// but the run did not write, because the existing-files policy kept the
-/// occupant ([`Violation::HardlinkTargetNotExtracted`]).
+/// occupant ([`Violation::HardlinkTargetNotExtracted`]). A directory an entry
+/// names is a target the archive itself makes a directory, whatever the
+/// destination held before, and so is one an admitted entry implies as its
+/// parent. Both pass `require_written` so that the caller settles them as
+/// [`crate::Malformation::HardlinkTargetDirectory`].
 ///
 /// Stripping or flattening can also make two entries land on one path, and
 /// only one of them wins. A hardlink cannot say which of them it means, so
@@ -685,8 +712,12 @@ enum Landed {
 #[derive(Debug)]
 pub(crate) struct LandingClaims {
     hardlinks: Admit,
-    landed: RefCell<HashMap<PathBuf, Landed>>,
+    landed: RefCell<BTreeMap<PathBuf, Landed>>,
     ambiguous: RefCell<HashSet<PathBuf>>,
+    /// The landings of the admitted link entries, which `landed` does not
+    /// hold. An ordered set, so a directory is implied when the first key
+    /// after it lies below it: one key per entry, whatever the depth.
+    linked: RefCell<BTreeSet<PathBuf>>,
 }
 
 /// The spelling a landing is recorded and looked up under: a leading `./`
@@ -703,7 +734,38 @@ impl LandingClaims {
             hardlinks,
             landed: RefCell::default(),
             ambiguous: RefCell::default(),
+            linked: RefCell::default(),
         }
+    }
+
+    /// Records that a link entry is admitted for `landing`.
+    pub(crate) fn claim_link(&self, landing: &Path) {
+        if !self.hardlinks.is_allowed() {
+            return;
+        }
+        self.linked
+            .borrow_mut()
+            .insert(landing_key(landing).to_path_buf());
+    }
+
+    /// Whether an admitted entry lands below `directory`, which makes it a
+    /// directory the archive implies.
+    fn implies(&self, directory: &Path) -> bool {
+        let below = |first: Option<&Path>| first.is_some_and(|path| path.starts_with(directory));
+        let after = (Bound::Excluded(directory), Bound::Unbounded);
+        below(
+            self.landed
+                .borrow()
+                .range::<Path, _>(after)
+                .next()
+                .map(|(path, _)| path.as_path()),
+        ) || below(
+            self.linked
+                .borrow()
+                .range::<Path, _>(after)
+                .next()
+                .map(PathBuf::as_path),
+        )
     }
 
     /// Records that a file entry is admitted for `landing`.
@@ -722,6 +784,17 @@ impl LandingClaims {
         }
     }
 
+    /// Records that a directory entry is admitted for `landing`.
+    pub(crate) fn claim_directory(&self, landing: &Path) {
+        if !self.hardlinks.is_allowed() {
+            return;
+        }
+        self.landed
+            .borrow_mut()
+            .entry(landing_key(landing).to_path_buf())
+            .or_insert(Landed::Directory);
+    }
+
     /// Records that the run wrote a file at `landing`.
     pub(crate) fn note_written(&self, landing: &Path) {
         if !self.hardlinks.is_allowed() {
@@ -737,7 +810,8 @@ impl LandingClaims {
     }
 
     /// Fails unless the run wrote the file at `landing`, where `target` is how
-    /// the link `link` names it.
+    /// the link `link` names it. A directory `opened` there that an entry
+    /// named, or the run made, passes: the caller refuses it as a directory.
     ///
     /// A landing the claims do not hold as written may still be a file the run
     /// made under another spelling (a case variant on a case-insensitive
@@ -754,10 +828,13 @@ impl LandingClaims {
         link: &Path,
         target: &Path,
         landing: &Path,
+        opened: OpenedKind,
         made_by_run: impl FnOnce() -> bool,
     ) -> Result<()> {
         let held = self.landed.borrow().get(landing_key(landing)).copied();
-        if held == Some(Landed::Written) || made_by_run() {
+        let named_directory = opened == OpenedKind::Directory
+            && (held == Some(Landed::Directory) || self.implies(landing_key(landing)));
+        if held == Some(Landed::Written) || named_directory || made_by_run() {
             return Ok(());
         }
         Err(match held {
@@ -1088,10 +1165,69 @@ mod tests {
                     Path::new("h"),
                     Path::new(spelling),
                     Path::new(spelling),
+                    OpenedKind::Regular,
                     || false,
                 )
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn a_claimed_directory_passes_only_for_a_directory_target() {
+        let claims = LandingClaims::new(Admit::Allow);
+        claims.claim_directory(Path::new("./x"));
+        let check = |opened| {
+            claims.require_written(
+                Path::new("h"),
+                Path::new("x"),
+                Path::new("x"),
+                opened,
+                || false,
+            )
+        };
+
+        check(OpenedKind::Directory).unwrap();
+        assert_matches!(check(OpenedKind::Regular), Err(_));
+    }
+
+    #[test]
+    fn claims_imply_a_directory_below_any_admitted_entry_and_stay_one_key_per_entry() {
+        let claims = LandingClaims::new(Admit::Allow);
+        let selection = EntrySelection::default();
+        let deep = "d/".repeat(30);
+        claims.claim(&selection, Path::new(&format!("{deep}f")));
+        claims.claim_link(Path::new("l/s"));
+        claims.claim(&selection, Path::new("xy/z"));
+
+        assert_eq!(
+            claims.landed.borrow().len() + claims.linked.borrow().len(),
+            3
+        );
+        for implied in ["d", "d/d/d", "l"] {
+            assert!(claims.implies(Path::new(implied)), "{implied}");
+        }
+        for not_implied in ["x", "l/s", "xy/z", "e"] {
+            assert!(!claims.implies(Path::new(not_implied)), "{not_implied}");
+        }
+    }
+
+    #[test]
+    fn an_unclaimed_directory_is_an_absent_target() {
+        let claims = LandingClaims::new(Admit::Allow);
+        let err = claims
+            .require_written(
+                Path::new("h"),
+                Path::new("x"),
+                Path::new("x"),
+                OpenedKind::Directory,
+                || false,
+            )
+            .unwrap_err();
+
+        assert_matches!(
+            err,
+            ArchiveError::InvalidArchive(crate::Malformation::HardlinkTargetAbsent { .. })
+        );
     }
 
     #[test]
@@ -1101,6 +1237,7 @@ mod tests {
         claims.note_written(Path::new("y"));
 
         assert!(claims.landed.borrow().is_empty());
+        assert!(claims.linked.borrow().is_empty());
         assert!(claims.ambiguous.borrow().is_empty());
     }
 }

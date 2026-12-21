@@ -47,6 +47,7 @@ use exarch_core::VerificationOptions;
 use exarch_core::VerificationReport;
 use exarch_core::VerificationStatus;
 use exarch_core::VerifyRequest;
+use exarch_core::Violation;
 use exarch_core::extract_archive;
 use exarch_core::list_archive;
 use exarch_core::verify_archive;
@@ -330,8 +331,15 @@ fn list_rejects_empty_and_oversized_targets_like_zip() {
     let oversized = vec![b'a'; 70_000];
     let path = archive_of(&dir, &[Item::Link("l", &oversized)]);
     assert_matches!(
-        list_archive(&path, &SecurityConfig::default()),
+        list_archive(&path, &allow_symlinks()),
         Err(ArchiveError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidFilename
+    );
+    assert_matches!(
+        list_archive(&path, &SecurityConfig::default()),
+        Err(ArchiveError::SecurityViolation {
+            kind: Violation::LinksNotAllowed(_),
+            ..
+        })
     );
 }
 

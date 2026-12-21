@@ -38,7 +38,9 @@ use exarch_core::Disposition;
 use exarch_core::EntryPattern;
 use exarch_core::EntrySelection;
 use exarch_core::ErrorCode;
+use exarch_core::ExistingFiles;
 use exarch_core::ExtractRequest;
+use exarch_core::ExtractionOptions;
 use exarch_core::IntegrityCheck;
 use exarch_core::ListOptions;
 use exarch_core::ListRequest;
@@ -224,10 +226,12 @@ struct Verdicts {
     passes: bool,
     verify: Vec<Refusal>,
     extract: Option<Refusal>,
-    /// `verify` reported at least one issue, a warning included.
-    reported: bool,
     /// `list` refuses the archive or one of its entries.
     list_refuses: bool,
+    /// The error of a `list` that fails outright.
+    list_error: Option<Refusal>,
+    /// Extraction that refuses an occupied landing, as `list` models it.
+    strict_refuses: bool,
     detail: String,
 }
 
@@ -247,7 +251,7 @@ fn verdicts(format: Format, items: &[Item], setup: Setup) -> Verdicts {
         VerificationOptions::default()
             .with_integrity(IntegrityCheck::DecodeToEof(DecompressionBudget::DEFAULT)),
     );
-    let (passes, verify, mut detail, reported) = match checked.verify(&archive) {
+    let (passes, verify, mut detail) = match checked.verify(&archive) {
         Ok(report) => {
             let refusals: Vec<_> = report
                 .issues()
@@ -265,19 +269,9 @@ fn verdicts(format: Format, items: &[Item], setup: Setup) -> Verdicts {
                 .map(VerificationIssue::message)
                 .collect();
             let passes = report.status() == VerificationStatus::Pass;
-            (
-                passes,
-                refusals,
-                format!("verify: {messages:?}"),
-                !messages.is_empty(),
-            )
+            (passes, refusals, format!("verify: {messages:?}"))
         }
-        Err(error) => (
-            false,
-            vec![refusal(&error)],
-            format!("verify: {error}"),
-            true,
-        ),
+        Err(error) => (false, vec![refusal(&error)], format!("verify: {error}")),
     };
     let out = dir.path().join("out");
     let extract = ExtractRequest::new(&config)
@@ -287,20 +281,26 @@ fn verdicts(format: Format, items: &[Item], setup: Setup) -> Verdicts {
             detail = format!("{detail}; extract: {error}");
             refusal(cause(&error))
         });
-    let list_refuses = ListRequest::new(&config)
+    let strict_refuses = ExtractRequest::new(&config)
+        .with_options(ExtractionOptions::default().with_existing_files(ExistingFiles::Refuse))
+        .extract(&archive, dir.path().join("out-refuse"))
+        .is_err();
+    let listed = ListRequest::new(&config)
         .with_options(ListOptions::default().with_stored_targets(StoredTargets::Read))
-        .list(&archive)
-        .map_or(true, |manifest| {
-            manifest
-                .dispositions(&config)
-                .any(|(_, disposition)| matches!(disposition, Disposition::Refuse))
-        });
+        .list(&archive);
+    let list_refuses = listed.as_ref().map_or(true, |manifest| {
+        manifest
+            .dispositions(&config)
+            .any(|(_, disposition)| matches!(disposition, Disposition::Refuse))
+    });
+    let list_error = listed.err().map(|error| refusal(cause(&error)));
     Verdicts {
         passes,
         verify,
         extract,
-        reported,
         list_refuses,
+        list_error,
+        strict_refuses,
         detail,
     }
 }
@@ -311,68 +311,15 @@ enum Divergence {
     /// Intended: `verify` warns that a repeated landing fails an extraction
     /// that does not skip duplicates; the default one skips and succeeds.
     RepeatedLandingWarning,
-    /// An entry whose own name is past the host limit never reaches the
-    /// manifest, so `verify` reports the name where extraction judges the entry
-    /// by the selection, or by a missing linkname, first.
-    OverLongEntryName,
-    /// A TAR link without a linkname, named `../x`: `verify` reports
-    /// `PathTraversal` for the name, because the listing refuses the name
-    /// before the link is read; extraction reports `InvalidArchive` /
-    /// `LINK_TARGET` for the missing linkname, which it reads first.
-    TraversalNameWithoutTarget,
-}
-
-fn has_traversal_link_without_target(items: &[Item]) -> bool {
-    items.iter().any(|item| match item {
-        Item::Sym(name, target) | Item::Hard(name, target) => {
-            target.is_empty() && name.starts_with("../")
-        }
-        Item::File(_) | Item::Dir(_) | Item::Anti(_) => false,
-    })
-}
-
-fn is_over_long(text: &str) -> bool {
-    text.len() > 1023 || text.split('/').any(|component| component.len() > 255)
-}
-
-fn has_over_long_entry_name(items: &[Item]) -> bool {
-    items.iter().any(|item| match item {
-        Item::File(name)
-        | Item::Dir(name)
-        | Item::Anti(name)
-        | Item::Sym(name, _)
-        | Item::Hard(name, _) => is_over_long(name),
-    })
 }
 
 /// Which listed divergence explains verdicts that do not agree.
-fn listed(items: &[Item], v: &Verdicts) -> Option<Divergence> {
+fn listed(v: &Verdicts) -> Option<Divergence> {
     let sub_code = |r: &Refusal, code: &str| r.sub_code == Some(code);
     if v.extract.is_none() && v.verify.iter().all(|r| sub_code(r, "OUTPUT_CONFLICT")) {
         return Some(Divergence::RepeatedLandingWarning);
     }
-    let name_too_long = |r: &Refusal| {
-        r.code == ErrorCode::IoError && r.io_kind == Some(std::io::ErrorKind::InvalidFilename)
-    };
-    // Both refuse: `verify` only for the name, extraction first for a policy
-    // the selection decides or for a link without a linkname. Any other
-    // extraction outcome is a real mismatch.
-    let routed_first = v.extract.as_ref().is_some_and(|r| {
-        (r.code == ErrorCode::SecurityViolation && r.sub_code == Some("LINK_POLICY"))
-            || (r.code == ErrorCode::InvalidArchive && r.sub_code == Some("LINK_TARGET"))
-    });
-    let missing_linkname = v
-        .extract
-        .as_ref()
-        .is_some_and(|r| r.code == ErrorCode::InvalidArchive && r.sub_code == Some("LINK_TARGET"));
-    if has_traversal_link_without_target(items)
-        && missing_linkname
-        && v.verify.iter().all(|r| r.code == ErrorCode::PathTraversal)
-    {
-        return Some(Divergence::TraversalNameWithoutTarget);
-    }
-    (has_over_long_entry_name(items) && routed_first && v.verify.iter().all(name_too_long))
-        .then_some(Divergence::OverLongEntryName)
+    None
 }
 
 /// The verdicts that do not agree, and the items they were given for.
@@ -411,11 +358,11 @@ fn mismatch_of(
 /// divergences; the verdicts on the whole archive are taken once.
 fn disagreement(format: Format, items: &[Item], setup: Setup) -> Option<String> {
     let full = verdicts(format, items, setup);
-    let list = list_disagreement(format, items, setup, &full);
+    let list = list_disagreement(format, setup, &full);
     let Some((len, v)) = mismatch_of(full, format, items, setup) else {
         return list;
     };
-    if listed(&items[..len], &v).is_some() {
+    if listed(&v).is_some() {
         return list;
     }
     Some(format!(
@@ -426,27 +373,17 @@ fn disagreement(format: Format, items: &[Item], setup: Setup) -> Option<String> 
 
 /// Why `list` and extraction disagree on whether the archive is refused.
 ///
-/// Two cases are left out, both divergences of `verify` too: an over-long
-/// entry name (`list` fails the listing where extraction judges the entry by
-/// the selection first), and a landing an earlier entry already holds, even
-/// through a symlink, which `list` refuses under the refusing policy where the
-/// default extraction skips it and `verify` warns about it
+/// `list` models extraction that refuses an occupied landing
+/// (`ExistingFiles::Refuse`), so it is compared with that extraction, not with
+/// the default one that skips a landing an earlier entry already holds
 /// ([`Divergence::RepeatedLandingWarning`], #1484).
 ///
 /// The known rare flake of the TAR property is #1485.
-fn list_disagreement(format: Format, items: &[Item], setup: Setup, v: &Verdicts) -> Option<String> {
-    let skipped_repeat = v.extract.is_none()
-        && v.reported
-        && v.verify
-            .iter()
-            .all(|r| r.sub_code == Some("OUTPUT_CONFLICT"));
-    if has_over_long_entry_name(items) || skipped_repeat {
-        return None;
-    }
-    (v.list_refuses != v.extract.is_some()).then(|| {
+fn list_disagreement(format: Format, setup: Setup, v: &Verdicts) -> Option<String> {
+    (v.list_refuses != v.strict_refuses).then(|| {
         format!(
-            "[{format:?} {setup:?}] list_refuses={} extract={:?} ({})",
-            v.list_refuses, v.extract, v.detail
+            "[{format:?} {setup:?}] list_refuses={} strict_extract_refuses={} ({})",
+            v.list_refuses, v.strict_refuses, v.detail
         )
     })
 }
@@ -576,6 +513,26 @@ fn verify_and_extract_agree_on_the_regression_shapes() {
     let long_path = long_path();
     let shapes: Vec<(&str, Vec<Item>, Setup)> = vec![
         ("#1433", vec![sym("l", &long)], Setup::Links),
+        (
+            "#1499 traversal link without a target",
+            vec![sym("../x", "")],
+            Setup::Defaults,
+        ),
+        (
+            "#1499 traversal hardlink without a target",
+            vec![hard("../x", "")],
+            Setup::Defaults,
+        ),
+        (
+            "#1460 over-long link name under flatten",
+            vec![sym(&long, "f")],
+            Setup::LinksFlattened,
+        ),
+        (
+            "#1460 over-long hardlink name under flatten",
+            vec![hard(&long, "f")],
+            Setup::LinksFlattened,
+        ),
         ("#1434 long path", vec![hard("h", &long_path)], Setup::Links),
         (
             "#1434 below a file",
@@ -692,31 +649,90 @@ fn verify_and_extract_agree_on_absent_link_targets() {
     ]);
 }
 
+/// A link entry gets one refusal in `verify`, `list` and extraction, whatever
+/// the order its name, target and policy would be judged in (#1458, #1499,
+/// #1460).
 #[test]
-fn every_listed_divergence_still_diverges() {
+fn every_command_gives_a_link_entry_the_same_refusal() {
     let long = "n".repeat(300);
-    let cases: [(Divergence, Format, Vec<Item>, Setup); 3] = [
+    let long_target = "t/".repeat(600);
+    let shapes: Vec<(&str, Vec<Item>, Setup)> = vec![
         (
-            Divergence::RepeatedLandingWarning,
-            Format::Tar,
-            vec![file("a"), sym("a", "f")],
+            "traversal name, over-long target",
+            vec![sym("../x", &long_target)],
+            Setup::Defaults,
+        ),
+        (
+            "traversal name, over-long target, links allowed",
+            vec![sym("../x", &long_target)],
             Setup::Links,
         ),
         (
-            Divergence::OverLongEntryName,
-            Format::Tar,
+            "traversal hardlink name, over-long target",
+            vec![hard("../x", &long_target)],
+            Setup::Links,
+        ),
+        (
+            "nested traversal name, over-long target",
+            vec![sym("a/../../x", &long_target)],
+            Setup::Links,
+        ),
+        (
+            "symlink target with a component past the name limit, links off",
+            vec![sym("l", &long)],
+            Setup::Defaults,
+        ),
+        (
+            "symlink target with a component past the name limit",
+            vec![sym("l", &long)],
+            Setup::Links,
+        ),
+        (
+            "symlink target past the stored size cap, links off",
+            vec![sym("l", &long_target)],
+            Setup::Defaults,
+        ),
+        (
+            "over-long link name under flatten",
             vec![sym(&long, "f")],
             Setup::LinksFlattened,
         ),
-        (
-            Divergence::TraversalNameWithoutTarget,
-            Format::Tar,
-            vec![sym("../x", "")],
-            Setup::Defaults,
-        ),
     ];
+    for (label, items, setup) in shapes {
+        let tar_only = items.iter().any(|item| matches!(item, Item::Hard(..)));
+        for format in [Format::Tar, Format::Zip, Format::SevenZ] {
+            if tar_only && !matches!(format, Format::Tar) {
+                continue;
+            }
+            let v = verdicts(format, &items, setup);
+            let Some(extract) = &v.extract else {
+                panic!("{label} {format:?}: extraction accepts ({})", v.detail);
+            };
+            assert_eq!(
+                v.list_error.as_ref(),
+                Some(extract),
+                "{label} {format:?}: {}",
+                v.detail
+            );
+            assert!(
+                v.verify.contains(extract),
+                "{label} {format:?}: {}",
+                v.detail
+            );
+        }
+    }
+}
+
+#[test]
+fn every_listed_divergence_still_diverges() {
+    let cases: [(Divergence, Format, Vec<Item>, Setup); 1] = [(
+        Divergence::RepeatedLandingWarning,
+        Format::Tar,
+        vec![file("a"), sym("a", "f")],
+        Setup::Links,
+    )];
     for (expected, format, items, setup) in cases {
-        let found = mismatch(format, &items, setup).map(|(len, v)| listed(&items[..len], &v));
+        let found = mismatch(format, &items, setup).map(|(_, v)| listed(&v));
         assert_eq!(
             found,
             Some(Some(expected)),

@@ -102,7 +102,7 @@ graph TD
 **Spec reference**: [[spec#FR-004]], [[spec#FR-005]]
 **Acceptance criteria**:
 - [x] `Model/Run.lean` covers selection, strip, flatten, collisions, repeated paths and two-pass hardlinks
-- [x] The `run` operation answers `unmodeled` only for shapes outside the model (link in path, directory over symlink, `..` in a hardlink target) and for the open #1490 and #1493; #1487, #1488, #1489, #1491, #1492 and #1495 are modeled
+- [x] The `run` operation answers `unmodeled` only for shapes outside the model (link in path, directory over symlink, `..` in a hardlink target) (#1490 and #1493 are decided and modeled); #1487, #1488, #1489, #1491, #1492 and #1495 are modeled
 - [x] `Wire/Run.lean` decodes strictly; no default for a missing field
 **Dependencies**: T002
 **Files**: `formal/Exarch/Model/Run.lean`, `formal/Exarch/Wire/Run.lean`, `formal/Oracle.lean`
@@ -170,7 +170,7 @@ graph TD
 
 ### T011: Human approval and gate in CI
 
-**Context**: Only a human (the maintainer) records approval, last: after the critic's `spec_strength` review and the implementation review, for the final digest. An edit to `Model/` or `Spec/` afterwards voids it; ask again before the commit. The prompt names #1493 and the 022 FR-020 contradiction as open readings embedded in the approved model.
+**Context**: Only a human (the maintainer) records approval, last: after the critic's `spec_strength` review and the implementation review, for the final digest. An edit to `Model/` or `Spec/` afterwards voids it; ask again before the commit. The prompt named #1493 and the 022 FR-020 contradiction as open readings embedded in the approved model; #1493 was decided afterwards in 022 FR-020 (a symlink over a file replaces it under `Overwrite`, the model's reading), so only the hardlink second pass stays open.
 **Spec reference**: [[spec#FR-012]], [[spec#US-003]]
 **Acceptance criteria**:
 - [x] Approval event recorded by a human for the current digest

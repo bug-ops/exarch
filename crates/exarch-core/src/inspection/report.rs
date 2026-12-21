@@ -1999,7 +1999,7 @@ mod tests {
     ) -> VerificationReport {
         let mut manifest = ArchiveManifest::new(ArchiveType::Zip);
         for _ in 0..dropped_before {
-            manifest.add_oversized(300);
+            manifest.add_oversized(300, None);
         }
         for name in ["a.txt", "b.txt"] {
             let entry = ArchiveEntry::new(PathBuf::from(name), file_of(1));

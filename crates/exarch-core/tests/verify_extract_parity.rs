@@ -30,6 +30,7 @@ mod link_views;
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
+use std::fmt::Write as _;
 use std::io::Cursor;
 
 use exarch_core::ConfigSetting;
@@ -657,13 +658,29 @@ const HOST_PATH_LIMIT: usize = 4095;
 #[cfg(windows)]
 const HOST_PATH_LIMIT: usize = 32767;
 
+/// A relative path longer than `limit` bytes made of distinct, hash-derived
+/// components, so a compressed archive entry holding it stays under the
+/// compression ratio limit (a repeated block would trip it).
+fn incompressible_path_past(limit: usize) -> String {
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut path = String::new();
+    while path.len() <= limit + 1 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let _ = write!(path, "{:016x}/", state >> 8);
+    }
+    path.pop();
+    path
+}
+
 /// A link entry gets one refusal in `verify`, `list` and extraction, whatever
 /// the order its name, target and policy would be judged in (#1458, #1499,
 /// #1460).
 #[test]
 fn every_command_gives_a_link_entry_the_same_refusal() {
     let long = "n".repeat(300);
-    let long_target = "t/".repeat(HOST_PATH_LIMIT / 2 + 1);
+    let long_target = incompressible_path_past(HOST_PATH_LIMIT);
     let shapes: Vec<(&str, Vec<Item>, Setup)> = vec![
         (
             "traversal name, over-long target",

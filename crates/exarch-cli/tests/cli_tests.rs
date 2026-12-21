@@ -3004,28 +3004,28 @@ fn test_list_json_keeps_exact_bidi_entry_name() {
 #[test]
 fn test_verify_and_extract_json_keep_exact_bidi_entry_name() {
     let temp = TempDir::new().expect("failed to create temp dir");
-    let symlink = temp.path().join("bidi.tar");
-    let mut builder = tar::Builder::new(std::fs::File::create(&symlink).expect("create"));
+    let archive = temp.path().join("bidi.tar");
+    let mut builder = tar::Builder::new(std::fs::File::create(&archive).expect("create"));
     let mut header = tar::Header::new_gnu();
     header.set_size(0);
-    header.set_entry_type(tar::EntryType::Symlink);
+    header.set_entry_type(tar::EntryType::Link);
     header.set_mode(0o777);
     header.set_cksum();
     builder
         .append_link(&mut header, BIDI_NAME, "../../etc/x")
-        .expect("append symlink entry");
+        .expect("append hardlink entry");
     builder.finish().expect("finish tar");
     let verify = exarch_cmd()
         .arg("verify")
         .arg("--json")
-        .arg("--allow-symlinks")
-        .arg(&symlink)
+        .arg("--allow-hardlinks")
+        .arg(&archive)
         .output()
         .expect("run verify");
     let json: serde_json::Value = serde_json::from_slice(&verify.stdout).expect("valid JSON");
     let issue = &json["data"]["issues"][0];
     assert_eq!(issue["entry_path"], BIDI_NAME);
-    assert_eq!(issue["message"], format!("Symlink escape: {BIDI_NAME}"));
+    assert_eq!(issue["message"], format!("Hardlink escape: {BIDI_NAME}"));
 
     let banned = temp.path().join("banned.tar.gz");
     create_tar_gz_with_component(&banned, BIDI_NAME);
@@ -3055,17 +3055,17 @@ fn test_verify_escapes_bidi_controls_in_entry_names() {
     let mut builder = tar::Builder::new(std::fs::File::create(&archive_path).expect("create"));
     let mut header = tar::Header::new_gnu();
     header.set_size(0);
-    header.set_entry_type(tar::EntryType::Symlink);
+    header.set_entry_type(tar::EntryType::Link);
     header.set_mode(0o777);
     header.set_cksum();
     builder
         .append_link(&mut header, BIDI_NAME, "../../etc/\u{2066}x")
-        .expect("append symlink entry");
+        .expect("append hardlink entry");
     builder.finish().expect("finish tar");
 
     let output = exarch_cmd()
         .arg("verify")
-        .arg("--allow-symlinks")
+        .arg("--allow-hardlinks")
         .arg(&archive_path)
         .assert()
         .failure()
@@ -5341,6 +5341,7 @@ fn test_verify_internal_links_fail_by_default_and_pass_with_flags() {
         .assert()
         .failure();
 
+    #[cfg(unix)]
     exarch_cmd()
         .arg("verify")
         .arg("--allow-symlinks")

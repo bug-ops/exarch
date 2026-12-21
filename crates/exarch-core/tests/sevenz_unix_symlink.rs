@@ -335,13 +335,13 @@ fn list_rejects_empty_and_oversized_targets_like_zip() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn an_oversized_stored_target_is_one_io_refusal_in_extract_and_verify() {
     let dir = TempDir::new().unwrap();
     let oversized = vec![b'a'; 70_000];
     let path = stored_archive_of(&dir, &[Item::File("f", b"x"), Item::Link("l", &oversized)]);
 
-    #[cfg(unix)]
     assert_matches!(
         extract_archive(&path, TempDir::new().unwrap().path(), &allow_symlinks()),
         Err(ArchiveError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidFilename
@@ -421,6 +421,7 @@ fn verify_fails_a_link_when_symlinks_are_not_allowed() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn verify_validates_the_target_when_symlinks_are_allowed() {
     let dir = TempDir::new().unwrap();
@@ -454,6 +455,7 @@ fn verify_validates_the_target_when_symlinks_are_allowed() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn verify_without_integrity_warns_that_targets_were_not_validated() {
     let dir = TempDir::new().unwrap();
@@ -545,6 +547,7 @@ fn verify_fails_a_target_that_runs_through_a_link_the_budget_left_unread() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn verify_integrity_checks_the_link_in_the_same_decode() {
     let dir = TempDir::new().unwrap();
@@ -596,6 +599,7 @@ fn verify_integrity_checks_the_link_in_the_same_decode() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn verify_integrity_leaves_a_link_unread_when_the_budget_cannot_decode_it() {
     let dir = TempDir::new().unwrap();
@@ -618,6 +622,7 @@ fn verify_integrity_leaves_a_link_unread_when_the_budget_cannot_decode_it() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn verify_integrity_marks_the_links_of_a_refused_solid_block_unreadable() {
     let dir = TempDir::new().unwrap();

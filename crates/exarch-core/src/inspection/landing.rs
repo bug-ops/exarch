@@ -782,7 +782,10 @@ fn mapped_hardlink_target<'a>(
 /// landing is vetted.
 ///
 /// The one judgement `list` and `verify` share: a target the archive does not
-/// carry is refused before the policy, as extraction refuses it.
+/// carry is refused before the policy, as extraction refuses it. A symlink
+/// whose target passes is then refused where the host cannot create symlinks,
+/// so a bad target is reported before the missing host support, as in
+/// extraction.
 pub(crate) fn check_link_target(
     entry: &ArchiveEntry,
     link: &Unvetted<'_, Resolved>,
@@ -804,7 +807,6 @@ pub(crate) fn check_link_target(
         }
         ManifestEntryKind::Symlink { target } => {
             require_symlinks_allowed(config)?;
-            require_symlink_creation()?;
             match target {
                 LinkTarget::Recorded(t) => {
                     SafeSymlink::<Resolved>::check_target_in(
@@ -820,6 +822,7 @@ pub(crate) fn check_link_target(
                     return Err(unusable_target(LinkKind::Symlink, target));
                 }
             }
+            require_symlink_creation()?;
             Ok(None)
         }
         ManifestEntryKind::File { .. } | ManifestEntryKind::Directory => Ok(None),

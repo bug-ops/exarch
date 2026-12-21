@@ -942,6 +942,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn dangling_link_used_as_a_parent_fails_the_security_status() {
         assert_link_placement_finding(
@@ -950,6 +951,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn assert_overwrite_note(entries: Vec<(&str, ManifestEntryKind)>, expected: &str) {
         let report = verify_manifest(&manifest_of(entries), &link_config(), None);
         assert_eq!(report.security_status(), CheckStatus::Pass, "{report:?}");
@@ -967,6 +969,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_over_an_implicit_dir_is_an_overwrite_note() {
         assert_overwrite_note(
@@ -979,6 +982,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_over_a_symlink_is_an_overwrite_note() {
         assert_overwrite_note(
@@ -987,6 +991,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_repeating_the_same_target_is_not_noted() {
         let report = verify_manifest(
@@ -998,6 +1003,7 @@ mod tests {
         assert!(report.issues().is_empty(), "{:?}", report.issues());
     }
 
+    #[cfg(unix)]
     #[test]
     fn file_over_a_dir_or_symlink_is_an_overwrite_note() {
         assert_overwrite_note(
@@ -1010,6 +1016,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn hardlink_over_any_earlier_entry_is_an_overwrite_note() {
         let target = ("t", file());
@@ -1039,6 +1046,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn repointing_a_link_an_earlier_link_resolved_through_is_an_overwrite_note() {
         assert_overwrite_note(
@@ -1053,6 +1061,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn hardlink_below_a_dangling_link_fails_the_security_status() {
         assert_link_placement_finding(
@@ -1086,6 +1095,7 @@ mod tests {
         manifest
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_mode_is_not_a_permission_finding() {
         let manifest = manifest_with_mode("l", symlink_to("t"), 0o777);
@@ -1165,6 +1175,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn overlong_link_targets_are_reported_without_resolution() {
         let long = "a".repeat(1 << 20);
@@ -1188,6 +1199,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn unread_symlinks_warn_once_and_report_what_runs_through_them() {
         let alone = manifest_of(vec![("d", unread_symlink()), ("e", unread_symlink())]);
@@ -1215,6 +1227,7 @@ mod tests {
         assert_eq!(report.issues().len(), 1, "{:?}", report.issues());
     }
 
+    #[cfg(unix)]
     #[test]
     fn unreadable_symlinks_fail_without_a_warning_count() {
         let manifest = manifest_of(vec![(
@@ -1229,6 +1242,7 @@ mod tests {
         assert!(report.issues()[0].message().contains("could not be read"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn oversized_link_targets_from_the_preflight_are_reported() {
         let manifest = manifest_of(vec![
@@ -1370,6 +1384,7 @@ mod tests {
         assert_eq!(collisions(&report), [IssueSeverity::Medium]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_over_differently_spelled_file_is_reported_as_mixed() {
         let report = verify_folding(vec![("a", file()), ("A", symlink_to("x"))]);
@@ -1441,6 +1456,7 @@ mod tests {
         assert_eq!(report.status(), VerificationStatus::Warning);
     }
 
+    #[cfg(unix)]
     #[test]
     fn phase_two_resolves_link_path_through_tree() {
         let manifest = manifest_of(vec![
@@ -2081,6 +2097,34 @@ mod tests {
         );
     }
 
+    #[cfg(not(unix))]
+    #[test]
+    fn verify_reports_a_bad_link_target_before_missing_symlink_support() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_path("s").unwrap();
+        header.set_size(0);
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_link_name("../../out").unwrap();
+        header.set_cksum();
+        builder.append(&header, &[][..]).unwrap();
+        let mut file = NamedTempFile::with_suffix(".tar").unwrap();
+        file.write_all(&builder.into_inner().unwrap()).unwrap();
+        file.flush().unwrap();
+
+        let config = SecurityConfig::default().with_allow_symlinks(true);
+        let report = verify_archive(file.path(), &config).unwrap();
+        assert_eq!(report.status(), VerificationStatus::Fail);
+        assert!(
+            report
+                .issues()
+                .iter()
+                .any(|i| i.category() == IssueCategory::SymlinkEscape),
+            "{:?}",
+            report.issues()
+        );
+    }
+
     // Note: Full CVE regression tests for path traversal require real malicious
     // archives that cannot be created using the tar crate (it validates paths).
     // Those tests should be added in crates/exarch-core/tests/security/ with
@@ -2300,6 +2344,7 @@ mod tests {
         assert_eq!(report.status(), VerificationStatus::Fail);
     }
 
+    #[cfg(unix)]
     #[test]
     fn verify_archive_reports_an_oversized_zip_symlink_target() {
         use crate::test_utils::HOST_SYMLINK_TARGET_BYTES;

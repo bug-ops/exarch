@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-21
+
 ### Breaking
 
 - Core: a link entry the link policy forbids is `LINK_POLICY` before any name or target length limit in `verify`, `list` and `extract` (TAR, ZIP, 7z); a hardlink target that is a directory is `HardlinkTargetDirectory` in every route, also when the destination already holds it; the in-memory sink announces a named directory once, also over an implied parent (#1458, #1490, #1500, #1515).
@@ -2521,7 +2523,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 64KB reusable copy buffers
 - LRU cache for symlink target resolution
 
-[Unreleased]: https://github.com/bug-ops/exarch/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/bug-ops/exarch/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/bug-ops/exarch/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/bug-ops/exarch/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/bug-ops/exarch/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/bug-ops/exarch/compare/v0.11.0...v0.12.0

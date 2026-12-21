@@ -668,9 +668,9 @@ enum Landed {
 /// A hardlink names its target by archive path and copies a file the run
 /// itself wrote: a file already in the destination is never a target.
 /// [`Self::require_written`] tells a landing no entry writes
-/// ([`crate::Malformation::HardlinkTargetAbsent`]) from one an entry claimed but the
-/// run did not write, because the existing-files policy kept the occupant
-/// ([`Violation::HardlinkTargetNotExtracted`]).
+/// ([`crate::Malformation::HardlinkTargetAbsent`]) from one an entry claimed
+/// but the run did not write, because the existing-files policy kept the
+/// occupant ([`Violation::HardlinkTargetNotExtracted`]).
 ///
 /// Stripping or flattening can also make two entries land on one path, and
 /// only one of them wins. A hardlink cannot say which of them it means, so

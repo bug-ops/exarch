@@ -11,7 +11,7 @@ related:
 
 # Delta: hardlink verdict parity
 
-> [!info] Merged into [[019-verify-and-list-model/spec]] on 2026-12-21.
+> [!info] Merged into [[019-verify-and-list-model/spec]] on 2026-12-21 (#1503).
 
 ## MODIFIED
 

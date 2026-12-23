@@ -1792,15 +1792,28 @@ pub struct OccupiedPath {
     pub role: ConflictRole,
 }
 
-/// Where a conflicting path sits relative to the entry that was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ConflictRole {
-    /// The path is the entry's own landing.
-    Landing,
-    /// The path is a strict ancestor of the entry's landing and a
-    /// non-directory there blocked it.
-    Parent,
+closed_enum! {
+    /// Where a conflicting path sits relative to the entry that was refused.
+    ///
+    /// The string form is the stable id shared by the language bindings and
+    /// the JSON output.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use exarch_core::ConflictRole;
+    ///
+    /// assert_eq!(ConflictRole::Parent.as_str(), "parent");
+    /// ```
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum ConflictRole {
+        /// The path is the entry's own landing.
+        Landing => "landing",
+        /// The path is a strict ancestor of the entry's landing and a
+        /// non-directory there blocked it.
+        Parent => "parent",
+    }
 }
 
 impl OccupiedPath {

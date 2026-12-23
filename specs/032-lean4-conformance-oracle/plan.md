@@ -18,7 +18,7 @@ related:
 > **Spec**: [[spec]]
 > **Issue**: [#1442](https://github.com/bug-ops/exarch/issues/1442)
 > **Tasks**: [[tasks]]
-> **Status**: rollout steps 1-2 implemented; steps 3-5 pending (#1494)
+> **Status**: rollout steps 1-4 implemented; step 5 (required check) pending (#1509)
 
 ## 1. Architecture
 
@@ -129,7 +129,7 @@ No Rust public API changes. If a comparison needs something `exarch-core` does n
 | Negative | seeded mutations of model or comparison, done once per operation | the job detects them (SC-003) | manual, recorded in the PR |
 | Gate | `check-gate.sh` | trace, axioms, approval | green |
 
-Generators must be biased toward collisions (small name alphabet, shared prefixes), link entries, and pattern metacharacters; uniform random names exercise almost nothing. CI command: `cargo test -p exarch-core --test oracle_diff -- --ignored --nocapture` with `FORMAL_ORACLE`, `PROPTEST_CASES=1024` and `PROPTEST_RNG_SEED` set (fixed on `pull_request`, `github.run_id` on push to `main`); the job is not a required check.
+Generators must be biased toward collisions (small name alphabet, shared prefixes), link entries, and pattern metacharacters; uniform random names exercise almost nothing. CI command: `cargo test -p exarch-core --test oracle_diff -- --ignored --nocapture` with `FORMAL_ORACLE`, `PROPTEST_CASES=1024` and `PROPTEST_RNG_SEED` set (fixed on `pull_request`, `github.run_id` on push to `main`, 20 seeds derived from the run id on the nightly schedule, FR-015); the job is not a required check.
 
 ## 8. Performance Considerations
 

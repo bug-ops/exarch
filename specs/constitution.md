@@ -5,7 +5,7 @@ tags:
   - sdd
   - constitution
 created: 2026-05-20
-updated: 2026-12-23
+updated: 2026-12-24
 status: permanent
 ---
 
@@ -57,6 +57,8 @@ status: permanent
 - `exarch-core` warns crate-wide (one gate in `lib.rs`) on `clippy::indexing_slicing` and `clippy::arithmetic_side_effects` in non-test builds (denied in CI via `-D warnings`); every `#[expect(...)]` carries a `reason` naming the invariant (#1032, #1070)
 - Lint suppression is `#[expect(..., reason = "...")]` only: `clippy::allow_attributes` and `allow_attributes_without_reason` are on, and a CI step rejects any `allow` attribute under `crates/` and `fuzz/` (#1398, #1403)
 - Yanked dependencies are denied (`deny.toml` `yanked = "deny"`, #1406)
+- `ring` is banned (`deny.toml` `[bans] deny`, #1526): it has no post-quantum support
+- The CI job `Lockfile Cooldown` refuses a crates.io version younger than the cooldown that a pull request adds to `Cargo.lock` or `fuzz/Cargo.lock`, unless `.github/lockfile-cooldown-exceptions.toml` lists it (#1521)
 - All `pub` types, traits, functions, and methods require doc comments explaining what and why
 - Formatting: `cargo +nightly fmt --all`
 

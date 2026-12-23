@@ -8,7 +8,7 @@ tags:
   - security
   - rust
 created: 2026-05-20
-updated: 2026-12-23
+updated: 2026-12-24
 status: implemented
 related:
   - "[[constitution]]"
@@ -435,7 +435,6 @@ THEN the written file has those bits cleared; the mode carried by the validated 
 | ZIP entry's real decompressed byte count exceeds its declared `uncompressed_size` | `ArchiveError::SecurityViolation` the instant the ceiling is exceeded, not just at EOF (GHSA-5j8q-wxg5-hj4r) |
 | Symlink with `allowed.symlinks = false` | `ArchiveError::SecurityViolation`, `relaxable_by() == Some(PolicySetting::Symlinks)` |
 | Symlink pointing outside `output_dir` | `ArchiveError::SymlinkEscape` |
-| Link target whose `..` leaves a directory that does not exist yet and is not in the link's own parent chain | `ArchiveError::SymlinkEscape` (`HardlinkEscape` for a hardlink) |
 | Symlink or hardlink target is empty or contains a null byte | `ArchiveError::SecurityViolation` (raw target bytes never embedded in the error message) |
 | Dangling symlink pre-planted at an entry's destination path | Rejected via `O_EXCL`/`O_NOFOLLOW` open, not silently followed; requires an attacker-writable destination directory |
 | On macOS/Windows, a validated entry's canonicalized path resolves (e.g. via a symlink) into a sibling directory sharing the destination root's name as a string prefix (e.g. `/tmp/destevil` vs. `/tmp/dest`) | Rejected — `paths_start_with` compares `Path::components()` pairwise, not raw lowercased strings (GHSA-wcmx-7f9h-5mv5, v0.6.1) |

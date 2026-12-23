@@ -462,7 +462,6 @@ fn case(format: Format) -> impl Strategy<Value = (Vec<Item>, Setup)> {
 
 fn property() -> Config {
     Config {
-        cases: 256,
         failure_persistence: None,
         ..Config::default()
     }
@@ -681,7 +680,24 @@ fn incompressible_path_past(limit: usize) -> String {
 fn every_command_gives_a_link_entry_the_same_refusal() {
     let long = "n".repeat(300);
     let long_target = incompressible_path_past(HOST_PATH_LIMIT);
+    // Not a repeated unit: that compresses past the ratio limit in 7z.
+    let deep_and_long: String = (0_u32..2100)
+        .flat_map(|i| {
+            let letter = (i.wrapping_mul(2_654_435_761) >> 27) as u8;
+            [char::from(b'a' + letter % 26), '/']
+        })
+        .collect();
     let shapes: Vec<(&str, Vec<Item>, Setup)> = vec![
+        (
+            "symlink target past both the depth and the length limit (#1510)",
+            vec![sym("l", &deep_and_long)],
+            Setup::Links,
+        ),
+        (
+            "hardlink target past both the depth and the length limit (#1510)",
+            vec![hard("h", &deep_and_long)],
+            Setup::Links,
+        ),
         (
             "traversal name, over-long target",
             vec![sym("../x", &long_target)],

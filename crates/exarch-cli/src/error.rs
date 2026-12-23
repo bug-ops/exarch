@@ -29,6 +29,7 @@ use exarch_core::ConfigProblem;
 use exarch_core::ConfigSetting;
 use exarch_core::EncryptionRefusal;
 use exarch_core::ExtractionReport;
+use exarch_core::Malformation;
 use exarch_core::OccupiedBy;
 use exarch_core::PartialWrites;
 use exarch_core::PathOccupant;
@@ -1347,6 +1348,45 @@ fn security_violation(message: Message, archive: &Path, hint: String) -> Message
         .hint(Some(hint))
 }
 
+/// Whether `archive` is named like a volume of a split 7z (`name.7z.001`).
+fn is_split_7z_volume(archive: &Path) -> bool {
+    let numbered = archive.extension().is_some_and(|extension| {
+        !extension.is_empty() && extension.as_encoded_bytes().iter().all(u8::is_ascii_digit)
+    });
+    numbered
+        && archive
+            .file_stem()
+            .and_then(|stem| Path::new(stem).extension())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("7z"))
+}
+
+/// What follows the split-volume advice on Windows, where `cat` is a text
+/// cmdlet of PowerShell that does not keep the bytes of the volumes.
+const WINDOWS_JOIN_ADVICE: &str = if cfg!(windows) {
+    " On Windows do not use that cat command, which corrupts the file in PowerShell: run cmd /c \
+     copy /b name.7z.001+name.7z.002 name.7z instead, listing every volume in order."
+} else {
+    ""
+};
+
+/// The advice for a malformed archive.
+fn invalid_archive_hint(err: &ArchiveError, archive: &Path) -> Vec<Part> {
+    match err {
+        ArchiveError::InvalidArchive(Malformation::SevenZHeaderBeyondEnd { .. })
+            if is_split_7z_volume(archive) =>
+        {
+            vec![
+                Part::Lit(
+                    "This looks like the first volume of a split archive. Join the volumes in \
+                     order into one file (for example: cat name.7z.* > name.7z) and use that file.",
+                ),
+                Part::Lit(WINDOWS_JOIN_ADVICE),
+            ]
+        }
+        _ => vec![Part::Lit("The archive may be corrupted or malformed.")],
+    }
+}
+
 /// The message of each known `ArchiveError` variant; `None` for a variant
 /// added after this match was written, which
 /// `every_archive_error_has_a_dedicated_context` rejects.
@@ -1406,7 +1446,7 @@ fn dedicated_context(
             .lit("Invalid archive '")
             .path(archive)
             .lit("'")
-            .hint_lit("The archive may be corrupted or malformed."),
+            .hint_parts(invalid_archive_hint(err, archive)),
         ArchiveError::InvalidConfiguration { setting, problem } => message
             .text(format!("Cannot {} with these settings", op.name()))
             .hint(configuration_hint(*setting, problem)),
@@ -2579,6 +2619,28 @@ mod tests {
                 "{scope} took the wildcard arm"
             );
         }
+    }
+
+    #[test]
+    fn only_a_numbered_volume_of_a_7z_gets_the_split_hint() {
+        for (name, split) in [
+            ("t.7z.001", true),
+            ("dir/T.7Z.12", true),
+            ("t.7z", false),
+            ("t.zip.001", false),
+            ("t.7z.0a1", false),
+            ("7z.001", false),
+        ] {
+            assert_eq!(is_split_7z_volume(Path::new(name)), split, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_split_hint_names_a_byte_preserving_command_on_windows_only() {
+        let err = ArchiveError::from(Malformation::SevenZHeaderBeyondEnd { end: 40, len: 32 });
+        let hint = raw(&invalid_archive_hint(&err, Path::new("t.7z.001")));
+        assert!(hint.contains("first volume of a split archive"), "{hint}");
+        assert_eq!(hint.contains("copy /b"), cfg!(windows), "{hint}");
     }
 
     #[test]

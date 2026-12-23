@@ -72,10 +72,7 @@ fn count_value(setting: ConfigSetting, count: f64) -> std::result::Result<NonZer
 
 /// A byte limit as the JavaScript number it is held in, `None` when unbounded.
 fn bounded_bytes(limit: Limit<NonZeroU64>) -> Option<i64> {
-    match limit {
-        Limit::Bounded(bytes) => Some(saturating_i64(bytes.get())),
-        Limit::Unbounded => None,
-    }
+    limit.bound().map(|bytes| saturating_i64(bytes.get()))
 }
 
 /// A count as the JavaScript number it is held in, clamped to the largest
@@ -887,10 +884,10 @@ impl SecurityConfig {
     /// Maximum file count, or `null` when unbounded.
     #[napi(getter)]
     pub fn get_max_file_count(&self) -> Option<f64> {
-        match self.inner.max_file_count {
-            Limit::Bounded(count) => Some(exact_f64(count.get())),
-            Limit::Unbounded => None,
-        }
+        self.inner
+            .max_file_count
+            .bound()
+            .map(|count| exact_f64(count.get()))
     }
 
     /// Maximum path depth.
@@ -1526,10 +1523,7 @@ impl CreationConfig {
     /// Maximum file size in bytes, or `null` when unbounded.
     #[napi(getter)]
     pub fn get_max_file_size(&self) -> Option<i64> {
-        match self.inner.max_file_size {
-            Limit::Bounded(bound) => Some(saturating_i64(bound.get())),
-            Limit::Unbounded => None,
-        }
+        bounded_bytes(self.inner.max_file_size)
     }
 
     /// List of exclude patterns.
@@ -1565,10 +1559,10 @@ impl CreationConfig {
 
     /// Env-free core of `withMaxFileSize`; `None` removes the limit.
     fn try_set_max_file_size(&mut self, size: Option<f64>) -> std::result::Result<(), CoreError> {
-        self.inner.max_file_size = match size {
-            Some(bytes) => byte_limit(ConfigSetting::MaxFileSize, bytes)?,
-            None => Limit::Unbounded,
-        };
+        self.inner.max_file_size = size
+            .map(|bytes| byte_count(ConfigSetting::MaxFileSize, bytes))
+            .transpose()?
+            .into();
         Ok(())
     }
 

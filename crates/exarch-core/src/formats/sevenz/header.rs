@@ -13,6 +13,7 @@ use super::header_probe::EncryptedHeader;
 use super::header_probe::FetchFailure;
 use super::header_probe::HeaderEntries;
 use super::header_probe::Refusal;
+use super::header_probe::header_beyond_end;
 use super::header_probe::header_entries;
 use super::header_probe::prefetch_encoded_header;
 use super::header_probe::probe;
@@ -432,7 +433,11 @@ impl HeaderLimit {
     /// The limit of `config`: `max_decoder_memory`, and the header bytes its
     /// `max_file_count` entries may take.
     pub(crate) fn from_config(config: &crate::SecurityConfig) -> Self {
-        let files = u64::try_from(config.max_file_count.ceiling()).unwrap_or(u64::MAX);
+        let files = config
+            .max_file_count
+            .bound()
+            .and_then(|max| u64::try_from(max.get()).ok())
+            .unwrap_or(u64::MAX);
         Self {
             kdf_work: config.max_kdf_work,
             ..Self::from_limits(config.max_decoder_memory, files)
@@ -717,7 +722,8 @@ fn admit_encrypted_header(
 /// raised is I/O, never a verdict on the header. A memory-limit failure is the
 /// quota refusal, whether or not the header is encrypted. Any other failed
 /// parse of an encrypted header is a wrong password or corrupt data: 7z has no
-/// verifier.
+/// verifier. A header that ends past the source is reported with both lengths,
+/// unless the parse stopped before the start header checksum held.
 fn header_failure<R: Read + Seek>(
     error: &sevenz_rust2::Error,
     tap: &SourceTap,
@@ -742,6 +748,17 @@ fn header_failure<R: Read + Seek>(
     }
     if is_empty_sevenz_archive(error, source) {
         return Ok(SevenZHeader::empty(kdf_work));
+    }
+    let unverified = matches!(
+        error,
+        sevenz_rust2::Error::ChecksumVerificationFailed
+            | sevenz_rust2::Error::UnsupportedVersion { .. }
+    );
+    if !unverified && let Some((end, len)) = header_beyond_end(source) {
+        return Err(ArchiveError::from(Malformation::SevenZHeaderBeyondEnd {
+            end,
+            len,
+        }));
     }
     Err(ArchiveError::from(Malformation::SevenZHeaderUnreadable {
         detail: error.to_string().into(),
@@ -1374,6 +1391,27 @@ mod tests {
         assert!(archive.blocks.is_empty());
         assert_eq!(archive.pack_sizes().len(), 1);
         assert!(archive.stream_map.pack_stream_offsets().is_empty());
+    }
+
+    #[test]
+    fn a_header_past_the_end_is_reported_only_behind_a_verified_start_header() {
+        let open = |bytes: &[u8]| {
+            read_sevenz_header(&mut Cursor::new(bytes), HeaderLimit::UNLIMITED).unwrap_err()
+        };
+        let truncated = &SIMPLE[..SIMPLE.len() - 1];
+        assert_matches!(
+            open(truncated),
+            ArchiveError::InvalidArchive(Malformation::SevenZHeaderBeyondEnd { .. })
+        );
+        for (at, flip) in [(6, 1), (12, 1)] {
+            let mut bytes = truncated.to_vec();
+            bytes[at] ^= flip;
+            assert_matches!(
+                open(&bytes),
+                ArchiveError::InvalidArchive(Malformation::SevenZHeaderUnreadable { .. }),
+                "byte {at}"
+            );
+        }
     }
 
     #[test]

@@ -172,27 +172,19 @@ fn optional_bytes_limit(
     setting: ConfigSetting,
     value: Option<PyInteger>,
 ) -> PyResult<Limit<NonZeroU64>> {
-    value.map_or(Ok(Limit::Unbounded), |bytes| bytes_limit(setting, bytes))
+    Ok(value
+        .map(|bytes| bytes.positive(setting))
+        .transpose()?
+        .into())
 }
 
 fn count_limit(setting: ConfigSetting, value: PyInteger) -> PyResult<Limit<NonZeroUsize>> {
     value.positive_usize(setting).map(Limit::Bounded)
 }
 
-/// The bound of a byte limit, or `None` when it is unbounded.
-const fn bytes_bound(limit: Limit<NonZeroU64>) -> Option<u64> {
-    match limit {
-        Limit::Bounded(bound) => Some(bound.get()),
-        Limit::Unbounded => None,
-    }
-}
-
-/// The bound of a count limit, or `None` when it is unbounded.
-const fn count_bound(limit: Limit<NonZeroUsize>) -> Option<usize> {
-    match limit {
-        Limit::Bounded(bound) => Some(bound.get()),
-        Limit::Unbounded => None,
-    }
+/// An optional bound as `__repr__` shows it.
+fn repr_bound<T: std::fmt::Display>(bound: Option<T>) -> String {
+    bound.map_or_else(|| "None".to_owned(), |bound| bound.to_string())
 }
 
 fn parse_exclude_patterns(patterns: &[String]) -> PyResult<Vec<exarch_core::EntryPattern>> {
@@ -740,7 +732,7 @@ impl PySecurityConfig {
 
     #[getter]
     fn get_max_file_size(&self) -> Option<u64> {
-        bytes_bound(self.inner.max_file_size)
+        self.inner.max_file_size.bound().map(NonZeroU64::get)
     }
 
     #[setter]
@@ -751,7 +743,7 @@ impl PySecurityConfig {
 
     #[getter]
     fn get_max_total_size(&self) -> Option<u64> {
-        bytes_bound(self.inner.max_total_size)
+        self.inner.max_total_size.bound().map(NonZeroU64::get)
     }
 
     #[setter]
@@ -773,7 +765,7 @@ impl PySecurityConfig {
 
     #[getter]
     fn get_max_file_count(&self) -> Option<usize> {
-        count_bound(self.inner.max_file_count)
+        self.inner.max_file_count.bound().map(NonZeroUsize::get)
     }
 
     #[setter]
@@ -1119,10 +1111,10 @@ impl PySecurityConfig {
     fn __repr__(&self) -> String {
         format!(
             "SecurityConfig(max_file_size={}, max_total_size={}, max_compression_ratio={:.1}, max_file_count={}, max_path_depth={})",
-            self.inner.max_file_size.ceiling(),
-            self.inner.max_total_size.ceiling(),
+            repr_bound(self.inner.max_file_size.bound()),
+            repr_bound(self.inner.max_total_size.bound()),
             self.inner.max_compression_ratio.get(),
-            self.inner.max_file_count.ceiling(),
+            repr_bound(self.inner.max_file_count.bound()),
             self.inner.max_path_depth
         )
     }
@@ -1420,7 +1412,7 @@ impl PyCreationConfig {
 
     #[getter]
     fn get_max_file_size(&self) -> Option<u64> {
-        bytes_bound(self.inner.max_file_size)
+        self.inner.max_file_size.bound().map(NonZeroU64::get)
     }
 
     #[setter]
@@ -1749,9 +1741,7 @@ impl PyVerificationOptions {
         } else {
             "False"
         };
-        let budget = self
-            .get_decompression_budget()
-            .map_or_else(|| "None".to_owned(), |bytes| bytes.to_string());
+        let budget = repr_bound(self.get_decompression_budget());
         format!("VerificationOptions(integrity_check={check}, decompression_budget={budget})")
     }
 }
@@ -2349,6 +2339,18 @@ mod tests {
             repr.contains("max_file_size"),
             "repr should contain max_file_size"
         );
+    }
+
+    #[test]
+    fn repr_shows_an_unbounded_limit_as_none() {
+        let mut config = PySecurityConfig::new();
+        config.inner.max_file_size = Limit::Unbounded;
+        config.inner.max_total_size = Limit::Unbounded;
+        config.inner.max_file_count = Limit::Unbounded;
+        let repr = config.__repr__();
+        for field in ["max_file_size", "max_total_size", "max_file_count"] {
+            assert!(repr.contains(&format!("{field}=None")), "{repr}");
+        }
     }
 
     #[test]

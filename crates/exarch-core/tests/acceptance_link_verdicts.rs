@@ -11,6 +11,7 @@ mod link_views;
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
+use std::assert_matches;
 use std::path::Path;
 
 use exarch_core::ArchiveError;
@@ -23,6 +24,7 @@ use exarch_core::ExtractRequest;
 use exarch_core::ExtractionOptions;
 use exarch_core::IssueSeverity;
 use exarch_core::Limit;
+use exarch_core::Malformation;
 use exarch_core::SecurityConfig;
 use exarch_core::list_archive;
 use exarch_core::non_zero;
@@ -453,9 +455,9 @@ fn hardlink_to_a_case_variant_of_an_existing_directory_stays_a_directory_target(
             .extract(&archive, dir.path().join("out"))
             .expect_err("refused");
 
-        assert!(
-            matches!(link_views::cause(&error), ArchiveError::InvalidArchive(_))
-                && error.to_string().contains("hardlink target is a directory"),
+        assert_matches!(
+            link_views::cause(&error),
+            ArchiveError::InvalidArchive(Malformation::HardlinkTargetDirectory { .. }),
             "{policy:?}: {error}"
         );
     }

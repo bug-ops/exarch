@@ -211,7 +211,9 @@ describe('extractArchiveSync with ExtractionOptions', () => {
         (err) => {
           assert.strictEqual(err.code, 'OUTPUT_EXISTS');
           assert.strictEqual(path.basename(err.path), path.basename(outputDir));
-          assert.deepStrictEqual(err.conflicts, [{ path: 'hello.txt', occupant: 'file' }]);
+          assert.deepStrictEqual(err.conflicts, [
+            { path: 'hello.txt', occupant: 'file', role: 'landing' },
+          ]);
           return true;
         }
       );
@@ -270,7 +272,9 @@ describe('extractArchiveSync with ExtractionOptions', () => {
         () => extractArchiveSync(archivePath, outputDir, null, options),
         (err) => {
           assert.strictEqual(err.code, 'OUTPUT_EXISTS');
-          assert.deepStrictEqual(err.conflicts, [{ path: 'hello.txt', occupant: 'file' }]);
+          assert.deepStrictEqual(err.conflicts, [
+            { path: 'hello.txt', occupant: 'file', role: 'landing' },
+          ]);
           return true;
         }
       );

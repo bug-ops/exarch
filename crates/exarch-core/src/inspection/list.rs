@@ -1,8 +1,12 @@
 //! Archive listing implementation.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -373,18 +377,39 @@ fn finish_listing(
 /// The judgement runs with links allowed, so a bare listing and one that
 /// allows links agree with `verify` and extraction; a policy that forbids
 /// symlinks is refused first, as they do. An archive without such a target
-/// pays nothing.
+/// pays nothing, and one where no such component can be looked up pays only a
+/// scan of the names.
 fn refuse_looked_up_long_components(
     manifest: &ArchiveManifest,
     config: &SecurityConfig,
 ) -> Result<()> {
-    let has_long_component = |entry: &ArchiveEntry| match &entry.kind {
-        ManifestEntryKind::Symlink {
-            target: LinkTarget::Recorded(target),
-        } => PathModel::Host.check_name_lengths(target).is_err(),
-        _ => false,
-    };
+    fn long_target(entry: &ArchiveEntry) -> Option<&Path> {
+        match &entry.kind {
+            ManifestEntryKind::Symlink {
+                target: LinkTarget::Recorded(target),
+            } => PathModel::Host
+                .check_name_lengths(target)
+                .is_err()
+                .then_some(target),
+            _ => None,
+        }
+    }
+    let has_long_component = |entry: &ArchiveEntry| long_target(entry).is_some();
     if !manifest.entries().iter().any(has_long_component) {
+        return Ok(());
+    }
+    let created: HashSet<Cow<'_, OsStr>> = manifest
+        .entries()
+        .iter()
+        .flat_map(|entry| entry.path.components())
+        .map(|component| PathModel::Host.name_key(component.as_os_str()))
+        .collect();
+    if !manifest
+        .entries()
+        .iter()
+        .filter_map(long_target)
+        .any(|target| reaches_long_component(target, &created))
+    {
         return Ok(());
     }
     let judging = config
@@ -401,6 +426,22 @@ fn refuse_looked_up_long_components(
             _ => None,
         })
         .unwrap_or(Ok(()))
+}
+
+/// Whether resolving `target` can look up its first component past the host's
+/// name limit: every name before it has to be one the archive creates.
+fn reaches_long_component(target: &Path, created: &HashSet<Cow<'_, OsStr>>) -> bool {
+    target
+        .components()
+        .take_while(|component| {
+            PathModel::Host
+                .check_name_lengths(component.as_ref())
+                .is_ok()
+        })
+        .all(|component| match component {
+            Component::Normal(name) => created.contains(&PathModel::Host.name_key(name)),
+            _ => true,
+        })
 }
 
 /// What [`reserve_entry`] charged an entry to.
@@ -1401,17 +1442,19 @@ fn classify_link_target(
     config: &SecurityConfig,
     mode: ListMode,
 ) -> Result<LinkTarget> {
-    validate_link_target(&target, kind, mode)?;
-    match LinkTarget::classify(target, kind) {
+    let classified = LinkTarget::classify(target, kind);
+    match &classified {
         LinkTarget::Oversized { .. } if mode == ListMode::Strict => {
             match kind {
                 LinkKind::Symlink => require_symlinks_allowed(config)?,
                 LinkKind::Hardlink => require_hardlinks_allowed(config)?,
             }
-            Err(ArchiveError::Io(name_too_long()))
+            return Err(ArchiveError::Io(name_too_long()));
         }
-        classified => Ok(classified),
+        LinkTarget::Recorded(target) => validate_link_target(target, kind, mode)?,
+        _ => {}
     }
+    Ok(classified)
 }
 
 /// Returns `path`, or [`ArchiveError::PathTraversal`] when it holds a

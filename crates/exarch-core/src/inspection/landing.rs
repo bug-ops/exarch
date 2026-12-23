@@ -7,7 +7,6 @@
 //! module derives the landing from the same validation and projection that
 //! `verify` and the sink use.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -50,6 +49,7 @@ use crate::security::fs_view::PlaceError;
 use crate::security::fs_view::Placement;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
+use crate::security::hardlink::HardlinkPlan;
 use crate::security::hardlink::HardlinkTracker;
 use crate::security::hardlink::LinkNames;
 use crate::security::hardlink::LinkedTarget;
@@ -610,8 +610,8 @@ impl ArchiveManifest {
                     let link = check_link_target(entry, &unvetted, selection, config, &root, &tree);
                     match link {
                         Ok(Some(checked)) => {
-                            state.hardlinks.record(checked, unvetted.as_path());
-                            Judged::Deferred(unvetted.into_owned())
+                            let plan = state.hardlinks.record(checked, unvetted.as_path());
+                            Judged::Deferred(unvetted.into_owned(), plan)
                         }
                         Ok(None) => {
                             Judged::Done(vet(&unvetted, config, &root, &tree).and_then(|safe| {
@@ -633,8 +633,8 @@ impl ArchiveManifest {
             .map(|(entry, judged)| {
                 let judgement = match judged {
                     Judged::Done(judgement) => judgement,
-                    Judged::Deferred(unvetted) => {
-                        hardlink_prelude(entry, selection, config, &root, &tree, &state)
+                    Judged::Deferred(unvetted, plan) => {
+                        hardlink_prelude(entry, &plan, &root, &tree, &state)
                             .and_then(|()| vet(&unvetted, config, &root, &tree))
                             .and_then(|safe| {
                                 land(
@@ -741,7 +741,7 @@ fn unusable_target(kind: LinkKind, target: &LinkTarget) -> ArchiveError {
 /// whose placement waits for every other entry.
 enum Judged {
     Done(Result<Disposition>),
-    Deferred(Unvetted<'static, Resolved>),
+    Deferred(Unvetted<'static, Resolved>, HardlinkPlan),
 }
 
 /// The validation extraction does at an entry's own position before it vets
@@ -771,18 +771,6 @@ fn recorded_hardlink_target<'a>(
         return Err(unusable_target(LinkKind::Hardlink, target));
     };
     Ok(recorded)
-}
-
-/// The hardlink target extraction resolves for `entry`, after the policy and
-/// the selection's mapping.
-fn mapped_hardlink_target<'a>(
-    entry: &ArchiveEntry,
-    target: &'a LinkTarget,
-    selection: &EntrySelection,
-    config: &SecurityConfig,
-) -> Result<Cow<'a, Path>> {
-    let target = recorded_hardlink_target(target, config)?;
-    selection.mapped_link_target(&entry.path, target, config.allowed.absolute_paths)
 }
 
 /// Judges the target of a link entry before its landing is vetted, as
@@ -859,18 +847,14 @@ pub(crate) fn check_link_target(
 /// that its target is unambiguous and present.
 fn hardlink_prelude(
     entry: &ArchiveEntry,
-    selection: &EntrySelection,
-    config: &SecurityConfig,
+    plan: &HardlinkPlan,
     root: &VirtualRoot,
     tree: &VirtualTree,
     state: &JudgeRun,
 ) -> Result<()> {
-    let ManifestEntryKind::Hardlink { target } = &entry.kind else {
-        return Ok(());
-    };
-    let mapped = mapped_hardlink_target(entry, target, selection, config)?;
-    state.claims.require_unambiguous(&entry.path, &mapped)?;
-    require_target_present(&mapped, root, tree)
+    let target = plan.require_extracted()?.as_path();
+    state.claims.require_unambiguous(&entry.path, target)?;
+    require_target_present(target, root, tree)
 }
 
 /// Vets the parents of an unvetted landing against the virtual tree.

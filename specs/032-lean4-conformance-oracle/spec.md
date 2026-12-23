@@ -181,7 +181,9 @@ THE SYSTEM SHALL state, at L1, at most 3 requirements per source feature:
 
 Each statement SHALL have a witness showing its premise is satisfiable, or be declared unconditional.
 
-> [!note] Decision: 022 FR-020 deferred
+> [!note] Decision: 022 FR-020 deferred (settled by #1508 on 2026-12-23)
+> 022 FR-020 now states the hardlink second pass, which matches the model and the CLI. FR-020 stays untagged and untraced. The text below records the earlier state.
+>
 > `specs/022-extract-entry-selection` FR-020 ("under `Skip` the first entry wins") contradicts the model and the CLI for a hardlink that precedes a file on the same landing (hardlinks are placed in the second pass, so `[file t, hardlink x->t, file x]` ends with `x` holding the file and one duplicate). Under FR-005 the model adopts no reading until the spec or the code is decided, so FR-020 is neither tagged `Formal` nor traced. It stays exercised at L0 through FR-004. It is tagged again once that contradiction is decided; the statement count then rises to 4.
 
 **Priority**: should
@@ -307,7 +309,7 @@ Facts recorded from the implementing branch; requirement text above is unchanged
 Facts recorded from the implementing branch (#1494); requirement text above is unchanged.
 
 - Three L1 statements are traced in `formal/trace.yaml` (`023/FR-013`, `023/FR-021`, `030/FR-002`), with `sorry` proof stubs. The maintainer approved all three for the final digest (`formal/events/` holds the `formal_candidates_marked`, `formal_statements_proposed` and `statements_approved` events). The gate runs in `.github/workflows/formal.yml` and switches to strict mode by itself once an approval event exists.
-- 022 FR-020 is not traced: its contradiction with the model and the CLI is open (see FR-011), tracked as a follow-up issue.
+- 022 FR-020 is not traced; its contradiction with the model and the CLI was settled by #1508 (spec text changed, see FR-011).
 - Step 5 (T012) is open: making `Lean oracle` a required check is a repository settings action.
 
 **Approved deviations**

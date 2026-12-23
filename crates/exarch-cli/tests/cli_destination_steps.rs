@@ -152,7 +152,7 @@ fn test_extract_file_over_an_existing_symlink_is_an_occupied_refusal_without_for
     assert_eq!(json["error"]["kind"], "OutputExists", "{json}");
     assert_eq!(
         json["error"]["conflicts"],
-        serde_json::json!([{"path": "x", "occupant": "symlink"}]),
+        serde_json::json!([{"path": "x", "occupant": "symlink", "role": "landing"}]),
         "{json}"
     );
     assert_eq!(json["error"]["by"], "existing", "{json}");

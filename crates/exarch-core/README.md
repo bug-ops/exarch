@@ -158,7 +158,7 @@ let report = CreateRequest::new(&config).create(
 
 The output is staged in a temporary file in its directory (which must be writable), is never archived into itself, and must be absent, a regular file or a symlink to one.
 
-`create_archive` names a TAR archive only by a `tar.*` form or a short alias (`.tgz`, `.tbz2`, `.txz`, `.tzst`). A bare codec name (`.gz`, `.bz2`, `.xz`, `.zst`) is refused with `UnknownFormat` before anything is written. Sources are walked with `walkdir` 3 through parent descriptors on Unix; a source tree deeper than the process descriptor limit fails closed.
+`create_archive` names a TAR archive only by a `tar.*` form or a short alias (`.tgz`, `.tbz2`, `.txz`, `.tzst`). A bare codec name (`.gz`, `.bz2`, `.xz`, `.zst`) is refused with `UnknownFormat` before anything is written. Sources are walked with `walkdir` 3 through parent descriptors on Unix. There the walk keeps at most 64 directory descriptors open, so a source tree can be deeper than the process descriptor limit; with `follow_symlinks` a level can use two, a very low `ulimit -n` can still fail, and a tree nested past the host path limit can fail.
 
 ### CreationConfig Options
 

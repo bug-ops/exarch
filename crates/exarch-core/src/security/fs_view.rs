@@ -243,6 +243,23 @@ impl PathModel {
         }
     }
 
+    /// `name` as this model compares it: names with one key are one file name
+    /// there.
+    pub(crate) fn name_key(self, name: &OsStr) -> Cow<'_, OsStr> {
+        match self {
+            Self::Host => fold(name),
+            Self::Portable => portable_fold(name),
+        }
+    }
+
+    /// Whether [`Self::name_key`] can merge two different names.
+    pub(crate) const fn folds_names(self) -> bool {
+        match self {
+            Self::Host => cfg!(any(target_os = "macos", target_os = "windows")),
+            Self::Portable => true,
+        }
+    }
+
     /// Rejects entry names this model refuses with `ENAMETOOLONG`.
     ///
     /// # Errors
@@ -438,6 +455,27 @@ pub(crate) enum Containment {
     Escapes,
 }
 
+/// Where a followed link ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Followed {
+    /// Inside the root, at this canonical path.
+    Within(PathBuf),
+    /// At this path, reached past a `..` over a name that is not a directory:
+    /// only its depth is meaningful.
+    Absent(PathBuf),
+    /// Outside the root, or not provably inside it.
+    Escapes,
+}
+
+impl From<Containment> for Followed {
+    fn from(end: Containment) -> Self {
+        match end {
+            Containment::Within(path) => Self::Within(path),
+            Containment::Escapes => Self::Escapes,
+        }
+    }
+}
+
 /// What the target of a link is relative to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LinkBase {
@@ -484,7 +522,8 @@ pub(crate) trait FsView {
     ///
     /// A view that does not resolve by handle may answer with the lexical
     /// location when the link leads to a name that does not exist yet: nothing
-    /// can be there, so the rest of the target is followed lexically.
+    /// can be there, so the rest of the target is followed lexically. Past a
+    /// `..` over such a name the answer is [`Followed::Absent`].
     ///
     /// # Errors
     ///
@@ -494,8 +533,8 @@ pub(crate) trait FsView {
         path: &Path,
         _start: &Path,
         root: &Self::Root,
-    ) -> io::Result<Containment> {
-        self.canonicalize(path, root)
+    ) -> io::Result<Followed> {
+        self.canonicalize(path, root).map(Followed::from)
     }
 
     /// Refuses an entry that is not written (left out by the selection or the
@@ -1305,6 +1344,26 @@ enum Resolved {
     Outside,
 }
 
+/// Where [`VirtualTree::walk`] ended.
+struct Walked {
+    end: Resolved,
+    /// The names below the resolved directory that the tree does not hold,
+    /// which only [`AbsentName::Track`] yields.
+    tail: PathBuf,
+    /// A `..` left a name the walk could not look up.
+    lost: bool,
+}
+
+impl Walked {
+    const fn outside() -> Self {
+        Self {
+            end: Resolved::Outside,
+            tail: PathBuf::new(),
+            lost: false,
+        }
+    }
+}
+
 /// Where an insert put its node.
 struct Landed {
     parent: NodeId,
@@ -1883,7 +1942,7 @@ impl VirtualTree {
     }
 
     fn resolve(&self, path: &Path) -> io::Result<Resolved> {
-        self.walk(path, AbsentName::Fail).map(|(end, _)| end)
+        self.walk(path, AbsentName::Fail).map(|walked| walked.end)
     }
 
     fn containment(&self, end: Resolved) -> io::Result<Containment> {
@@ -1896,18 +1955,17 @@ impl VirtualTree {
         }
     }
 
-    /// Resolves `path` through the tree's links. The second value holds the
-    /// names below the resolved directory that the tree does not hold, which
-    /// only [`AbsentName::Track`] yields.
-    fn walk(&self, path: &Path, absent: AbsentName<'_>) -> io::Result<(Resolved, PathBuf)> {
+    /// Resolves `path` through the tree's links.
+    fn walk(&self, path: &Path, absent: AbsentName<'_>) -> io::Result<Walked> {
         let Ok(rel) = path.strip_prefix(&self.root) else {
-            return Ok((Resolved::Outside, PathBuf::new()));
+            return Ok(Walked::outside());
         };
         let mut pending: VecDeque<Component<'_>> = rel.components().collect();
         let mut stack = vec![NodeId::ROOT];
         let mut current = PathBuf::new();
         let mut tail = PathBuf::new();
         let mut hops = 0usize;
+        let mut lost = false;
 
         while let Some(component) = pending.pop_front() {
             match component {
@@ -1919,14 +1977,14 @@ impl VirtualTree {
                     if let AbsentName::Track { start } = absent
                         && !start.starts_with(joined(&current, &tail))
                     {
-                        return Ok((Resolved::Outside, PathBuf::new()));
+                        lost = true;
                     }
                     tail.pop();
                 }
-                Component::Normal(name) if !tail.is_empty() => tail.push(name),
+                Component::Normal(name) if lost || !tail.is_empty() => tail.push(name),
                 Component::ParentDir => {
                     if stack.len() == 1 {
-                        return Ok((Resolved::Outside, PathBuf::new()));
+                        return Ok(Walked::outside());
                     }
                     stack.pop();
                     current.pop();
@@ -1971,7 +2029,7 @@ impl VirtualTree {
                             if target.has_root()
                                 || target.components().next().is_some_and(is_prefix)
                             {
-                                return Ok((Resolved::Outside, PathBuf::new()));
+                                return Ok(Walked::outside());
                             }
                             for part in target.components().rev() {
                                 pending.push_front(part);
@@ -1979,16 +2037,14 @@ impl VirtualTree {
                         }
                     }
                 }
-                Component::RootDir | Component::Prefix(_) => {
-                    return Ok((Resolved::Outside, PathBuf::new()));
-                }
+                Component::RootDir | Component::Prefix(_) => return Ok(Walked::outside()),
             }
         }
         let end = Resolved::Inside {
             rel: current,
             id: stack.last().copied().unwrap_or(NodeId::ROOT),
         };
-        Ok((end, tail))
+        Ok(Walked { end, tail, lost })
     }
 }
 
@@ -2090,15 +2146,19 @@ impl FsView for VirtualTree {
         path: &Path,
         start: &Path,
         _: &VirtualRoot,
-    ) -> io::Result<Containment> {
+    ) -> io::Result<Followed> {
         let start = start
             .strip_prefix(&self.root)
             .unwrap_or_else(|_| Path::new(""));
-        match self.walk(path, AbsentName::Track { start })? {
-            (Resolved::Inside { rel, .. }, tail) if !tail.is_empty() => {
-                Ok(Containment::Within(joined(&self.root.join(rel), &tail)))
+        let Walked { end, tail, lost } = self.walk(path, AbsentName::Track { start })?;
+        match end {
+            Resolved::Inside { rel, .. } if lost => {
+                Ok(Followed::Absent(joined(&self.root.join(rel), &tail)))
             }
-            (end, _) => self.containment(end),
+            Resolved::Inside { rel, .. } if !tail.is_empty() => {
+                Ok(Followed::Within(joined(&self.root.join(rel), &tail)))
+            }
+            end => self.containment(end).map(Followed::from),
         }
     }
 }

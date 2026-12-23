@@ -826,10 +826,10 @@ pub(super) fn open_with<R: Read + Seek>(
 /// The per-archive allowance for checking entries again, for a `quota` of
 /// total output.
 pub(super) const fn recheck_allowance_for(quota: Limit<NonZeroU64>) -> u64 {
-    if quota.ceiling() > CENSUS_DECODE_BUDGET {
-        quota.ceiling()
-    } else {
-        CENSUS_DECODE_BUDGET
+    match quota {
+        Limit::Bounded(bound) if bound.get() > CENSUS_DECODE_BUDGET => bound.get(),
+        Limit::Bounded(_) => CENSUS_DECODE_BUDGET,
+        Limit::Unbounded => u64::MAX,
     }
 }
 

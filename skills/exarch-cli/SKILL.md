@@ -153,6 +153,6 @@ Read only the file that matches the situation:
 | [references/create.md](references/create.md) | Building archives: exclude grammar, symlink handling, refused outputs, ZIP ratio warning. |
 | [references/list.md](references/list.md) | Parsing `list` output, `disposition`, `link_target`. |
 | [references/verify.md](references/verify.md) | Interpreting verify issues, integrity results, or verify/extract disagreement. |
-| [references/formats.md](references/formats.md) | A TAR, ZIP, or 7z archive is refused as ambiguous, hidden, or unsupported. |
+| [references/formats.md](references/formats.md) | A TAR, ZIP, or 7z archive is refused as ambiguous, hidden, unsupported, or split. |
 | [references/json-output.md](references/json-output.md) | Writing a script against `--json` output or error classification. |
 | [references/security-model.md](references/security-model.md) | A quota, decoder-memory, 7z header, or Windows-name refusal needs explaining. |

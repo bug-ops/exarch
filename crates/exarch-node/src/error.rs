@@ -27,8 +27,9 @@
 //!   (or a left-behind output reservation) left on disk, redacted like paths.
 //! - `conflicts`, `by`: the entries that stopped a `'refuse'` extraction, or an
 //!   `'overwrite'` extraction that met a directory occupant or a hardlink over
-//!   a file, each as `{ path, occupant? }` with the kind of occupant, and who
-//!   made the occupant (`'existing'` or `'archive'`). `by` is also set on an
+//!   a file, each as `{ path, occupant?, role }` with the kind of occupant and
+//!   whether `path` is the entry's landing or a parent of it, and who made the
+//!   occupant (`'existing'` or `'archive'`). `by` is also set on an
 //!   `EXISTING_SYMLINK` security violation that refused to replace a symlink.
 //! - `protectedPath`, `collision`, `unmatchedPatterns`: the typed reason of the
 //!   matching `INVALID_CONFIGURATION`.
@@ -1181,6 +1182,11 @@ pub struct OccupiedPath {
     /// plain string.
     #[napi(ts_type = "'file' | 'directory' | 'symlink' | (string & {})")]
     pub occupant: Option<String>,
+    /// `'landing'` when `path` is where the refused entry lands, `'parent'`
+    /// when a non-directory above that place blocked the entry. A core value
+    /// this binding does not know reads as a plain string.
+    #[napi(ts_type = "'landing' | 'parent' | (string & {})")]
+    pub role: String,
 }
 
 impl From<FfiOccupiedPath> for OccupiedPath {
@@ -1188,6 +1194,7 @@ impl From<FfiOccupiedPath> for OccupiedPath {
         Self {
             path: conflict.path,
             occupant: conflict.occupant.map(|kind| kind.as_str().to_owned()),
+            role: conflict.role.as_str().to_owned(),
         }
     }
 }
@@ -2707,10 +2714,12 @@ mod tests {
                 OccupiedPath {
                     path: "a.txt".to_owned(),
                     occupant: Some("file".to_owned()),
+                    role: "landing".to_owned(),
                 },
                 OccupiedPath {
                     path: "d/b.txt".to_owned(),
                     occupant: Some("directory".to_owned()),
+                    role: "landing".to_owned(),
                 },
             ]
         );
@@ -2824,6 +2833,7 @@ mod tests {
             vec![OccupiedPath {
                 path: "a.txt".to_owned(),
                 occupant: Some("file".to_owned()),
+                role: "landing".to_owned(),
             }]
         );
     }
@@ -2840,6 +2850,7 @@ mod tests {
             vec![OccupiedPath {
                 path: "gone".to_owned(),
                 occupant: None,
+                role: "landing".to_owned(),
             }]
         );
     }
@@ -2911,6 +2922,19 @@ mod tests {
         assert!(
             INDEX_DTS.lines().any(|l| l == line),
             "index.d.ts out of sync with PathOccupant::NAMES, expected:\n{line}"
+        );
+    }
+
+    #[test]
+    fn test_role_union_is_the_core_names() {
+        let union: Vec<String> = exarch_core::ConflictRole::NAMES
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect();
+        let line = format!("  role: {} | (string & {{}})", union.join(" | "));
+        assert!(
+            INDEX_DTS.lines().any(|l| l == line),
+            "index.d.ts out of sync with ConflictRole::NAMES, expected:\n{line}"
         );
     }
 

@@ -1,6 +1,6 @@
 //! `extract --json` reports an occupied-path refusal with the kind of each
 //! occupant and the maker of the refusing path: `error.conflicts` is a list of
-//! `{path, occupant}` objects and `error.by` names who made the occupant
+//! `{path, occupant, role}` objects and `error.by` names who made the occupant
 //! (#1180, #1183).
 
 #![expect(clippy::disallowed_methods, reason = "integration test fixture setup")]
@@ -27,8 +27,8 @@ fn test_extract_conflicts_are_objects_with_the_occupant_kind_and_the_maker() {
     assert_eq!(
         json["error"]["conflicts"],
         serde_json::json!([
-            {"path": "blocked", "occupant": "directory"},
-            {"path": "plain", "occupant": "file"},
+            {"path": "blocked", "occupant": "directory", "role": "landing"},
+            {"path": "plain", "occupant": "file", "role": "landing"},
         ]),
         "{json}"
     );
@@ -50,7 +50,7 @@ fn test_extract_directory_over_a_file_is_an_occupied_refusal_naming_the_file() {
         assert_eq!(json["error"]["kind"], "OutputExists", "{flags:?}: {json}");
         assert_eq!(
             json["error"]["conflicts"],
-            serde_json::json!([{"path": "d", "occupant": "file"}]),
+            serde_json::json!([{"path": "d", "occupant": "file", "role": "landing"}]),
             "{flags:?}: {json}"
         );
         assert_eq!(json["error"]["by"], "existing", "{flags:?}: {json}");
@@ -70,7 +70,7 @@ fn test_extract_directory_over_a_file_of_the_run_names_the_archive_as_the_maker(
     assert_eq!(json["error"]["kind"], "OutputExists", "{json}");
     assert_eq!(
         json["error"]["conflicts"],
-        serde_json::json!([{"path": "f", "occupant": "file"}]),
+        serde_json::json!([{"path": "f", "occupant": "file", "role": "landing"}]),
         "{json}"
     );
     assert_eq!(json["error"]["by"], "archive", "{json}");

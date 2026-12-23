@@ -161,6 +161,21 @@ fn parse_next_header(start: &[u8; SIGNATURE_HEADER_LEN]) -> NextHeader {
     }
 }
 
+/// The end of the next header of `source` and the length of `source`, when the
+/// header does not fit in it.
+///
+/// The offsets are only meaningful after sevenz-rust2 has verified the start
+/// header checksum.
+pub(super) fn header_beyond_end<R: Read + Seek>(source: &mut R) -> Option<(u64, u64)> {
+    let len = source.seek(SeekFrom::End(0)).ok()?;
+    source.seek(SeekFrom::Start(0)).ok()?;
+    let NextHeader::At { at, size } = next_header(source).ok()? else {
+        return None;
+    };
+    let end = at.checked_add(size)?;
+    (end > len).then_some((end, len))
+}
+
 /// What an AES layer adds to the data it encrypts: one block of padding.
 const AES_PADDING: u64 = 16;
 
@@ -911,6 +926,18 @@ mod tests {
         bytes[start_header::NEXT_OFFSET..start_header::NEXT_SIZE]
             .copy_from_slice(&(1u64 << 40).to_le_bytes());
         assert_eq!(probed(&bytes), DeclaredHeader::Unrecognized);
+    }
+
+    #[test]
+    fn only_a_header_that_does_not_fit_the_source_is_beyond_its_end() {
+        let beyond = |bytes: &[u8]| header_beyond_end(&mut Cursor::new(bytes));
+        assert_eq!(beyond(SIMPLE), None);
+        assert_eq!(beyond(EMPTY), None);
+        let len = SIMPLE.len() as u64;
+        assert_eq!(beyond(&SIMPLE[..SIMPLE.len() - 1]), Some((len, len - 1)));
+        assert_eq!(beyond(&SIMPLE[..20]), None);
+        assert_eq!(beyond(&signature(u64::MAX - 32, 1)), None);
+        assert_eq!(beyond(&signature(8, 2)), Some((42, 32)));
     }
 
     #[test]

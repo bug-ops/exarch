@@ -65,7 +65,11 @@ describe('entry over an escaping existing symlink', () => {
   function assertFileOverLink(err, policy, rel, label) {
     if (policy === 'refuse') {
       assert.strictEqual(err.code, 'OUTPUT_EXISTS', label);
-      assert.deepStrictEqual(err.conflicts, [{ path: rel, occupant: 'symlink' }], label);
+      assert.deepStrictEqual(
+        err.conflicts,
+        [{ path: rel, occupant: 'symlink', role: 'landing' }],
+        label
+      );
       assert.strictEqual(err.by, 'existing', label);
       assert.deepStrictEqual(fs.readdirSync(outside), [], label);
     } else {

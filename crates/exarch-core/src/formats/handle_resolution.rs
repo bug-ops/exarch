@@ -23,6 +23,9 @@
 //! refused:
 //!
 //! - a `..` above the root is an escape;
+//! - a `..` that leaves a missing name or a file, off the link's own parent
+//!   chain, is unresolvable, unless the rest of the target climbs above the
+//!   root;
 //! - an absolute target is mapped only through the destination's canonical root
 //!   or, on Unix, the root as the caller wrote it (`/var/x` for
 //!   `/private/var/x`); any other spelling of the same place (a bind mount, a
@@ -277,6 +280,10 @@ pub(crate) struct LinkCursor<'r> {
     active_links: usize,
     pending: VecDeque<Step>,
     existence: Existence,
+    /// Set when a `..` left a name that is neither a directory nor on the
+    /// link's own parent chain. From then on nothing is looked up, only the
+    /// depth is followed, to tell an escape from an unresolvable target.
+    lost: bool,
 }
 
 impl<'r> LinkCursor<'r> {
@@ -339,6 +346,7 @@ impl<'r> LinkCursor<'r> {
             active_links: 0,
             pending: VecDeque::new(),
             existence,
+            lost: false,
         }
     }
 
@@ -388,6 +396,9 @@ impl<'r> LinkCursor<'r> {
         cursor.enter_start(start)?;
         cursor.queue(target)?;
         cursor.run()?;
+        if cursor.lost {
+            return Err(Refusal::Unresolvable);
+        }
         Ok((cursor.lexical_position(), cursor.peak_held))
     }
 
@@ -574,7 +585,7 @@ impl<'r> LinkCursor<'r> {
 
     /// Moves into `name`, following it when it is itself a symlink.
     fn enter(&mut self, name: &OsString) -> Resolution<()> {
-        if !self.tail.is_empty() {
+        if self.lost || !self.tail.is_empty() {
             self.tail.push(name.clone());
             return Ok(());
         }
@@ -644,7 +655,7 @@ impl<'r> LinkCursor<'r> {
                 return Err(Refusal::Unresolvable);
             };
             if !start.starts_with(self.lexical_position()) {
-                return Err(Refusal::Escape);
+                self.lost = true;
             }
             self.tail.pop();
             return Ok(());
@@ -859,13 +870,17 @@ mod tests {
         let tree = fixture(&[], &["f"], &[("dangling", "missing")]);
         assert_eq!(resolve(&tree, "l", "f/x").unwrap(), Path::new("f/x"));
         assert_eq!(resolve(&tree, "l", "new/x").unwrap(), Path::new("new/x"));
-        assert_matches!(resolve(&tree, "l", "new/../x"), Err(Refusal::Escape));
-        assert_matches!(resolve(&tree, "l", "f/.."), Err(Refusal::Escape));
+        assert_matches!(resolve(&tree, "l", "new/../x"), Err(Refusal::Unresolvable));
+        assert_matches!(resolve(&tree, "l", "f/.."), Err(Refusal::Unresolvable));
+        assert_matches!(resolve(&tree, "l", "new/../../x"), Err(Refusal::Escape));
         assert_eq!(
             resolve(&tree, "l", "dangling/x").unwrap(),
             Path::new("missing/x")
         );
-        assert_matches!(resolve(&tree, "l", "dangling/.."), Err(Refusal::Escape));
+        assert_matches!(
+            resolve(&tree, "l", "dangling/.."),
+            Err(Refusal::Unresolvable)
+        );
     }
 
     #[test]

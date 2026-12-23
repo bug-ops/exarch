@@ -177,7 +177,7 @@ exarch extract --atomic --force archive.tar.gz /var/www/current
 
 ### Occupied Destinations
 
-An entry that would land on something already in the destination is refused with a typed error in every format and on every platform, and the message names the kind of occupant. By default the error is `OutputExists` and lists every conflict. With `--force`, a file or link over an existing symlink is refused as `SECURITY_VIOLATION` / `EXISTING_SYMLINK` ("refusing to replace the existing symlink at <entry>"), because a symlink is never replaced in place; a file over a directory, a directory over a file and an entry below a file stay `OutputExists`. With `--json`, `error.conflicts` is an array of `{path, occupant}` objects and an error about a symlink carries `error.by`, telling who made it.
+An entry that would land on something already in the destination is refused with a typed error in every format and on every platform, and the message names the kind of occupant. By default the error is `OutputExists` and lists every conflict. With `--force`, a file or link over an existing symlink is refused as `SECURITY_VIOLATION` / `EXISTING_SYMLINK` ("refusing to replace the existing symlink at <entry>"), because a symlink is never replaced in place; a file over a directory, a directory over a file and an entry below a file stay `OutputExists`. With `--json`, `error.conflicts` is an array of `{path, occupant, role}` objects (`role` is `landing` or `parent`) and an error about a symlink carries `error.by`, telling who made it.
 
 An archive path that is not a regular file (a FIFO, a pipe, a directory, a device) is refused at once with `SourceNotAccessible` instead of blocking.
 

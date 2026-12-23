@@ -105,8 +105,8 @@ impl<T> From<T> for Limit<T> {
 
 impl<T> From<Option<T>> for Limit<T> {
     /// `None` is [`Limit::Unbounded`]; the inverse of [`Limit::bound`].
-    fn from(_bound: Option<T>) -> Self {
-        todo!()
+    fn from(bound: Option<T>) -> Self {
+        bound.map_or(Self::Unbounded, Self::Bounded)
     }
 }
 
@@ -127,9 +127,10 @@ impl<T: Copy> Limit<T> {
     /// ```
     #[must_use]
     pub const fn bound(self) -> Option<T> {
-        // Stub, not `todo!()`: a panic would fail const evaluation at build
-        // time.
-        None
+        match self {
+            Self::Bounded(bound) => Some(bound),
+            Self::Unbounded => None,
+        }
     }
 }
 
@@ -143,7 +144,8 @@ impl Limit<NonZeroU64> {
         }
     }
 
-    /// The bound as a number, `u64::MAX` when unbounded, for reporting.
+    /// The bound as a number, `u64::MAX` when unbounded, for the `max` field of
+    /// an error; compare with [`Self::admits`] or [`Self::bound`] instead.
     #[must_use]
     pub const fn ceiling(self) -> u64 {
         match self {
@@ -173,7 +175,8 @@ impl Limit<NonZeroUsize> {
         }
     }
 
-    /// The bound as a number, `usize::MAX` when unbounded, for reporting.
+    /// The bound as a number, `usize::MAX` when unbounded, for the `max` field
+    /// of an error; compare with [`Self::admits`] or [`Self::bound`] instead.
     #[must_use]
     pub const fn ceiling(self) -> usize {
         match self {

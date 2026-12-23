@@ -1912,6 +1912,11 @@ mod tests {
                 exarch_core::OccupiedBy::as_str,
             ),
             literal_line(
+                "_ConflictRole",
+                exarch_core::ConflictRole::ALL,
+                exarch_core::ConflictRole::as_str,
+            ),
+            literal_line(
                 "_PathOccupant",
                 exarch_core::PathOccupant::ALL,
                 exarch_core::PathOccupant::as_str,

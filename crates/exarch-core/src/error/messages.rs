@@ -707,9 +707,7 @@ impl From<OccupancyDetail<'_>> for FfiDetail {
                     .map(|conflict| FfiOccupiedPath {
                         path: format_entry_path_for_error(&conflict.path),
                         occupant: conflict.occupant,
-                        // Stub: the implementation step carries `conflict.role`
-                        // over.
-                        role: ConflictRole::Landing,
+                        role: conflict.role,
                     })
                     .collect(),
                 by,

@@ -41,7 +41,7 @@ describe('typed occupant refusal', () => {
     const options = new ExtractionOptions().withExistingFiles('overwrite');
     const err = extractFailure([{ name: 'd', data: Buffer.from('x') }], null, options);
     assert.strictEqual(err.code, 'OUTPUT_EXISTS');
-    assert.deepStrictEqual(err.conflicts, [{ path: 'd', occupant: 'directory' }]);
+    assert.deepStrictEqual(err.conflicts, [{ path: 'd', occupant: 'directory', role: 'landing' }]);
     assert.strictEqual(err.by, 'existing');
   });
 
@@ -51,7 +51,11 @@ describe('typed occupant refusal', () => {
       const options = new ExtractionOptions().withExistingFiles(policy);
       const err = extractFailure([{ name: 'f/', type: '5' }], null, options);
       assert.strictEqual(err.code, 'OUTPUT_EXISTS', policy);
-      assert.deepStrictEqual(err.conflicts, [{ path: 'f', occupant: 'file' }], policy);
+      assert.deepStrictEqual(
+        err.conflicts,
+        [{ path: 'f', occupant: 'file', role: 'landing' }],
+        policy
+      );
     }
   });
 

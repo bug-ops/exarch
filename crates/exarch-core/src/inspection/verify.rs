@@ -1,6 +1,5 @@
 //! Archive verification implementation.
 
-use std::borrow::Cow;
 use std::path::Path;
 
 use crate::ArchiveError;
@@ -34,6 +33,7 @@ use crate::inspection::list::list_detected;
 use crate::inspection::manifest::ArchiveEntry;
 use crate::inspection::manifest::ArchiveManifest;
 use crate::inspection::manifest::LinkTarget;
+use crate::inspection::manifest::LongNameRefusal;
 use crate::inspection::manifest::ManifestEntryKind;
 use crate::inspection::manifest::OversizedEntry;
 use crate::inspection::report::ArchiveStructure;
@@ -62,6 +62,7 @@ use crate::security::fs_view::PlaceError;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
 use crate::security::fs_view::name_too_long;
+use crate::security::hardlink::HardlinkPlan;
 use crate::security::hardlink::HardlinkTracker;
 use crate::security::permissions::sanitize_permissions;
 use crate::security::quota::QuotaTracker;
@@ -329,7 +330,7 @@ struct EntryOutcome {
     issues: Vec<VerificationIssue>,
     /// A hardlink whose parents are vetted in phase two, after its target is
     /// known to exist.
-    pending_hardlink: Option<Unvetted<'static, Resolved>>,
+    pending_hardlink: Option<(Unvetted<'static, Resolved>, HardlinkPlan)>,
     /// The selection leaves the entry out, so nothing of it lands.
     left_out: bool,
 }
@@ -368,17 +369,6 @@ impl Routing<'_> {
                 .map_err(ArchiveError::Io)?;
         }
         Ok(routed)
-    }
-
-    /// The hardlink target to validate, mapped like an entry name.
-    fn link_target<'t>(
-        &self,
-        entry: &ArchiveEntry,
-        target: &'t Path,
-        config: &SecurityConfig,
-    ) -> Result<Cow<'t, Path>> {
-        self.selection
-            .mapped_link_target(&entry.path, target, config.allowed.absolute_paths)
     }
 }
 
@@ -483,16 +473,13 @@ fn verify_entry(
         let vetted = check_link_target(entry, &unvetted, routing.selection, config, dest, tree)
             .and_then(|checked| {
                 checked.map_or_else(
-                    || unvetted.vet_in(dest, config, &ctx, tree).map(Some),
-                    |checked| {
-                        hardlink_tracker.record(checked, unvetted.as_path());
-                        Ok(None)
-                    },
+                    || unvetted.vet_in(dest, config, &ctx, tree).map(Ok),
+                    |checked| Ok(Err(hardlink_tracker.record(checked, unvetted.as_path()))),
                 )
             });
         match vetted {
-            Ok(Some(safe_path)) => vetted_link = Some(safe_path),
-            Ok(None) => pending_hardlink = Some(unvetted.into_owned()),
+            Ok(Ok(safe_path)) => vetted_link = Some(safe_path),
+            Ok(Err(plan)) => pending_hardlink = Some((unvetted.into_owned(), plan)),
             Err(e) => issues.push(VerificationIssue::from_error(&e, Some(entry.path.clone()))),
         }
     }
@@ -546,20 +533,12 @@ fn oversized_entry_issues(oversized: &[OversizedEntry]) -> Vec<VerificationIssue
         .iter()
         .take(OVERSIZED_ISSUE_CAP)
         .map(|entry| {
-            entry.refusal.map_or_else(
-                || {
-                    name_too_long_issue(format!(
-                        "entry {} has a path of {} bytes",
-                        entry.index, entry.bytes
-                    ))
-                },
-                |refusal| {
-                    VerificationIssue::from_error(
-                        &refusal.into_error(Path::new("entry with an over-long name")),
-                        None,
-                    )
-                },
-            )
+            // The index and length stand in for the name, which is not kept.
+            let detail = format!("entry {} has a path of {} bytes", entry.index, entry.bytes);
+            match entry.refusal {
+                None => name_too_long_issue(detail),
+                Some(refusal) => refused_entry_issue(refusal, &detail),
+            }
         })
         .collect();
     let omitted = oversized.len().saturating_sub(OVERSIZED_ISSUE_CAP);
@@ -569,6 +548,34 @@ fn oversized_entry_issues(oversized: &[OversizedEntry]) -> Vec<VerificationIssue
         )));
     }
     issues
+}
+
+/// The issue of an over-long entry extraction refuses for another reason,
+/// naming it by `detail`.
+fn refused_entry_issue(refusal: LongNameRefusal, detail: &str) -> VerificationIssue {
+    let error = refusal.into_error(Path::new(detail));
+    let issue = VerificationIssue::from_error(&error, None);
+    // Only the flatten refusal carries a name, so it already holds `detail`.
+    match (refusal, issue.finding()) {
+        (
+            LongNameRefusal::MissingTarget(_),
+            Finding::Refusal {
+                category,
+                kind,
+                message,
+                mode,
+            },
+        ) => VerificationIssue::new(
+            issue.severity(),
+            Finding::Refusal {
+                category: *category,
+                kind: kind.clone(),
+                message: format!("{message}: {detail}"),
+                mode: *mode,
+            },
+        ),
+        _ => issue,
+    }
 }
 
 /// Drains the name collisions the tree recorded since the last call into
@@ -662,27 +669,21 @@ fn record_entry(
 /// (see `Placement`), not a path to follow.
 fn verify_deferred_hardlink(
     entry: &ArchiveEntry,
-    pending: &Unvetted<'static, Resolved>,
+    (pending, plan): &(Unvetted<'static, Resolved>, HardlinkPlan),
     config: &SecurityConfig,
     routing: &Routing<'_>,
     dest: &VirtualRoot,
     tree: &mut VirtualTree,
     hardlink_tracker: &mut HardlinkTracker,
 ) -> std::result::Result<(), VerificationIssue> {
-    let ManifestEntryKind::Hardlink {
-        target: LinkTarget::Recorded(target),
-    } = &entry.kind
-    else {
-        return Ok(());
-    };
     let issue = |e: ArchiveError| VerificationIssue::from_error(&e, Some(entry.path.clone()));
-    let target = routing.link_target(entry, target, config).map_err(issue)?;
+    let target = plan.require_extracted().map_err(issue)?.as_path();
     routing
         .claims
-        .require_unambiguous(&entry.path, &target)
+        .require_unambiguous(&entry.path, target)
         .map_err(issue)?;
     hardlink_tracker
-        .check_hardlink_target(pending.as_path(), &target, dest, config, tree)
+        .check_hardlink_target(pending.as_path(), target, dest, config, tree)
         .map_err(issue)?;
     let ctx = ValidationContext::<VirtualTree>::new(config.allowed.symlinks.is_allowed());
     let link_path = pending.vet_in(dest, config, &ctx, tree).map_err(issue)?;

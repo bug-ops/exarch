@@ -16,7 +16,7 @@
 | `--preserve-permissions[=true\|false]` | true | `=false` gives a portable archive. |
 | `--threads <N>` | 1 | ZIP only, other formats ignore it. Compresses entries on up to `N` worker threads, capped at the number of available cores; `0` or a non-number is a usage error (exit `2`). The archive is byte-identical for every `N`. Files over 8 MiB are streamed on the main thread. |
 
-On Unix the walk of a source directory is descriptor-relative. A source tree nested deeper than the process descriptor limit fails closed with `SourceNotAccessible` (`Too many open files`) and no archive is left behind; raise `ulimit -n`. A source spelled `.` or `..` works (`create x.tar .` archives the directory's contents).
+On Unix the walk of a source directory is descriptor-relative. Tree depth is not bounded by the process descriptor limit, since the walk keeps a bounded number of directories open; a very low `ulimit -n` can still fail `SourceNotAccessible` (`Too many open files`). Nesting past the host path length limit can fail `SourceNotAccessible` (`File name too long`). A failed run leaves no archive. A source spelled `.` or `..` works (`create x.tar .` archives the directory's contents).
 
 Missing or unreadable sources fail with `SourceNotFound` / `SourceNotAccessible` (message names the path and OS error); no archive is left behind.
 

@@ -28,6 +28,7 @@ use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Take;
 use std::io::Write;
+use std::num::NonZeroU64;
 
 use flate2::Crc;
 
@@ -37,6 +38,7 @@ use super::source_fault::ReplayChecksumMismatch;
 use super::spool::SpoolBacking;
 use super::spool::TempSpool;
 use crate::DecodeReuse;
+use crate::Limit;
 use crate::RatioLimit;
 use crate::SecurityConfig;
 use crate::formats::zip::ZipMethod;
@@ -56,7 +58,7 @@ const SPOOL_BUFFER: usize = 64 * 1024;
 pub(crate) struct ReusePlan {
     mode: DecodeReuse,
     limit: u64,
-    max_entry: u64,
+    max_entry: Limit<NonZeroU64>,
     /// `None` keeps nothing.
     max_ratio: Option<RatioLimit>,
 }
@@ -66,7 +68,7 @@ impl ReusePlan {
     pub(crate) const OFF: Self = Self {
         mode: DecodeReuse::Off,
         limit: 0,
-        max_entry: 0,
+        max_entry: Limit::Unbounded,
         max_ratio: None,
     };
 
@@ -76,18 +78,20 @@ impl ReusePlan {
             DecodeReuse::Off => 0,
             DecodeReuse::Memory(limit) | DecodeReuse::TempFile(limit) => limit.get(),
         };
+        let configured = configured.min(config.max_decoder_memory.get());
         Self {
             mode,
-            limit: configured
-                .min(config.max_decoder_memory.get())
-                .min(config.max_total_size.ceiling()),
-            max_entry: config.max_file_size.ceiling(),
+            limit: config
+                .max_total_size
+                .bound()
+                .map_or(configured, |total| configured.min(total.get())),
+            max_entry: config.max_file_size,
             max_ratio: Some(config.max_compression_ratio),
         }
     }
 
     fn admits(&self, key: &RetainKey) -> bool {
-        key.size.0 <= self.max_entry
+        self.max_entry.admits(key.size.0)
             && self
                 .max_ratio
                 .is_some_and(|limit| ratio_admitted(key.compressed, key.size, limit))

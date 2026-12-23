@@ -7,6 +7,7 @@ use exarch_core::ArchiveError;
 use exarch_core::ArchiveManifest;
 use exarch_core::ClosedEnum;
 use exarch_core::ConfigSetting;
+use exarch_core::ConflictRole;
 use exarch_core::CreationReport;
 use exarch_core::CreationWarning;
 use exarch_core::DestinationStep;
@@ -558,6 +559,8 @@ pub struct JsonConflict {
     /// before the refusal probed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub occupant: Option<JsonId<PathOccupant>>,
+    /// Whether `path` is the entry's own landing or a parent of it.
+    pub role: JsonId<ConflictRole>,
 }
 
 /// Structured error object in JSON output
@@ -649,6 +652,7 @@ impl JsonError {
                         .map(|conflict| JsonConflict {
                             path: path_text(&conflict.path),
                             occupant: conflict.occupant.map(JsonId),
+                            role: JsonId(conflict.role),
                         })
                         .collect(),
                 );
@@ -789,7 +793,10 @@ mod tests {
                 .unwrap();
         assert_eq!(
             json["conflicts"],
-            serde_json::json!([{"path": "a", "occupant": "directory"}, {"path": "b"}])
+            serde_json::json!([
+                {"path": "a", "occupant": "directory", "role": "landing"},
+                {"path": "b", "role": "landing"},
+            ])
         );
         assert_eq!(json["by"], "archive");
 

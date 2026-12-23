@@ -90,6 +90,12 @@ def test_output_exists_error_revives_with_errno_filename_and_strerror(temp_dir):
     ]
 
 
+def test_occupied_path_keeps_its_role_across_pickle():
+    revived = pickle.loads(pickle.dumps(exarch.OccupiedPath("d", "file", "parent")))
+
+    assert (revived.path, revived.occupant, revived.role) == ("d", "file", "parent")
+
+
 def test_destination_error_keeps_its_step_across_pickle(temp_dir):
     archive = _tar(temp_dir / "a.tar", [("f", False)])
     blocker = temp_dir / "afile"

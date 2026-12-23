@@ -19,7 +19,7 @@ use super::safe_path::Resolved;
 use super::safe_path::Unvetted;
 use super::safe_path::check_component_for;
 use crate::security::context::ValidationContext;
-use crate::security::fs_view::Containment;
+use crate::security::fs_view::Followed;
 use crate::security::fs_view::FsView;
 use crate::security::fs_view::HostFs;
 use crate::security::fs_view::LinkBase;
@@ -188,6 +188,12 @@ impl<P: ParentCheck> SafeSymlink<P> {
     ) -> Result<()> {
         require_symlinks_allowed(config)?;
 
+        // Judged before anything else about the target, so every command gives
+        // an over-long target the refusal `symlink()` would give.
+        view.path_model()
+            .check_link_target_length(target, LinkKind::Symlink)
+            .map_err(ArchiveError::Io)?;
+
         // 1.5. Reject empty targets: an empty target does not point anywhere
         // (some platforms would silently create a dangling symlink); reject
         // it explicitly rather than letting it through.
@@ -242,12 +248,6 @@ impl<P: ParentCheck> SafeSymlink<P> {
             }
             .into());
         }
-
-        // The host refuses a target past its limit on `symlink()`; every front
-        // end gives that refusal at this one step.
-        view.path_model()
-            .check_link_target_length(target, LinkKind::Symlink)
-            .map_err(ArchiveError::Io)?;
 
         // 3-4. Verify the parent directory chain (not the link itself, which
         // extraction skips or replaces) contains no symlinks, and resolve the
@@ -425,7 +425,7 @@ fn verify_parent_not_symlink<V: FsView>(
         match probe_is_symlink(view, &current)? {
             Some(true) => {
                 return Err(Refusal::ParentSymlink {
-                    parent: current.strip_prefix(dest).unwrap_or(&current).to_path_buf(),
+                    parent: current.trim_prefix(dest).to_path_buf(),
                     by: view.occupant_maker(),
                 });
             }
@@ -497,15 +497,15 @@ fn probe_is_symlink<V: FsView>(
 /// location before any subsequent `..` traversal is applied.
 ///
 /// A `..` must leave a directory that exists or one of `start`'s own
-/// components; any other component cannot be resolved against the extracted
-/// tree and is rejected.
+/// components. Past any other one the rest is only followed lexically, to tell
+/// a target that climbs above `dest` from one that cannot be resolved.
 ///
 /// # Errors
 ///
 /// Returns a [`Refusal`] if:
 /// - The resolved path escapes `dest` at any step.
 /// - A `..` leaves a component that is neither an existing directory nor part
-///   of `start`.
+///   of `start`, and the rest stays inside `dest`.
 /// - `fs::canonicalize` fails for a symlink component (e.g., `ELOOP` for
 ///   circular chains).
 fn resolve_through_symlinks_in<V: FsView>(
@@ -516,6 +516,7 @@ fn resolve_through_symlinks_in<V: FsView>(
 ) -> std::result::Result<PathBuf, Refusal> {
     let dest = root.as_path();
     let mut current = start.to_path_buf();
+    let mut lost = false;
 
     for component in target.components() {
         match component {
@@ -524,10 +525,11 @@ fn resolve_through_symlinks_in<V: FsView>(
                 // resolve it before applying `..` so the pop
                 // operates on the real filesystem topology
                 // rather than the string representation.
-                if probe_is_symlink(view, &current)? == Some(true) {
-                    current = canonical_within(view, &current, start, root)?;
+                if !lost && probe_is_symlink(view, &current)? == Some(true) {
+                    current = canonical_within(view, &current, start, root, &mut lost)?;
                 }
-                if !(start.starts_with(&current) || view.is_dir(&current)) || !current.pop() {
+                lost = lost || !(start.starts_with(&current) || view.is_dir(&current));
+                if !current.pop() {
                     return Err(Refusal::Escape);
                 }
             }
@@ -536,8 +538,8 @@ fn resolve_through_symlinks_in<V: FsView>(
                 current.push(name);
                 // Resolve the component immediately if it is a symlink so that
                 // any subsequent `..` steps use the real resolved path.
-                if probe_is_symlink(view, &current)? == Some(true) {
-                    current = canonical_within(view, &current, start, root)?;
+                if !lost && probe_is_symlink(view, &current)? == Some(true) {
+                    current = canonical_within(view, &current, start, root, &mut lost)?;
                 }
             }
             _ => {
@@ -550,20 +552,29 @@ fn resolve_through_symlinks_in<V: FsView>(
         }
     }
 
+    if lost {
+        return Err(Refusal::Unresolvable);
+    }
     Ok(current)
 }
 
 /// Follows the symlink `current` in `view`; a result outside `root` is an
-/// escape and a failure to resolve it is classified by [`Refusal::of_probe`].
+/// escape, one that only a `..` over a missing name reaches sets `lost`, and a
+/// failure to resolve it is classified by [`Refusal::of_probe`].
 fn canonical_within<V: FsView>(
     view: &V,
     current: &Path,
     start: &Path,
     root: &V::Root,
+    lost: &mut bool,
 ) -> std::result::Result<PathBuf, Refusal> {
     match view.follow_link_target(current, start, root) {
-        Ok(Containment::Within(canonical)) => Ok(canonical),
-        Ok(Containment::Escapes) => Err(Refusal::Escape),
+        Ok(Followed::Within(canonical)) => Ok(canonical),
+        Ok(Followed::Absent(at)) => {
+            *lost = true;
+            Ok(at)
+        }
+        Ok(Followed::Escapes) => Err(Refusal::Escape),
         Err(error) => Err(Refusal::of_probe(&error)),
     }
 }
@@ -1300,10 +1311,56 @@ mod tests {
             }
         }
 
+        /// No caller passes a symlink as `start`; the resolver still follows
+        /// one before it applies a `..` to it.
+        #[test]
+        fn parent_dir_is_applied_to_the_resolved_symlink() {
+            #[cfg(unix)]
+            {
+                let resolved = host_resolve(
+                    |root| {
+                        std::fs::create_dir_all(root.join("d/e")).expect("dirs");
+                        std::os::unix::fs::symlink("d/e", root.join("s")).expect("symlink");
+                    },
+                    "s",
+                    "..",
+                )
+                .expect("resolves");
+                assert!(resolved.ends_with("d"), "{resolved:?}");
+            }
+
+            let resolved = tree_resolve(
+                |tree| {
+                    put(tree, "d", Node::Dir);
+                    put(tree, "d/e", Node::Dir);
+                    put(tree, "s", Node::Symlink("d/e".into()));
+                },
+                "s",
+                "..",
+            )
+            .expect("resolves");
+            assert_eq!(resolved, Path::new("/dest/d"));
+        }
+
+        /// Entry validation never places such an `a`, so the tree is built by
+        /// hand: looking `s` up would turn the verdict into an escape.
+        #[test]
+        fn followed_link_keeps_the_names_after_a_lost_position_lexical() {
+            let outcome = tree_resolve(
+                |tree| {
+                    put(tree, "s", Node::Symlink(".".into()));
+                    put(tree, "a", Node::Symlink("m/../s/..".into()));
+                },
+                "",
+                "a",
+            );
+            assert_matches!(outcome, Err(Refusal::Unresolvable));
+        }
+
         #[test]
         fn parent_dir_after_missing_component_is_rejected() {
-            assert_matches!(host_resolve(|_| {}, "", "d/.."), Err(Refusal::Escape));
-            assert_matches!(tree_resolve(|_| {}, "", "d/.."), Err(Refusal::Escape));
+            assert_matches!(host_resolve(|_| {}, "", "d/.."), Err(Refusal::Unresolvable));
+            assert_matches!(tree_resolve(|_| {}, "", "d/.."), Err(Refusal::Unresolvable));
         }
 
         #[test]
@@ -1314,11 +1371,11 @@ mod tests {
                     "",
                     "f/.."
                 ),
-                Err(Refusal::Escape)
+                Err(Refusal::Unresolvable)
             );
             assert_matches!(
                 tree_resolve(|t| put(t, "f", Node::File), "", "f/.."),
-                Err(Refusal::Escape)
+                Err(Refusal::Unresolvable)
             );
         }
 

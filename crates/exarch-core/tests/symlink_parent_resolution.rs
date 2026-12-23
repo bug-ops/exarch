@@ -188,7 +188,7 @@ fn symlink_target_with_unresolvable_parent_component_is_rejected() {
         let fixture = Fixture::new(format, &[Link("a", "d/.."), Link("d", ".")]);
         assert_eq!(
             code(fixture.extract(ExistingFiles::Skip)),
-            ErrorCode::SymlinkEscape,
+            ErrorCode::SecurityViolation,
             "{format:?}"
         );
         fixture.assert_dest_only();
@@ -224,7 +224,7 @@ fn symlink_target_with_two_unresolvable_parent_components_is_rejected() {
         let fixture = Fixture::new(format, &[Link("a", "d/e/../../f"), Dir("d/e/")]);
         assert_eq!(
             code(fixture.extract(ExistingFiles::Skip)),
-            ErrorCode::SymlinkEscape,
+            ErrorCode::SecurityViolation,
             "{format:?}"
         );
         assert_ne!(
@@ -241,7 +241,7 @@ fn hardlink_target_with_unresolvable_parent_component_is_rejected() {
         let fixture = Fixture::new(format, &[File("f"), Hardlink("h", "d/../f"), Dir("d/")]);
         assert_eq!(
             code(fixture.extract(ExistingFiles::Skip)),
-            ErrorCode::HardlinkEscape,
+            ErrorCode::SecurityViolation,
             "{format:?}"
         );
         assert_ne!(
@@ -285,7 +285,7 @@ fn symlink_target_parent_component_must_resolve_in_entry_order() {
         let fixture = Fixture::new(format, &[Link("x", "d/../f"), Dir("d/")]);
         assert_eq!(
             code(fixture.extract(ExistingFiles::Skip)),
-            ErrorCode::SymlinkEscape,
+            ErrorCode::SecurityViolation,
             "{format:?}"
         );
         assert_ne!(

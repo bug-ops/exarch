@@ -21,6 +21,19 @@ fn known_size_entry(name: &str, method: u16, payload: &[u8], tail: &[u8]) -> Raw
     entry
 }
 
+#[test]
+fn the_recheck_allowance_is_the_quota_but_never_less_than_the_decode_budget() {
+    let bounded = |bytes| Limit::Bounded(NonZeroU64::new(bytes).unwrap());
+    for (quota, allowance) in [
+        (bounded(1), CENSUS_DECODE_BUDGET),
+        (bounded(CENSUS_DECODE_BUDGET), CENSUS_DECODE_BUDGET),
+        (bounded(CENSUS_DECODE_BUDGET + 1), CENSUS_DECODE_BUDGET + 1),
+        (Limit::Unbounded, u64::MAX),
+    ] {
+        assert_eq!(recheck_allowance_for(quota), allowance, "{quota:?}");
+    }
+}
+
 fn unknown(found: &[ZipInconsistency], reason: ZipStreamUndecided) -> bool {
     found
         .iter()

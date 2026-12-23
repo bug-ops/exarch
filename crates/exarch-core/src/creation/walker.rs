@@ -17,6 +17,8 @@ use crate::creation::open::LinkPolicy;
 use crate::creation::open::WalkedSource;
 #[cfg(unix)]
 use crate::creation::open::differs;
+#[cfg(unix)]
+use crate::creation::open::reopen_directory;
 use crate::creation::source::SourceStat;
 use crate::creation::source::source_error;
 use crate::creation::source::walk_error;
@@ -44,6 +46,7 @@ use walkdir::cursor::Dir;
 /// - Archive path computation
 pub(crate) struct FilteredWalker<'a> {
     root: &'a Path,
+    root_stat: SourceStat,
     config: &'a CreationConfig,
     excluded: &'a ExcludedOutput,
     exclude_patterns: PatternList,
@@ -51,12 +54,19 @@ pub(crate) struct FilteredWalker<'a> {
 
 static NOTHING_EXCLUDED: ExcludedOutput = ExcludedOutput::none();
 
+/// The descriptors the walk holds for directories before it closes the oldest
+/// one; a walk that follows links spends two per level.
+#[cfg(unix)]
+const MAX_OPEN_DIRECTORIES: usize = 64;
+
 impl<'a> FilteredWalker<'a> {
-    /// Creates a new filtered walker for the given root directory.
+    /// Creates a new filtered walker for the given root directory, which the
+    /// caller stat'ed as `root_stat` (following a link when the walk does).
     #[must_use]
-    pub(crate) fn new(root: &'a Path, config: &'a CreationConfig) -> Self {
+    pub(crate) fn new(root: &'a Path, root_stat: SourceStat, config: &'a CreationConfig) -> Self {
         Self {
             root,
+            root_stat,
             config,
             excluded: &NOTHING_EXCLUDED,
             exclude_patterns: filters::exclude_list(config),
@@ -89,10 +99,14 @@ impl<'a> FilteredWalker<'a> {
     /// - Path is not valid UTF-8 (platform-specific)
     /// - Symlink target cannot be read
     pub(crate) fn walk(&self) -> impl Iterator<Item = Result<WalkItem>> + '_ {
-        let mut cursor = Cursor::builder()
+        let builder = Cursor::builder()
             .follow_links(self.config.follow_symlinks)
-            .sort_by_file_name()
-            .build(self.root);
+            .follow_root_links(self.config.follow_symlinks)
+            .sort_by_file_name();
+        // Only Unix processes have a descriptor limit a deep tree can reach.
+        #[cfg(unix)]
+        let builder = builder.max_open(MAX_OPEN_DIRECTORIES);
+        let mut cursor = builder.build(self.root);
         let mut binding = DirBinding::default();
 
         std::iter::from_fn(move || {
@@ -123,11 +137,14 @@ impl<'a> FilteredWalker<'a> {
             return Step::Yield(Err(e));
         }
         let dent = entry.dir_entry();
+        // The caller saw a directory; a leaf here would leave an empty archive.
+        if dent.depth() == 0 && !dent.file_type().is_dir() {
+            return Step::Yield(Err(ArchiveError::SourceChanged {
+                path: self.root.to_path_buf(),
+            }));
+        }
         if self.is_hidden_directory(dent) {
-            let shown = dent
-                .path()
-                .strip_prefix(self.root)
-                .unwrap_or_else(|_| dent.path());
+            let shown = dent.path().trim_prefix(self.root);
             return Step::Prune(Skip::new(SkipKind::Hidden, shown));
         }
         match self.visit(entry, binding) {
@@ -156,16 +173,23 @@ impl<'a> FilteredWalker<'a> {
         }
         let relative = filters::compute_archive_path(path, self.root, self.config)?;
         match ArchiveEntryName::from_relative(&relative) {
-            Some(name) => filters::skip_reason(&name, self.config, &self.exclude_patterns)
-                .map_or_else(
-                    || self.build_filtered_entry(entry, &relative, binding),
-                    |kind| Ok(Some(WalkItem::Skipped(Skip::new(kind, name.to_path_buf())))),
-                ),
+            Some(name) => {
+                match filters::skip_reason(&name, self.config, &self.exclude_patterns) {
+                    Some(kind) => {
+                        // Left out, but still walked: the handle it is read
+                        // through must be bound like any other.
+                        if entry.dir_entry().file_type().is_dir() {
+                            self.bind_directory(entry, binding)?;
+                        }
+                        Ok(Some(WalkItem::Skipped(Skip::new(kind, name.to_path_buf()))))
+                    }
+                    None => self.build_filtered_entry(entry, &relative, binding),
+                }
+            }
             // No name left: the walk root, or an entry `strip_prefix` emptied.
             None if !self.config.include_hidden && filters::is_hidden(path) => {
                 // Left out, but still walked: its children must be bound to it.
-                let stat = self.stat_of(entry)?;
-                binding.expect_child_of(entry.dir_entry().depth(), &stat);
+                self.bind_directory(entry, binding)?;
                 Ok(None)
             }
             None => self.build_filtered_entry(entry, &relative, binding),
@@ -173,17 +197,27 @@ impl<'a> FilteredWalker<'a> {
     }
 
     /// The stat of a walked entry: relative to the handle of its directory
-    /// below the root, by path (following a link) for the root.
-    fn stat_of(&self, entry: &CursorEntry<'_>) -> Result<SourceStat> {
+    /// below the root, the caller's own for the root.
+    fn stat_of(&self, entry: &CursorEntry<'_>, binding: &mut DirBinding) -> Result<SourceStat> {
         let dent = entry.dir_entry();
-        let path = dent.path();
         if dent.depth() == 0 {
-            SourceStat::stat(path)
-        } else {
-            let parent = entry.parent().ok_or_else(|| lost_handle(path))?;
-            SourceStat::at(parent, dent.file_name(), self.config.follow_symlinks)
+            return Ok(self.root_stat);
         }
-        .map_err(|e| source_error(path, e))
+        let links = self.link_policy();
+        let parent = binding.parent_of(entry, links)?;
+        SourceStat::at(parent, dent.file_name(), links).map_err(|e| source_error(dent.path(), e))
+    }
+
+    /// Stats `entry` and records it as the directory the next entries are
+    /// expected in.
+    fn bind_directory(&self, entry: &CursorEntry<'_>, binding: &mut DirBinding) -> Result<()> {
+        let stat = self.stat_of(entry, binding)?;
+        binding.expect_child_of(entry.dir_entry().depth(), &stat);
+        Ok(())
+    }
+
+    const fn link_policy(&self) -> LinkPolicy {
+        LinkPolicy::of(self.config.follow_symlinks)
     }
 
     /// Builds a `WalkItem` from a walked entry that passed the filter rules,
@@ -191,8 +225,7 @@ impl<'a> FilteredWalker<'a> {
     ///
     /// Below the root the entry is stat'ed relative to the handle of the
     /// directory the walk is reading, so the stat is of the object the walk
-    /// listed even when a directory above was renamed since. The root is
-    /// named by the caller and stat'ed by path, following a link.
+    /// listed even when a directory above was renamed since.
     fn build_filtered_entry(
         &self,
         entry: &CursorEntry<'_>,
@@ -201,11 +234,16 @@ impl<'a> FilteredWalker<'a> {
     ) -> Result<Option<WalkItem>> {
         let dent = entry.dir_entry();
         let path = dent.path();
-        let stat = self.stat_of(entry)?;
+        let stat = self.stat_of(entry, binding)?;
         binding.expect_child_of(dent.depth(), &stat);
         #[cfg(windows)]
         let stat = current_directory_stat(path, stat)?;
-        classify(path, relative, &stat, entry.parent(), self.config)
+        let parent = if dent.depth() == 0 {
+            None
+        } else {
+            Some(binding.parent_of(entry, self.link_policy())?)
+        };
+        classify(path, relative, &stat, parent, self.config)
     }
 }
 
@@ -221,8 +259,8 @@ enum Step {
     Continue,
 }
 
-/// The walk lost the handle of the directory it was reading, which only a
-/// descriptor budget smaller than the walk's depth can cause.
+/// The walk has no handle where one is required: at the first entry of a
+/// directory, or anywhere on a platform that never closes one early.
 fn lost_handle(path: &Path) -> ArchiveError {
     source_error(
         path,
@@ -231,16 +269,21 @@ fn lost_handle(path: &Path) -> ArchiveError {
 }
 
 /// Binds the stat taken of a directory to the handle the walk reads it
-/// through.
+/// through, and supplies that handle for the entries inside.
 ///
 /// A directory is stat'ed before it is opened, so a directory swapped for
 /// another one in between would carry the stat of the first. The first entry
 /// found inside it names its parent handle, whose identity must be the one
-/// recorded.
+/// recorded. That identity is kept per depth, because a deep walk closes its
+/// oldest handles and the directory is then reopened by path.
 #[cfg(unix)]
 #[derive(Default)]
 struct DirBinding {
     awaiting: Option<(usize, FileIdentity)>,
+    /// The identity of the directory being read at each depth, root first.
+    read: Vec<FileIdentity>,
+    /// The one directory currently reopened, with its depth.
+    reopened: Option<(usize, Dir)>,
 }
 
 #[cfg(unix)]
@@ -256,19 +299,26 @@ impl DirBinding {
         self.awaiting = None;
     }
 
-    /// Verifies the handle `entry` was found through when it is the first
-    /// child of the pending directory.
+    /// Takes note of `entry`: the directories the walk has left are forgotten,
+    /// and the first entry of a directory records the handle it was found
+    /// through.
     ///
     /// # Errors
     ///
-    /// [`ArchiveError::SourceChanged`] when the handle is another directory
-    /// than the recorded one; a source error when it cannot be inspected.
+    /// [`ArchiveError::SourceChanged`] when that handle is another directory
+    /// than the one stat'ed; a source error when it cannot be inspected.
     fn check(&mut self, entry: &CursorEntry<'_>) -> Result<()> {
         let dent = entry.dir_entry();
-        let Some((depth, recorded)) = self.awaiting.take() else {
+        let awaiting = self.awaiting.take();
+        let depth = dent.depth();
+        self.read.truncate(depth);
+        if self.reopened.as_ref().is_some_and(|(at, _)| *at >= depth) {
+            self.reopened = None;
+        }
+        let Some(holder) = depth.checked_sub(1) else {
             return Ok(());
         };
-        if dent.depth().checked_sub(1) != Some(depth) {
+        if self.read.len() != holder {
             return Ok(());
         }
         let directory = dent.path().parent().unwrap_or_else(|| dent.path());
@@ -276,13 +326,54 @@ impl DirBinding {
         let observed = SourceStat::of_dir(parent)
             .map_err(|e| source_error(directory, e))?
             .identity();
-        if handle_is_recorded(recorded, observed) {
-            Ok(())
-        } else {
-            Err(ArchiveError::SourceChanged {
+        if awaiting
+            .is_some_and(|(at, recorded)| at == holder && !handle_is_recorded(recorded, observed))
+        {
+            return Err(ArchiveError::SourceChanged {
                 path: directory.to_path_buf(),
-            })
+            });
         }
+        self.read.push(observed);
+        Ok(())
+    }
+
+    /// The handle of the directory that holds `entry`, which is below the
+    /// root: the walk's own, or one reopened by path once the walk closed it.
+    ///
+    /// The root is reopened through a link, since a caller may name it by one
+    /// (`link/`); the identity check covers it like any other.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`reopen_directory`].
+    fn parent_of<'a>(
+        &'a mut self,
+        entry: &'a CursorEntry<'_>,
+        links: LinkPolicy,
+    ) -> Result<&'a Dir> {
+        if let Some(parent) = entry.parent() {
+            return Ok(parent);
+        }
+        let dent = entry.dir_entry();
+        let depth = dent.depth().saturating_sub(1);
+        let reopened = match self.reopened.take() {
+            Some(cached) if cached.0 == depth => cached,
+            _ => {
+                let directory = dent.path().parent().unwrap_or_else(|| dent.path());
+                let recorded = self
+                    .read
+                    .get(depth)
+                    .copied()
+                    .unwrap_or(FileIdentity::Unknown);
+                let links = if depth == 0 {
+                    LinkPolicy::Follow
+                } else {
+                    links
+                };
+                (depth, reopen_directory(directory, recorded, links)?)
+            }
+        };
+        Ok(&self.reopened.insert(reopened).1)
     }
 }
 
@@ -307,6 +398,16 @@ struct DirBinding(());
     reason = "the same calls as the Unix binding, which needs the state"
 )]
 impl DirBinding {
+    fn parent_of<'a>(
+        &'a mut self,
+        entry: &'a CursorEntry<'_>,
+        _links: LinkPolicy,
+    ) -> Result<&'a Dir> {
+        entry
+            .parent()
+            .ok_or_else(|| lost_handle(entry.dir_entry().path()))
+    }
+
     const fn expect_child_of(&mut self, _depth: usize, _stat: &SourceStat) {}
 
     const fn forget(&mut self) {}
@@ -558,28 +659,19 @@ pub(crate) fn collect_entries<P: AsRef<Path>>(
     for source in sources {
         let path = source.as_ref();
 
-        // `symlink_metadata` (lstat) is required here instead of
-        // `exists`/`metadata` (stat) so that a dangling symlink (target
-        // missing) is still treated as a present source; it is later
-        // classified as EntryType::Symlink below. The result is reused
-        // in the single-file branch to avoid a second lstat.
+        // An lstat, so that a dangling link is a present source, archived as a
+        // link when links are not followed.
         let stat = SourceStat::lstat(path).map_err(|e| source_error(path, e))?;
+        // A followed link is judged by its target, which the walk or the later
+        // open must match.
+        let seen = if config.follow_symlinks && stat.is_symlink() {
+            SourceStat::stat(path).map_err(|e| source_error(path, e))?
+        } else {
+            stat
+        };
 
-        // `metadata.is_dir()` (from the lstat above) is required here instead
-        // of `path.is_dir()` (stat, follows symlinks), so that a
-        // symlink pointing at a directory is not routed into
-        // `FilteredWalker`/`WalkDir` by default — `WalkDir` always
-        // dereferences its root regardless of `follow_links(false)` and
-        // would produce an empty relative path for the root entry. Such a
-        // symlink is instead classified as `EntryType::Symlink` in the
-        // branch below, consistent with the symlink-to-file case. When
-        // `follow_symlinks` is explicitly enabled, though, the symlink
-        // must still be walked as a directory (via `path.is_dir()`,
-        // stat) to preserve the pre-existing dereferencing behavior for
-        // that config — otherwise the single-entry branch would try to
-        // open the symlink as a regular file and fail with an I/O error.
-        if stat.is_dir() || (config.follow_symlinks && path.is_dir()) {
-            let walker = FilteredWalker::new(path, config).excluding(excluded);
+        if seen.is_dir() {
+            let walker = FilteredWalker::new(path, seen, config).excluding(excluded);
             for item in walker.walk() {
                 match item? {
                     WalkItem::Entry(entry) => {
@@ -590,24 +682,6 @@ pub(crate) fn collect_entries<P: AsRef<Path>>(
                 }
             }
         } else {
-            // For single files, we need to create a FilteredEntry manually.
-            // `symlink_metadata` (lstat) is required here instead of `metadata`
-            // (stat) so that a symlink passed directly as a
-            // top-level source is classified as EntryType::Symlink
-            // rather than silently dereferenced into its target.
-            // `metadata.is_dir()` can no longer be true here (that case is
-            // routed to the walk branch above), so only `Content` and
-            // `Symlink` remain.
-            // A followed link is judged by its target, which the later open
-            // must match.
-            let followed;
-            let seen = if config.follow_symlinks && stat.is_symlink() {
-                followed = SourceStat::stat(path).map_err(|e| source_error(path, e))?;
-                &followed
-            } else {
-                &stat
-            };
-
             let relative = if let Some(parent) = path.parent() {
                 filters::compute_archive_path(path, parent, config)?
             } else {
@@ -624,7 +698,7 @@ pub(crate) fn collect_entries<P: AsRef<Path>>(
             if excluded.excludes(path) {
                 continue;
             }
-            match classify(path, &relative, seen, None, config)? {
+            match classify(path, &relative, &seen, None, config)? {
                 Some(WalkItem::Entry(entry)) => {
                     names.claim(&entry)?;
                     collected.entries.push(entry);
@@ -682,10 +756,16 @@ fn read_link(path: &Path, _parent: Option<&Dir>) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::creation::open::open_source;
     use crate::pattern::EntryPattern;
     use std::assert_matches;
     use std::fs;
     use tempfile::TempDir;
+
+    fn walker_of<'a>(root: &'a Path, config: &'a CreationConfig) -> FilteredWalker<'a> {
+        FilteredWalker::new(root, SourceStat::stat(root).unwrap(), config)
+    }
 
     fn walked_items(walker: &FilteredWalker<'_>) -> Vec<WalkItem> {
         walker.walk().collect::<Result<Vec<_>>>().unwrap()
@@ -835,7 +915,7 @@ mod tests {
             .with_include_hidden(true)
             .with_exclude_patterns(vec![]);
 
-        let walker = FilteredWalker::new(root, &config);
+        let walker = walker_of(root, &config);
         let entries = walked_entries(&walker);
 
         // Should find exactly: file1, file2, subdir, file3; the root is not
@@ -862,7 +942,7 @@ mod tests {
         fs::write(root.join(".hidden"), "secret").unwrap();
 
         let config = CreationConfig::default(); // include_hidden = false by default
-        let walker = FilteredWalker::new(root, &config);
+        let walker = walker_of(root, &config);
         let entries = walked_entries(&walker);
 
         let paths: Vec<_> = entries
@@ -883,7 +963,7 @@ mod tests {
         fs::write(root.join(".hidden"), "secret").unwrap();
 
         let config = CreationConfig::default().with_include_hidden(true);
-        let walker = FilteredWalker::new(root, &config);
+        let walker = walker_of(root, &config);
         let entries = walked_entries(&walker);
 
         let paths: Vec<_> = entries
@@ -909,7 +989,7 @@ mod tests {
             EntryPattern::try_from("*.log").unwrap(),
         ]);
 
-        let walker = FilteredWalker::new(root, &config);
+        let walker = walker_of(root, &config);
         let entries = walked_entries(&walker);
 
         let paths: Vec<_> = entries
@@ -933,7 +1013,7 @@ mod tests {
 
         // Don't follow symlinks (default)
         let config = CreationConfig::default();
-        let walker = FilteredWalker::new(root, &config);
+        let walker = walker_of(root, &config);
         let entries = walked_entries(&walker);
 
         let link_entry = entries
@@ -1000,7 +1080,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::write(root.join("f"), "x").unwrap();
         let config = CreationConfig::default();
-        let walker = FilteredWalker::new(&root, &config);
+        let walker = walker_of(&root, &config);
         let mut cursor = Cursor::new(&root);
         let mut binding = DirBinding::default();
 
@@ -1021,7 +1101,7 @@ mod tests {
         fs::create_dir(temp.path().join("other")).unwrap();
         fs::write(temp.path().join("other/fake"), "y").unwrap();
         let config = CreationConfig::default();
-        let walker = FilteredWalker::new(&root, &config);
+        let walker = walker_of(&root, &config);
         let mut walk = walker.walk();
 
         let listed = walk.next().unwrap().unwrap();
@@ -1042,7 +1122,7 @@ mod tests {
         fs::create_dir_all(temp.path().join("a/b")).unwrap();
         fs::write(temp.path().join("a/b/f"), "x").unwrap();
         let config = CreationConfig::default();
-        let walker = FilteredWalker::new(temp.path(), &config);
+        let walker = walker_of(temp.path(), &config);
 
         let names: Vec<_> = walked_entries(&walker)
             .iter()
@@ -1059,6 +1139,285 @@ mod tests {
         );
     }
 
+    /// Deeper than the directories a walk keeps open, followed or not.
+    #[cfg(unix)]
+    const DEEP: usize = MAX_OPEN_DIRECTORIES + 8;
+
+    /// Nests `DEEP` directories `d` below `root`, with `leaf` in the deepest.
+    #[cfg(unix)]
+    fn nest(root: &Path) {
+        let mut deepest = root.to_path_buf();
+        deepest.extend(std::iter::repeat_n("d", DEEP));
+        fs::create_dir_all(&deepest).unwrap();
+        fs::write(deepest.join("leaf"), "leaf").unwrap();
+    }
+
+    /// The files sorted after `d`, read once the walk is back from below.
+    #[cfg(unix)]
+    fn write_late_entries(dir: &Path, content: &str) {
+        fs::create_dir_all(dir.join("e")).unwrap();
+        fs::write(dir.join("e/inner"), content).unwrap();
+        fs::write(dir.join("z"), content).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn walk_to_leaf(walk: &mut impl Iterator<Item = Result<WalkItem>>) {
+        walk.map(Result::unwrap)
+            .find(|item| matches!(item, WalkItem::Entry(e) if e.path.ends_with("leaf")))
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn changed_path(walk: &mut impl Iterator<Item = Result<WalkItem>>) -> PathBuf {
+        match walk.find_map(Result::err).unwrap() {
+            ArchiveError::SourceChanged { path } => path,
+            other => panic!("expected a changed source, got {other}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_deeper_than_the_open_directories_is_walked_whole() {
+        for follow in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path();
+            nest(root);
+            write_late_entries(root, "root");
+            write_late_entries(&root.join("d"), "below");
+            std::os::unix::fs::symlink("z", root.join("d/y")).unwrap();
+            let config = CreationConfig::default().with_follow_symlinks(follow);
+
+            let entries = walked_entries(&walker_of(root, &config));
+
+            // DEEP directories, the leaf, `e`, `e/inner` and `z` twice, the
+            // link.
+            assert_eq!(entries.len(), DEEP + 1 + 2 * 3 + 1, "follow: {follow}");
+            let link = entries
+                .iter()
+                .find(|e| &*e.archive_path == Path::new("d/y"))
+                .unwrap();
+            if follow {
+                assert_matches!(link.entry_type, EntryType::Content { .. });
+            } else {
+                assert_matches!(
+                    &link.entry_type,
+                    EntryType::Symlink { target } if target == Path::new("z")
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sibling_trees_deeper_than_the_open_directories_are_read_from_their_own() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        for (dir, content) in [("a", "from a"), ("b", "from b")] {
+            nest(&root.join(dir));
+            fs::write(root.join(dir).join("z"), content).unwrap();
+        }
+        fs::write(root.join("z"), "from the root").unwrap();
+        let config = CreationConfig::default();
+
+        let read: Vec<_> = walked_entries(&walker_of(root, &config))
+            .into_iter()
+            .filter(|entry| entry.path.ends_with("z"))
+            .map(|entry| {
+                let EntryType::Content { walked, links } = entry.entry_type else {
+                    panic!("expected a file");
+                };
+                let (_, reader) = open_source(&entry.path, walked, links)
+                    .unwrap()
+                    .into_exact();
+                (
+                    entry.archive_path.to_path_buf(),
+                    std::io::read_to_string(reader).unwrap(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            read,
+            [
+                (PathBuf::from("a/z"), "from a".to_string()),
+                (PathBuf::from("b/z"), "from b".to_string()),
+                (PathBuf::from("z"), "from the root".to_string()),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reopened_directory_serves_its_remaining_entries_from_its_handle() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("root");
+        nest(&root);
+        fs::write(root.join("d/y"), "y").unwrap();
+        fs::write(root.join("d/z"), "z").unwrap();
+        let config = CreationConfig::default();
+        let walker = walker_of(&root, &config);
+        let mut walk = walker.walk();
+        walk_to_leaf(&mut walk);
+        let mut next_path = || match walk.next().unwrap().unwrap() {
+            WalkItem::Entry(entry) => entry.archive_path.to_path_buf(),
+            WalkItem::Skipped(skip) => panic!("unexpected skip: {skip:?}"),
+        };
+        assert_eq!(next_path(), Path::new("d/y"));
+
+        fs::rename(root.join("d"), temp.path().join("aside")).unwrap();
+
+        assert_eq!(next_path(), Path::new("d/z"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_with_a_trailing_slash_is_walked_past_the_open_directories() {
+        let temp = TempDir::new().unwrap();
+        let real = temp.path().join("real");
+        nest(&real);
+        fs::write(real.join("z"), "root").unwrap();
+        std::os::unix::fs::symlink("real", temp.path().join("lnk")).unwrap();
+        let named = temp.path().join("lnk/");
+        let config = CreationConfig::default();
+
+        let collected = collect_entries(&[named], &config, &ExcludedOutput::none()).unwrap();
+
+        assert_eq!(collected.entries.len(), DEEP + 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_evicted_directory_replaced_before_its_last_entries_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("root");
+        nest(&root);
+        write_late_entries(&root.join("d"), "real");
+        let config = CreationConfig::default();
+        let walker = walker_of(&root, &config);
+        let mut walk = walker.walk();
+        walk_to_leaf(&mut walk);
+
+        let aside = temp.path().join("aside");
+        fs::rename(root.join("d"), &aside).unwrap();
+        write_late_entries(&root.join("d"), "other");
+        fs::rename(aside.join("d"), root.join("d/d")).unwrap();
+
+        assert_eq!(changed_path(&mut walk), root.join("d"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_evicted_directory_reached_through_a_replaced_component_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("root");
+        nest(&root);
+        write_late_entries(&root.join("d/d"), "real");
+        let decoy = temp.path().join("decoy");
+        write_late_entries(&decoy.join("d"), "decoy");
+        let config = CreationConfig::default();
+        let walker = walker_of(&root, &config);
+        let mut walk = walker.walk();
+        walk_to_leaf(&mut walk);
+
+        fs::rename(root.join("d"), temp.path().join("aside")).unwrap();
+        std::os::unix::fs::symlink(&decoy, root.join("d")).unwrap();
+
+        assert_eq!(changed_path(&mut walk), root.join("d/d"));
+    }
+
+    /// The walk opens a child of a closed directory by path, so the child is
+    /// bound even when the filters leave it out.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_of_an_evicted_directory_opened_elsewhere_is_refused() {
+        for excluded in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path().join("root");
+            nest(&root);
+            write_late_entries(&root.join("d"), "real");
+            let decoy = temp.path().join("decoy");
+            write_late_entries(&decoy, "decoy");
+            let patterns = if excluded {
+                vec![EntryPattern::try_from("e").unwrap()]
+            } else {
+                vec![]
+            };
+            let config = CreationConfig::default().with_exclude_patterns(patterns);
+            let walker = walker_of(&root, &config);
+            let mut walk = walker.walk();
+            walk_to_leaf(&mut walk);
+            match walk.next().unwrap().unwrap() {
+                WalkItem::Entry(e) => assert!(!excluded && e.path == root.join("d/e")),
+                WalkItem::Skipped(_) => assert!(excluded),
+            }
+
+            fs::rename(root.join("d"), temp.path().join("aside")).unwrap();
+            std::os::unix::fs::symlink(&decoy, root.join("d")).unwrap();
+
+            assert_eq!(changed_path(&mut walk), root.join("d/e"), "{excluded}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_replaced_while_it_was_closed_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("root");
+        nest(&root);
+        fs::write(root.join("z"), "real").unwrap();
+        let config = CreationConfig::default();
+        let walker = walker_of(&root, &config);
+        let mut walk = walker.walk();
+        walk_to_leaf(&mut walk);
+
+        let aside = temp.path().join("aside");
+        fs::rename(&root, &aside).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::rename(aside.join("d"), root.join("d")).unwrap();
+        fs::write(root.join("z"), "other").unwrap();
+
+        assert_eq!(changed_path(&mut walk), root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_link_retargeted_while_the_root_was_closed_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let real = temp.path().join("real");
+        nest(&real);
+        fs::write(real.join("z"), "real").unwrap();
+        let decoy = temp.path().join("decoy");
+        fs::create_dir(&decoy).unwrap();
+        fs::write(decoy.join("z"), "decoy").unwrap();
+        let link = temp.path().join("lnk");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let named = temp.path().join("lnk/");
+        let config = CreationConfig::default();
+        let walker = walker_of(&named, &config);
+        let mut walk = walker.walk();
+        walk_to_leaf(&mut walk);
+
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&decoy, &link).unwrap();
+
+        assert_eq!(changed_path(&mut walk), link);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_is_no_longer_a_directory_is_not_an_empty_walk() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let stat = SourceStat::lstat(&root).unwrap();
+        fs::remove_dir(&root).unwrap();
+        std::os::unix::fs::symlink(temp.path(), &root).unwrap();
+        let config = CreationConfig::default();
+        let walker = FilteredWalker::new(&root, stat, &config);
+
+        assert_eq!(changed_path(&mut walker.walk()), root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_walker_detects_symlink_cycles() {
@@ -1073,7 +1432,7 @@ mod tests {
 
         // Follow symlinks - walkdir handles cycle detection
         let config = CreationConfig::default().with_follow_symlinks(true);
-        let walker = FilteredWalker::new(root, &config);
+        let walker = walker_of(root, &config);
 
         // Collect all entries - should get an error for the cycle
         let results: Vec<_> = walker.walk().collect();
@@ -1103,7 +1462,7 @@ mod tests {
 
         let config = CreationConfig::default().with_max_file_size(crate::non_zero!(100));
 
-        let walker = FilteredWalker::new(root, &config);
+        let walker = walker_of(root, &config);
         let entries = walked_entries(&walker);
 
         let paths: Vec<_> = entries
@@ -1124,7 +1483,7 @@ mod tests {
         fs::write(root.join("src/main.rs"), "code").unwrap();
 
         let config = CreationConfig::default();
-        let walker = FilteredWalker::new(root, &config);
+        let walker = walker_of(root, &config);
         let entries = walked_entries(&walker);
 
         let main_entry = entries
@@ -1148,7 +1507,7 @@ mod tests {
 
         let config = CreationConfig::default().with_strip_prefix(Some(PathBuf::from("project")));
 
-        let walker = FilteredWalker::new(root, &config);
+        let walker = walker_of(root, &config);
         let entries = walked_entries(&walker);
 
         let main_entry = entries

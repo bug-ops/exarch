@@ -15,6 +15,7 @@ use super::replace::Restore;
 use super::replace::RestoreKind;
 use super::tar_ambiguity::TarRefusalKind;
 use super::types::ArchiveError;
+use super::types::ConflictRole;
 use super::types::DestinationStep;
 use super::types::OccupancyDetail;
 use super::types::OccupiedBy;
@@ -706,6 +707,7 @@ impl From<OccupancyDetail<'_>> for FfiDetail {
                     .map(|conflict| FfiOccupiedPath {
                         path: format_entry_path_for_error(&conflict.path),
                         occupant: conflict.occupant,
+                        role: conflict.role,
                     })
                     .collect(),
                 by,
@@ -766,6 +768,8 @@ pub struct FfiOccupiedPath {
     /// The kind of occupant, `None` when it vanished before the refusal
     /// probed it.
     pub occupant: Option<crate::PathOccupant>,
+    /// Whether `path` is the entry's own landing or a parent of it.
+    pub role: ConflictRole,
 }
 
 /// Two entry names the host filesystem treats as one, redacted for a binding.
@@ -1445,6 +1449,7 @@ mod tests {
                 conflicts: Box::new([FfiOccupiedPath {
                     path: "a".to_string(),
                     occupant: None,
+                    role: ConflictRole::Landing,
                 }]),
                 by: crate::OccupiedBy::Archive,
             }
@@ -1893,10 +1898,12 @@ mod tests {
                     FfiOccupiedPath {
                         path: "b".to_string(),
                         occupant: None,
+                        role: ConflictRole::Landing,
                     },
                     FfiOccupiedPath {
                         path: "a".to_string(),
                         occupant: None,
+                        role: ConflictRole::Landing,
                     },
                 ]),
                 by: crate::OccupiedBy::Existing,

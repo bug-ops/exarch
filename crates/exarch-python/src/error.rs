@@ -403,12 +403,16 @@ impl PyNameCollision {
 /// * `path` - The archive-relative path, as the archive spells it
 /// * `occupant` - `"file"`, `"directory"` or `"symlink"`; `None` when the
 ///   occupant vanished before the refusal probed it
+/// * `role` - `"landing"` when `path` is where the refused entry lands,
+///   `"parent"` when a non-directory above that place blocked the entry
 #[pyclass(name = "OccupiedPath", frozen, module = "exarch")]
 pub struct PyOccupiedPath {
     #[pyo3(get)]
     path: String,
     #[pyo3(get)]
     occupant: Option<String>,
+    #[pyo3(get)]
+    role: String,
 }
 
 #[pymethods]
@@ -416,15 +420,22 @@ impl PyOccupiedPath {
     // Exists so a pickled `OutputExistsError` (multiprocessing) revives its
     // `conflicts`.
     #[new]
-    #[pyo3(signature = (path, occupant=None))]
-    const fn new(path: String, occupant: Option<String>) -> Self {
-        Self { path, occupant }
+    #[pyo3(signature = (path, occupant=None, role="landing"))]
+    fn new(path: String, occupant: Option<String>, role: &str) -> Self {
+        Self {
+            path,
+            occupant,
+            role: role.to_owned(),
+        }
     }
 
-    fn __reduce__<'py>(&self, py: Python<'py>) -> (Bound<'py, PyType>, (String, Option<String>)) {
+    fn __reduce__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> (Bound<'py, PyType>, (String, Option<String>, String)) {
         (
             py.get_type::<Self>(),
-            (self.path.clone(), self.occupant.clone()),
+            (self.path.clone(), self.occupant.clone(), self.role.clone()),
         )
     }
 
@@ -433,7 +444,10 @@ impl PyOccupiedPath {
             .occupant
             .as_ref()
             .map_or_else(|| "None".to_owned(), |kind| format!("{kind:?}"));
-        format!("OccupiedPath(path={:?}, occupant={occupant})", self.path)
+        format!(
+            "OccupiedPath(path={:?}, occupant={occupant}, role={:?})",
+            self.path, self.role
+        )
     }
 }
 
@@ -442,6 +456,7 @@ impl From<FfiOccupiedPath> for PyOccupiedPath {
         Self {
             path: conflict.path,
             occupant: conflict.occupant.map(|kind| kind.as_str().to_owned()),
+            role: conflict.role.as_str().to_owned(),
         }
     }
 }
@@ -1673,14 +1688,15 @@ mod tests {
     }
 
     #[test]
-    fn test_occupied_path_repr_names_both_fields() {
+    fn test_occupied_path_repr_names_every_field() {
         let conflict = PyOccupiedPath {
             path: "d".to_owned(),
             occupant: Some("directory".to_owned()),
+            role: "parent".to_owned(),
         };
         assert_eq!(
             conflict.__repr__(),
-            "OccupiedPath(path=\"d\", occupant=\"directory\")"
+            "OccupiedPath(path=\"d\", occupant=\"directory\", role=\"parent\")"
         );
     }
 

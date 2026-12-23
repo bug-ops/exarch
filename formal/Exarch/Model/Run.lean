@@ -81,7 +81,8 @@ structure Entry where
   kind : Kind
 
 /-- How a directory came to exist: `020` FR-013 says parent directories are not announced to a
-sink, and is silent on a directory entry that names a directory a parent already made. -/
+sink, and a directory entry the archive names is delivered exactly once, also over a directory a
+parent already made (#1490). -/
 inductive DirOrigin where
   /-- Made by a directory entry. -/
   | named
@@ -166,7 +167,8 @@ inductive Unmodeled where
   /-- A directory entry meets a symlink that leads to a directory (or to another link): accepted
   by 001 FR-026, which needs link resolution. -/
   | dirOverSymlink
-  /-- A link target with a `..` component: the open question of #1459 and #1479. -/
+  /-- A link target with a `..` component: its resolution is spec 001's link resolution, which is
+  not modelled (#1459, #1479). -/
   | linkTargetDotDot
   deriving DecidableEq, Repr
 
@@ -257,8 +259,8 @@ def normComps (s : String) : Path := (splitName s).filter (fun c => c != "" && c
 /-- A name holds a `..` component. -/
 def hasDotDot (s : String) : Bool := (splitName s).contains ".."
 
-/-- A link target has a `..` component anywhere, leading or inner: the model does not decide any
-of them (#1459, #1479). -/
+/-- A link target has a `..` component anywhere, leading or inner: the link resolution of spec 001
+it needs is not modelled (#1459, #1479). -/
 def targetDotDot (s : String) : Bool := (splitName s).contains ".."
 
 /-- Bytes of a path. -/
@@ -356,8 +358,7 @@ def place (cfg : Config) (s : St) (p : Path) (n : Node) (hard : Bool) : Except H
           if hard then throw (occupantRefusal occ.node)
           else match n, occ.node with
             | .file c, .file _ => pure { s with tree := replace s.tree p (.file c) }
-            -- 003 FR-058 table (#1441): a symlink replaces a file; 022 FR-020 still lists it among
-            -- the refusals (#1493); the table is the newer text and wins
+            -- 022 FR-020, 003 FR-058 (#1441, #1493): a symlink replaces a file
             | .symlink a, .file _ => pure { s with tree := replace s.tree p (.symlink a) }
             | .symlink a, .symlink b =>
                 if a == b then pure { s with countUnsure := true }

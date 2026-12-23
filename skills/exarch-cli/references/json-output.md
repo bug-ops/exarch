@@ -12,7 +12,7 @@
     "kind": "PathTraversal",        // enum below
     "message": "...",
     "hint": "...",                  // optional; text mode prints it as HINT:
-    "conflicts": [{"path": "a/x.txt", "occupant": "file"}], // OutputExists from extract only
+    "conflicts": [{"path": "a/x.txt", "occupant": "file", "role": "landing"}], // OutputExists from extract only
     "by": "existing",               // OutputExists from extract; EXISTING_SYMLINK
     "io_kind": "PermissionDenied",  // IoError only
     "step": "create",               // IoError "Destination is not accessible" only
@@ -35,7 +35,7 @@
 ## Error fields
 
 - `hint`: remediation advice as its own string (several joined by `\n`); never embedded in `message`. A refusal no flag relaxes says so in its hint. A hint names only flags the command has.
-- `conflicts`: every conflicting destination path as an object `{path, occupant}`, uncapped, in path-component order (`a/b` before `a-b` before `a.c`); `message` lists only the first ten. `occupant` is `file`, `directory` or `symlink`, the kind found at that path, and is absent when it vanished before the refusal probed it. `message` agrees with it: its header names the shared kind (`1 destination directory already exists:`, `2 destination symlinks already exist:`) or says `paths` for mixed or unknown kinds, which are then marked `(kind)` per line. When `by` is `archive` it reads `N entry of the archive conflicts with an earlier entry:` instead, since nothing existed before the run.
+- `conflicts`: every conflicting destination path as an object `{path, occupant, role}`, uncapped, in path-component order (`a/b` before `a-b` before `a.c`); `message` lists only the first ten. `occupant` is `file`, `directory` or `symlink`, the kind found at that path, and is absent when it vanished before the refusal probed it. `role` is always present: `landing` (the path is where the entry would land) or `parent` (a non-directory above the landing blocks the entry). `message` agrees with it: its header names the shared kind (`1 destination directory already exists:`, `2 destination symlinks already exist:`) or says `paths` for mixed or unknown kinds, which are then marked `(kind)` per line. When `by` is `archive` it reads `N entry of the archive conflicts with an earlier entry:` instead, since nothing existed before the run.
 - `by`: who made what blocked the entry, `archive` (an earlier entry of the same run) or `existing` (already on disk). Present on an `OutputExists` that lists `conflicts` and on every `SecurityViolation` with `sub_code` `EXISTING_SYMLINK` (a symlink replaced, a symlink parent, or a symlink component); absent otherwise. It is one value per error: with several conflicts it is `archive` only when the refusal came from the run's own entries.
 - `IoError` with message `Destination is not accessible: <path>: <step>: <cause>`: `extract` could not reach `OUTPUT_DIR`; `<step>` is a phrase for the failing operation (for example `creating the directory`) and `<path>` is the path you passed. `error.step` carries the stable token of the same step (`resolve`, `create`, `open`, `list`, `write_access`, `stage`) and is present only on this error; branch on the token, not on the phrase. Fix the destination; nothing relaxes it.
 - `io_kind`: stable I/O class (`NotFound`, `PermissionDenied`, `StorageFull`, ..., `Other`), the same token the Python (`io_kind`) and Node (`ioKind`) bindings report.

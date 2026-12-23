@@ -6364,7 +6364,16 @@ fn test_sevenz_fifo_entry_is_refused_everywhere() {
 #[cfg(unix)]
 #[test]
 fn test_symlink_target_with_unresolvable_parent_components_is_rejected() {
-    for links in [[("a", "d/.."), ("d", ".")], [("d", "."), ("a", "d/..")]] {
+    for (links, message) in [
+        (
+            [("a", "d/.."), ("d", ".")],
+            "symlink target cannot be resolved",
+        ),
+        (
+            [("d", "."), ("a", "d/..")],
+            "has a link that escapes the destination",
+        ),
+    ] {
         let temp = TempDir::new().expect("failed to create temp dir");
         let archive = temp.path().join("pair.tar");
         let mut builder = tar::Builder::new(Vec::new());
@@ -6388,9 +6397,7 @@ fn test_symlink_target_with_unresolvable_parent_components_is_rejected() {
             .arg(&out)
             .assert()
             .code(1)
-            .stderr(predicate::str::contains(
-                "has a link that escapes the destination",
-            ));
+            .stderr(predicate::str::contains(message));
         exarch_cmd()
             .arg("verify")
             .arg("--allow-symlinks")
@@ -7917,9 +7924,9 @@ fn test_extract_conflicts_are_listed_in_path_component_order() {
     assert_eq!(
         json["error"]["conflicts"],
         serde_json::json!([
-            {"path": "a/b", "occupant": "file"},
-            {"path": "a-b", "occupant": "file"},
-            {"path": "a.c", "occupant": "file"},
+            {"path": "a/b", "occupant": "file", "role": "landing"},
+            {"path": "a-b", "occupant": "file", "role": "landing"},
+            {"path": "a.c", "occupant": "file", "role": "landing"},
         ]),
         "{json}"
     );
@@ -8046,8 +8053,8 @@ fn test_extract_conflicts_list_every_occupant_and_the_hint_only_the_unreplaceabl
     assert_eq!(
         json["error"]["conflicts"],
         serde_json::json!([
-            {"path": "blocked", "occupant": "directory"},
-            {"path": "plain", "occupant": "file"},
+            {"path": "blocked", "occupant": "directory", "role": "landing"},
+            {"path": "plain", "occupant": "file", "role": "landing"},
         ]),
         "{json}"
     );

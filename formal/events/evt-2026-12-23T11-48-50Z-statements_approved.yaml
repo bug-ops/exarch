@@ -1,0 +1,12 @@
+event: statements_approved
+id: evt-2026-12-23T11-48-50Z-statements_approved
+created: "2026-12-23T11:48:50Z"
+package: Exarch
+commit: d395ebd5a4550fcca63fad155f2fed55d9951e5b
+dirty: true
+produced_by: "Andrei G."
+requirements: ["023/FR-013", "023/FR-021", "030/FR-002"]
+approved_by: "Andrei G."
+method: ask-user-question
+previous_approval: evt-2026-12-21T14-39-49Z-statements_approved
+statements_sha256: a08fca3b5cf542966a62e70ec9a6ceefa9559d0cbea0375b2c7d3ed62a33c97e

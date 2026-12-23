@@ -358,9 +358,10 @@ impl<'a> ValidatorCore<'a> {
         landing: &Path,
         opened: OpenedKind,
         made_by_run: impl FnOnce() -> bool,
+        same_file: impl FnOnce(&Path) -> bool,
     ) -> Result<()> {
         self.claims
-            .require_written(link, target, landing, opened, made_by_run)
+            .require_written(link, target, landing, opened, made_by_run, same_file)
     }
 
     /// Records that the run wrote a file at `landing`.

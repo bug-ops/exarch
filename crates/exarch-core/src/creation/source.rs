@@ -4,6 +4,7 @@
 use crate::ArchiveError;
 use crate::IoContext;
 use crate::Result;
+use crate::creation::open::LinkPolicy;
 use crate::creation::open::SourceChangedMidRead;
 use crate::creation::progress::CancelledMidEntry;
 #[cfg(unix)]
@@ -95,16 +96,15 @@ impl SourceStat {
         rustix::fs::fstat(dir.as_fd()).map(Self).map_err(Into::into)
     }
 
-    /// The stat of `name` inside `dir`, following a link at its end only when
-    /// `follow` is set.
-    pub(crate) fn at(dir: &Dir, name: &std::ffi::OsStr, follow: bool) -> io::Result<Self> {
+    /// The stat of `name` inside `dir`, following a link at its end as `links`
+    /// says.
+    pub(crate) fn at(dir: &Dir, name: &std::ffi::OsStr, links: LinkPolicy) -> io::Result<Self> {
         use rustix::fs::AtFlags;
         use std::os::fd::AsFd;
 
-        let flags = if follow {
-            AtFlags::empty()
-        } else {
-            AtFlags::SYMLINK_NOFOLLOW
+        let flags = match links {
+            LinkPolicy::Follow => AtFlags::empty(),
+            LinkPolicy::Refuse => AtFlags::SYMLINK_NOFOLLOW,
         };
         rustix::fs::statat(dir.as_fd(), name, flags)
             .map(Self)
@@ -245,13 +245,12 @@ impl SourceStat {
         })
     }
 
-    /// The stat of `name` inside `dir`, following a link at its end only when
-    /// `follow` is set.
-    pub(crate) fn at(dir: &Dir, name: &std::ffi::OsStr, follow: bool) -> io::Result<Self> {
-        if follow {
-            dir.metadata(name)
-        } else {
-            dir.symlink_metadata(name)
+    /// The stat of `name` inside `dir`, following a link at its end as `links`
+    /// says.
+    pub(crate) fn at(dir: &Dir, name: &std::ffi::OsStr, links: LinkPolicy) -> io::Result<Self> {
+        match links {
+            LinkPolicy::Follow => dir.metadata(name),
+            LinkPolicy::Refuse => dir.symlink_metadata(name),
         }
         .map(|metadata| Self::of_walkdir(&metadata))
     }

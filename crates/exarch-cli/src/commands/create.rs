@@ -17,6 +17,7 @@ use exarch_core::EntryPattern;
 use exarch_core::Limit;
 use exarch_core::OutputFile;
 use exarch_core::Parallelism;
+use exarch_core::non_zero_u64;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 
@@ -33,10 +34,11 @@ pub fn execute(
 ) -> CommandResult {
     let guard = interrupt::install(&args.output, interrupt::Run::Create, mode);
 
-    let max_file_size = match args.max_file_size {
-        Some(size) => Limit::<NonZeroU64>::parse(ConfigSetting::MaxFileSize, size)?,
-        None => Limit::Unbounded,
-    };
+    let max_file_size: Limit<NonZeroU64> = args
+        .max_file_size
+        .map(|size| non_zero_u64(ConfigSetting::MaxFileSize, size))
+        .transpose()?
+        .into();
 
     // Build config
     let mut config = CreationConfig::default()

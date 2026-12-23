@@ -253,6 +253,14 @@ pub enum Malformation {
         /// The longest the table may be for this header.
         max: u64,
     },
+    /// The 7z header ends past the end of the file, as in a truncated archive
+    /// or the first volume of a split one.
+    SevenZHeaderBeyondEnd {
+        /// The offset one past the last byte of the header.
+        end: u64,
+        /// The length of the file.
+        len: u64,
+    },
     /// `sevenz-rust2` cannot parse the 7z header.
     SevenZHeaderUnreadable {
         /// The reader's description of the failure.
@@ -316,6 +324,7 @@ impl Malformation {
             | Self::SevenZEntryDataUnreadable { .. }
             | Self::SevenZPackStreamOffsetMismatch { .. }
             | Self::SevenZHeaderTableTooLarge { .. }
+            | Self::SevenZHeaderBeyondEnd { .. }
             | Self::SevenZHeaderUnreadable { .. }
             | Self::SevenZLinkEntriesOutOfOrder
             | Self::SevenZLibraryError { .. } => Some(C::SevenZReader),
@@ -453,6 +462,12 @@ impl fmt::Display for Malformation {
                 f,
                 "failed to open 7z archive: the header declares {declared} {table}, more than \
                  the {max} its contents allow"
+            ),
+            Self::SevenZHeaderBeyondEnd { end, len } => write!(
+                f,
+                "failed to open 7z archive: the header ends at byte {end}, past the end of the \
+                 file ({len} bytes): the file is truncated or is the first volume of a split \
+                 archive"
             ),
             Self::SevenZHeaderUnreadable { detail } => {
                 write!(f, "failed to open 7z archive: {detail}")
@@ -721,6 +736,12 @@ mod tests {
                 },
                 "failed to open 7z archive: the header declares 9 sub-streams, more than the 4 \
                  its contents allow",
+                Some(C::SevenZReader),
+            ),
+            (
+                Malformation::SevenZHeaderBeyondEnd { end: 40, len: 32 },
+                "failed to open 7z archive: the header ends at byte 40, past the end of the file \
+                 (32 bytes): the file is truncated or is the first volume of a split archive",
                 Some(C::SevenZReader),
             ),
             (

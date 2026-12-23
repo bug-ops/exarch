@@ -935,7 +935,7 @@ fn unresolvable_parent_components_are_refused_in_both_orders() {
         let err = extract_archive(&path, out.path(), &allow_symlinks()).unwrap_err();
 
         if order == 0 {
-            assert_matches!(err, ArchiveError::SymlinkEscape { .. });
+            assert_matches!(err, ArchiveError::SecurityViolation { .. });
             assert!(dir_is_empty(&out));
         } else {
             assert_matches!(partial_source(err), ArchiveError::SymlinkEscape { .. });
@@ -977,7 +977,7 @@ fn a_target_with_two_unresolvable_parent_components_is_refused_before_any_write(
 
     let err = extract_archive(&path, out.path(), &allow_symlinks()).unwrap_err();
 
-    assert_matches!(err, ArchiveError::SymlinkEscape { .. });
+    assert_matches!(err, ArchiveError::SecurityViolation { .. });
     assert!(dir_is_empty(&out));
 }
 

@@ -286,7 +286,7 @@ Extract an archive to the specified directory with security validation.
 | `ZipBombError` | Potential zip bomb detected |
 | `QuotaExceededError` | Resource quota exceeded |
 | `SecurityViolationError` | Security policy violation; `by` says who made the symlink of an `EXISTING_SYMLINK` refusal |
-| `OutputExistsError` | An extraction met an occupied destination (`conflicts` is a `list[OccupiedPath]` of `path` and `occupant`), or a creation output exists. A destination below a file raises `NotADirectoryError` |
+| `OutputExistsError` | An extraction met an occupied destination (`conflicts` is a `list[OccupiedPath]` of `path`, `occupant` and `role`: `"landing"` where the entry lands, `"parent"` for a non-directory above it), or a creation output exists. A destination below a file raises `NotADirectoryError` |
 | `UnsupportedFormatError` | Archive format not supported |
 | `UnknownFormatError` | Archive format cannot be determined from path or magic bytes (subclass of `UnsupportedFormatError`) |
 | `InvalidArchiveError` | Archive is corrupted |

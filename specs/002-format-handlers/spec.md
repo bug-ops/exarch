@@ -8,7 +8,7 @@ tags:
   - archive
   - rust
 created: 2026-05-20
-updated: 2026-12-20
+updated: 2026-12-23
 status: implemented
 related:
   - "[[constitution]]"
@@ -423,6 +423,7 @@ Creation has no trait: `CreateRequest::create(&OutputFile, sources)`, `write(Arc
 | 7z reparse-point entry, FIFO, socket, device, undefined Unix type, kind contradiction or empty name | `SecurityViolation` before any write (0.7.0, FR-043) |
 | 7z Unix-mode symlink | Created by `extract` only under `allow_symlinks` after its target passes the symlink policy; `list` reads the target only on request (0.7.0, FR-043) |
 | 7z header with streams info and no files info | `InvalidArchive` from `list`, `verify` and `extract` (0.7.0, #752; see [[018-7z-stream-map-panic/spec]]) |
+| 7z whose next header ends past the file (truncated, or the first volume of a split archive) | `InvalidArchive(SevenZHeaderBeyondEnd { end, len })`, sub-code `SEVENZ_READER`, "the header ends at byte {end}, past the end of the file"; for a name like `name.7z.001` the CLI hint says to join the volumes (on Windows with `copy /b`); a start-header checksum failure or an unsupported version keeps its earlier error (#1472) |
 | 7z block whose decoder memory exceeds `max_decoder_memory`, or a solid block over `max_solid_compression_ratio` | Refused (decoder memory before any byte is decoded; the solid ratio from the header's declared sizes) (0.7.0, FR-044) |
 | 7z header whose declared size exceeds `min(max_decoder_memory, 256 bytes per max_file_count entry + 64 KiB)`, or whose raw size, decoded size or coder dictionary exceeds `max_decoder_memory` | `QuotaExceeded { HeaderSize }` when the cap derived from `max_file_count` trips, `QuotaExceeded { DecoderMemory }` when `max_decoder_memory` or the library's own check trips, from `list`, `verify` and `extract` at open, before the header is parsed where the size is declared (FR-069, #674) |
 | 7z header that declares more entries than `max_file_count` plus a small allowance | `QuotaExceeded { HeaderEntryCount }` (sub-code `HEADER_ENTRY_COUNT`) from `list`, `verify` and `extract` at open, before the entry table is built (FR-069) |

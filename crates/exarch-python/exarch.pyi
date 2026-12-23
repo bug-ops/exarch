@@ -53,6 +53,7 @@ _MarkState = Literal[
 ]
 _OccupiedBy = Literal["existing", "archive"]
 _PathOccupant = Literal["file", "directory", "symlink"]
+_ConflictRole = Literal["landing", "parent"]
 _DestinationStep = Literal["resolve", "create", "open", "list", "write_access", "stage"]
 _Restore = Literal["not_needed", "restored", "failed"]
 _ProtectedPath = Literal["filesystem_root", "archive_ancestor", "working_directory"]
@@ -2780,7 +2781,9 @@ class OccupiedPath:
     Constructible so a pickled ``OutputExistsError`` revives its ``conflicts``.
     """
 
-    def __new__(cls, path: str, occupant: str | None = None) -> OccupiedPath: ...
+    def __new__(
+        cls, path: str, occupant: str | None = None, role: str = "landing"
+    ) -> OccupiedPath: ...
     @property
     def path(self) -> str:
         """The archive-relative path, as the archive spells it."""
@@ -2792,6 +2795,15 @@ class OccupiedPath:
         What occupies the path: ``"file"``, ``"directory"`` or ``"symlink"``
         (a future core value reads as a plain ``str``); ``None`` when the
         occupant vanished before the refusal probed it.
+        """
+        ...
+
+    @property
+    def role(self) -> _ConflictRole | str:
+        """
+        ``"landing"`` when ``path`` is where the refused entry lands,
+        ``"parent"`` when a non-directory above that place blocked the entry
+        (a future core value reads as a plain ``str``).
         """
         ...
 

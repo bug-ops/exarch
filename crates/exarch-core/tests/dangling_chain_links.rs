@@ -62,6 +62,23 @@ fn verify_symlink_to_dangling_symlink_is_accepted() {
     }
 }
 
+#[test]
+fn verify_followed_link_does_not_look_up_names_below_a_missing_one() {
+    let tar = tar_archive(&[
+        tar_file("s", b"x"),
+        tar_symlink("a", "m/s/x"),
+        tar_symlink("l", "a"),
+    ]);
+    let zip = zip_archive(vec![
+        zip_file("s", b"x"),
+        zip_symlink("a", "m/s/x"),
+        zip_symlink("l", "a"),
+    ]);
+    for (format, bytes) in [(Format::Tar, tar), (Format::Zip, zip)] {
+        run(format, &bytes, &config()).assert_accepted(&format!("{format:?} m/s/x"));
+    }
+}
+
 /// Guards: these stay refused, as a target that cannot be resolved.
 #[test]
 fn extract_symlink_that_cannot_be_resolved_is_refused_as_unresolvable() {
@@ -90,13 +107,13 @@ fn extract_symlink_that_cannot_be_resolved_is_refused_as_unresolvable() {
 
 /// A `..` that leaves a name that is not a directory leaves the parent chain.
 #[test]
-fn extract_dot_dot_over_a_missing_name_off_the_parent_chain_stays_an_escape() {
-    let escape = Refusal {
-        code: ErrorCode::SymlinkEscape,
-        sub_code: None,
+fn extract_dot_dot_over_a_missing_name_off_the_parent_chain_is_unresolvable() {
+    let unresolvable = Refusal {
+        code: ErrorCode::SecurityViolation,
+        sub_code: Some("LINK_TARGET"),
         io_kind: None,
     };
     let entries = vec![tar_symlink("a", "b"), tar_symlink("l", "a/..")];
     run(Format::Tar, &tar_archive(&entries), &config())
-        .assert_refused("dot dot over a missing name", &escape);
+        .assert_refused("dot dot over a missing name", &unresolvable);
 }

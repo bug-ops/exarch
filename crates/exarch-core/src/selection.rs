@@ -17,6 +17,7 @@ mod landing_name;
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::cell::OnceCell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -39,6 +40,7 @@ use crate::pattern::EntryPattern;
 use crate::pattern::PatternList;
 use crate::pattern::normalized;
 use crate::security::fs_view::LinkKind;
+use crate::security::fs_view::PathModel;
 use crate::security::hardlink::NotExtractedTarget;
 use crate::security::hardlink::hardlink_target_missing;
 use crate::security::validator::NodeKind;
@@ -440,26 +442,13 @@ impl EntrySelection {
         hits.require_all_matched(self)
     }
 
-    /// The hardlink target to validate for the link entry `link`, mapped as an
-    /// entry name is, or the refusal for a target the extraction does not
-    /// write.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Violation::HardlinkTargetNotExtracted`] for a target that is
-    /// not selected or is stripped away, and the refusal of
-    /// [`Self::map_link_target`] otherwise.
-    pub(crate) fn mapped_link_target<'t>(
-        &self,
-        link: &Path,
-        target: &'t Path,
-        absolute: Admit,
-    ) -> Result<Cow<'t, Path>> {
-        match self.map_link_target(target, absolute)? {
-            TargetMapping::Unchanged => Ok(Cow::Borrowed(target)),
-            TargetMapping::Mapped(mapped) => Ok(Cow::Owned(mapped)),
-            TargetMapping::NotExtracted => Err(NotExtractedTarget::new(link, target).refusal()),
-        }
+    /// Whether the patterns leave out the file at `landing`, the resolved
+    /// location of a hardlink target.
+    pub(crate) fn leaves_out(&self, landing: &Path) -> bool {
+        matches!(
+            self.decide(landing, EntryShape::File, None),
+            Ok(Decision::Skip(_))
+        )
     }
 
     /// Maps the target of a hardlink, an archive path, as the entry names are
@@ -472,11 +461,18 @@ impl EntrySelection {
     /// a selection. A target with no normal component is returned unchanged for
     /// its own validation to refuse with the same typed error.
     ///
+    /// A target holding `..` cannot be matched lexically. Where names are kept
+    /// it is matched after it is resolved ([`TargetMapping::ByLanding`]).
+    ///
     /// # Errors
     ///
-    /// Returns [`ArchiveError::PathTraversal`] for a target holding `..`, which
-    /// cannot be matched against patterns or stripped lexically.
-    pub(crate) fn map_link_target(&self, target: &Path, absolute: Admit) -> Result<TargetMapping> {
+    /// Returns [`ArchiveError::PathTraversal`] for a target holding `..` under
+    /// strip or flatten, which cannot rewrite it lexically.
+    pub(crate) fn map_link_target(
+        &self,
+        target: &Path,
+        absolute: Admit,
+    ) -> Result<TargetMapping<'_>> {
         if self.is_default() {
             return Ok(TargetMapping::Unchanged);
         }
@@ -485,6 +481,9 @@ impl EntrySelection {
         for component in target.components() {
             match component {
                 Component::Normal(name) => normalized.push(name),
+                Component::ParentDir if self.rewrite == PathRewrite::Keep => {
+                    return Ok(TargetMapping::ByLanding(self));
+                }
                 Component::ParentDir => {
                     return Err(ArchiveError::PathTraversal {
                         path: target.to_path_buf(),
@@ -599,7 +598,10 @@ impl Rewritten {
 
 /// What the selection makes of a hardlink target.
 #[derive(Debug)]
-pub(crate) enum TargetMapping {
+pub(crate) enum TargetMapping<'s> {
+    /// Resolve the target first, then match where it lands against these
+    /// patterns.
+    ByLanding(&'s EntrySelection),
     /// Validate the target as it is.
     Unchanged,
     /// Validate this destination-relative path instead.
@@ -674,6 +676,34 @@ enum Landed {
     Directory,
 }
 
+/// What any spelling that folds to one key holds there. When several spellings
+/// share a key the greatest one wins, so a written file is never hidden.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Folded {
+    /// Only a link entry is admitted there.
+    Link,
+    /// A file entry is admitted there, nothing is written.
+    Claimed,
+    /// A directory entry is admitted there.
+    Directory,
+    /// The run wrote a file, under this spelling.
+    Written(PathBuf),
+}
+
+/// Records `held` under `key` unless a greater value is there.
+fn hold(index: &mut BTreeMap<PathBuf, Folded>, key: PathBuf, held: Folded) {
+    let slot = index.entry(key).or_insert(Folded::Link);
+    if held > *slot {
+        *slot = held;
+    }
+}
+
+/// Whether the first path after `directory` lies below it, which in path order
+/// means some path does.
+fn starts_below(first: Option<&PathBuf>, directory: &Path) -> bool {
+    first.is_some_and(|path| path.starts_with(directory))
+}
+
 /// What `fstat` found at a hardlink target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenedKind {
@@ -705,6 +735,11 @@ pub(crate) enum OpenedKind {
 /// bytes. Collisions are recorded only under a rewriting selection: without
 /// one a repeated name is a duplicate, handled by the existing-files policy.
 ///
+/// Where the host folds names, a target spelled in another case or
+/// normalization than its entry is found through a second index keyed by the
+/// folded landing, built only once a hardlink needs it. It is a hint: a file it
+/// names passes only when the target that was opened is that very file.
+///
 /// Only a hardlink consults the record, so nothing is kept while hardlinks
 /// are refused. Otherwise it holds one slot per admitted file entry, which
 /// `max_file_count` bounds; `Limit::Unbounded` is the caller's opt-out of
@@ -718,6 +753,9 @@ pub(crate) struct LandingClaims {
     /// hold. An ordered set, so a directory is implied when the first key
     /// after it lies below it: one key per entry, whatever the depth.
     linked: RefCell<BTreeSet<PathBuf>>,
+    /// The rule names are folded by.
+    model: PathModel,
+    folded: OnceCell<RefCell<BTreeMap<PathBuf, Folded>>>,
 }
 
 /// The spelling a landing is recorded and looked up under: a leading `./`
@@ -735,6 +773,8 @@ impl LandingClaims {
             landed: RefCell::default(),
             ambiguous: RefCell::default(),
             linked: RefCell::default(),
+            model: PathModel::Host,
+            folded: OnceCell::new(),
         }
     }
 
@@ -751,21 +791,65 @@ impl LandingClaims {
     /// Whether an admitted entry lands below `directory`, which makes it a
     /// directory the archive implies.
     fn implies(&self, directory: &Path) -> bool {
-        let below = |first: Option<&Path>| first.is_some_and(|path| path.starts_with(directory));
         let after = (Bound::Excluded(directory), Bound::Unbounded);
-        below(
+        starts_below(
             self.landed
                 .borrow()
                 .range::<Path, _>(after)
                 .next()
-                .map(|(path, _)| path.as_path()),
-        ) || below(
-            self.linked
-                .borrow()
-                .range::<Path, _>(after)
-                .next()
-                .map(PathBuf::as_path),
+                .map(|(path, _)| path),
+            directory,
+        ) || starts_below(
+            self.linked.borrow().range::<Path, _>(after).next(),
+            directory,
         )
+    }
+
+    fn folded_key(&self, landing: &Path) -> PathBuf {
+        landing
+            .components()
+            .map(|component| self.model.name_key(component.as_os_str()))
+            .collect()
+    }
+
+    /// The folded index, built from the claims on first use; `None` where
+    /// folding changes no name.
+    fn folded(&self) -> Option<&RefCell<BTreeMap<PathBuf, Folded>>> {
+        self.model.folds_names().then(|| {
+            self.folded.get_or_init(|| {
+                let mut index = BTreeMap::new();
+                for (path, landed) in self.landed.borrow().iter() {
+                    let held = match landed {
+                        Landed::Claimed => Folded::Claimed,
+                        Landed::Written => Folded::Written(path.clone()),
+                        Landed::Directory => Folded::Directory,
+                    };
+                    hold(&mut index, self.folded_key(path), held);
+                }
+                for path in self.linked.borrow().iter() {
+                    hold(&mut index, self.folded_key(path), Folded::Link);
+                }
+                RefCell::new(index)
+            })
+        })
+    }
+
+    /// Whether an entry names `landing` as a directory or implies it, under
+    /// any spelling.
+    fn names_directory(&self, landing: &Path, held: Option<Landed>) -> bool {
+        if held == Some(Landed::Directory) || self.implies(landing) {
+            return true;
+        }
+        self.folded().is_some_and(|index| {
+            let key = self.folded_key(landing);
+            let index = index.borrow();
+            let after = (Bound::Excluded(key.as_path()), Bound::Unbounded);
+            index.get(&key) == Some(&Folded::Directory)
+                || starts_below(
+                    index.range::<Path, _>(after).next().map(|(path, _)| path),
+                    &key,
+                )
+        })
     }
 
     /// Records that a file entry is admitted for `landing`.
@@ -807,6 +891,13 @@ impl LandingClaims {
         } else {
             landed.insert(landing.to_path_buf(), Landed::Written);
         }
+        if let Some(index) = self.folded.get() {
+            hold(
+                &mut index.borrow_mut(),
+                self.folded_key(landing),
+                Folded::Written(landing.to_path_buf()),
+            );
+        }
     }
 
     /// Fails unless the run wrote the file at `landing`, where `target` is how
@@ -815,8 +906,9 @@ impl LandingClaims {
     ///
     /// A landing the claims do not hold as written may still be a file the run
     /// made under another spelling (a case variant on a case-insensitive
-    /// volume): `made_by_run` settles that from the file itself, and is asked
-    /// only then.
+    /// volume). `made_by_run` settles that from the file itself; past the run
+    /// record, `same_file` says whether the written spelling the folded index
+    /// holds names the file that was opened. Both are asked only when needed.
     ///
     /// # Errors
     ///
@@ -830,16 +922,28 @@ impl LandingClaims {
         landing: &Path,
         opened: OpenedKind,
         made_by_run: impl FnOnce() -> bool,
+        same_file: impl FnOnce(&Path) -> bool,
     ) -> Result<()> {
-        let held = self.landed.borrow().get(landing_key(landing)).copied();
-        let named_directory = opened == OpenedKind::Directory
-            && (held == Some(Landed::Directory) || self.implies(landing_key(landing)));
-        if held == Some(Landed::Written) || named_directory || made_by_run() {
+        let landing = landing_key(landing);
+        let held = self.landed.borrow().get(landing).copied();
+        if held == Some(Landed::Written)
+            || (opened == OpenedKind::Directory && self.names_directory(landing, held))
+            || made_by_run()
+        {
             return Ok(());
         }
-        Err(match held {
-            Some(_) => NotExtractedTarget::new(link, target).refusal(),
-            None => hardlink_target_missing(target),
+        let variant = self
+            .folded()
+            .and_then(|index| index.borrow().get(&self.folded_key(landing)).cloned());
+        if let Some(Folded::Written(spelling)) = &variant
+            && same_file(spelling)
+        {
+            return Ok(());
+        }
+        Err(if held.is_some() || variant == Some(Folded::Claimed) {
+            NotExtractedTarget::new(link, target).refusal()
+        } else {
+            hardlink_target_missing(target)
         })
     }
 
@@ -1167,6 +1271,7 @@ mod tests {
                     Path::new(spelling),
                     OpenedKind::Regular,
                     || false,
+                    |_| false,
                 )
                 .unwrap();
         }
@@ -1183,6 +1288,7 @@ mod tests {
                 Path::new("x"),
                 opened,
                 || false,
+                |_| false,
             )
         };
 
@@ -1221,6 +1327,7 @@ mod tests {
                 Path::new("x"),
                 OpenedKind::Directory,
                 || false,
+                |_| false,
             )
             .unwrap_err();
 
@@ -1228,6 +1335,81 @@ mod tests {
             err,
             ArchiveError::InvalidArchive(crate::Malformation::HardlinkTargetAbsent { .. })
         );
+    }
+
+    /// Claims that fold names on every host, after `files` were claimed and
+    /// `written` written.
+    fn folding_claims(files: &[&str], written: &[&str]) -> LandingClaims {
+        let claims = LandingClaims {
+            model: PathModel::Portable,
+            ..LandingClaims::new(Admit::Allow)
+        };
+        for file in files {
+            claims.claim(&EntrySelection::default(), Path::new(file));
+        }
+        for file in written {
+            claims.note_written(Path::new(file));
+        }
+        claims
+    }
+
+    fn require_folded(
+        claims: &LandingClaims,
+        target: &str,
+        opened: OpenedKind,
+        same: &str,
+    ) -> Result<()> {
+        claims.require_written(
+            Path::new("h"),
+            Path::new(target),
+            Path::new(target),
+            opened,
+            || false,
+            |spelling| spelling == Path::new(same),
+        )
+    }
+
+    #[test]
+    fn a_written_spelling_wins_over_a_skipped_one_and_has_to_be_the_opened_file() {
+        for files in [&["A"][..], &["A", "a"][..]] {
+            let claims = folding_claims(files, &["A"]);
+            require_folded(&claims, "a", OpenedKind::Regular, "A").unwrap();
+        }
+
+        let foreign = folding_claims(&["A"], &["A"]);
+        assert_matches!(
+            require_folded(&foreign, "a", OpenedKind::Regular, "none"),
+            Err(ArchiveError::InvalidArchive(
+                crate::Malformation::HardlinkTargetAbsent { .. }
+            ))
+        );
+    }
+
+    #[test]
+    fn a_skipped_file_under_another_spelling_was_not_extracted() {
+        let claims = folding_claims(&["A"], &[]);
+        assert_matches!(
+            require_folded(&claims, "a", OpenedKind::Regular, "none"),
+            Err(ArchiveError::SecurityViolation { .. })
+        );
+    }
+
+    #[test]
+    fn writes_after_the_index_is_built_are_found() {
+        let claims = folding_claims(&["B"], &[]);
+        require_folded(&claims, "a", OpenedKind::Regular, "A").unwrap_err();
+        claims.note_written(Path::new("A"));
+        require_folded(&claims, "a", OpenedKind::Regular, "A").unwrap();
+    }
+
+    #[test]
+    fn a_directory_is_named_or_implied_under_any_spelling() {
+        let claims = folding_claims(&["X/y"], &[]);
+        claims.claim_directory(Path::new("D"));
+        claims.claim_link(Path::new("L/s"));
+        for directory in ["x", "d", "l"] {
+            require_folded(&claims, directory, OpenedKind::Directory, "none").unwrap();
+        }
     }
 
     #[test]

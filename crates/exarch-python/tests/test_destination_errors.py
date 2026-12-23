@@ -231,7 +231,7 @@ def test_conflict_is_a_frozen_typed_value(temp_dir):
 
     (conflict,) = info.value.conflicts
     assert isinstance(conflict, exarch.OccupiedPath)
-    assert repr(conflict) == 'OccupiedPath(path="d", occupant="directory")'
+    assert repr(conflict) == 'OccupiedPath(path="d", occupant="directory", role="landing")'
     with pytest.raises(AttributeError):
         conflict.path = "other"
 

@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -21,6 +22,7 @@ use crate::security::fs_view::ModelRoot;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
 use crate::security::fs_view::relative_below;
+use crate::selection::EntrySelection;
 use crate::selection::TargetMapping;
 #[cfg(any(test, feature = "testing"))]
 use crate::types::DestDir;
@@ -116,6 +118,22 @@ impl NotExtractedTarget {
     }
 }
 
+/// `target` with every `..` applied to the name before it, without looking
+/// anything up.
+fn lexical_form(target: &Path) -> PathBuf {
+    let mut form = PathBuf::new();
+    for component in target.components() {
+        match component {
+            Component::ParentDir => {
+                form.pop();
+            }
+            Component::Normal(name) => form.push(name),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    form
+}
+
 /// The first-pass verdict on a hardlink's target.
 #[derive(Debug)]
 pub(crate) enum LinkedTarget {
@@ -185,7 +203,7 @@ impl HardlinkTarget {
     pub fn has_parent_dir(&self) -> bool {
         self.0
             .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+            .any(|c| matches!(c, Component::ParentDir))
     }
 
     /// Names the target below `dest` for a read-only probe.
@@ -387,12 +405,15 @@ impl HardlinkTracker {
     pub(crate) fn check_mapped_in<V: FsView>(
         link: LinkNames<'_>,
         raw_target: &Path,
-        mapping: TargetMapping,
+        mapping: TargetMapping<'_>,
         root: &V::Root,
         config: &SecurityConfig,
         view: &V,
     ) -> Result<LinkedTarget> {
         let target = match mapping {
+            TargetMapping::ByLanding(selection) => {
+                return Self::check_by_landing(link, raw_target, selection, root, config, view);
+            }
             TargetMapping::Unchanged => Cow::Borrowed(raw_target),
             TargetMapping::Mapped(mapped) => Cow::Owned(mapped),
             TargetMapping::NotExtracted => {
@@ -402,6 +423,33 @@ impl HardlinkTracker {
             }
         };
         Self::check_target_in(link.landing, &target, root, config, view).map(LinkedTarget::Checked)
+    }
+
+    /// Resolves `raw_target`, then matches the location it resolves to against
+    /// the patterns of `selection`. An escape wins over the selection.
+    fn check_by_landing<V: FsView>(
+        link: LinkNames<'_>,
+        raw_target: &Path,
+        selection: &EntrySelection,
+        root: &V::Root,
+        config: &SecurityConfig,
+        view: &V,
+    ) -> Result<LinkedTarget> {
+        let checked = Self::check_target_in(link.landing, raw_target, root, config, view);
+        let landing = match &checked {
+            Ok(checked) => relative_below(&checked.resolved, root.as_path()).map(Cow::Borrowed),
+            // The lexical form only picks the refusal; it never accepts.
+            Err(ArchiveError::SecurityViolation {
+                kind: Violation::LinkTargetUnresolvable(LinkKind::Hardlink),
+            }) => Some(Cow::Owned(lexical_form(raw_target))),
+            Err(_) => None,
+        };
+        if landing.is_some_and(|landing| selection.leaves_out(&landing)) {
+            return Ok(LinkedTarget::NotExtracted(NotExtractedTarget::new(
+                link.entry, raw_target,
+            )));
+        }
+        checked.map(LinkedTarget::Checked)
     }
 
     /// Checks the target of a hardlink at `link_path` without vetting the
@@ -419,6 +467,10 @@ impl HardlinkTracker {
         view: &V,
     ) -> Result<CheckedHardlink> {
         require_hardlinks_allowed(config)?;
+
+        view.path_model()
+            .check_link_target_length(target, LinkKind::Hardlink)
+            .map_err(ArchiveError::Io)?;
 
         // Reject empty targets: they do not point anywhere.
         if target.is_empty() {
@@ -449,9 +501,6 @@ impl HardlinkTracker {
             kind: LinkKind::Hardlink,
         };
         check_target_components(target, site, view.path_model(), config)?;
-        view.path_model()
-            .check_link_target_length(target, LinkKind::Hardlink)
-            .map_err(ArchiveError::Io)?;
 
         // Also reject absolute targets (redundant with above, but keeps
         // existing check)

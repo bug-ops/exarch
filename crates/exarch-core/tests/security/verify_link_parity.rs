@@ -252,7 +252,7 @@ fn symlink_over_earlier_file_is_checked_as_replacement() {
         report
             .issues()
             .iter()
-            .any(|i| i.category() == IssueCategory::SymlinkEscape)
+            .any(|i| i.category() == IssueCategory::SecurityPolicy)
     );
 }
 

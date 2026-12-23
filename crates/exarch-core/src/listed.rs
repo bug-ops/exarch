@@ -13,9 +13,12 @@
 //! and checking the file a second time. A 7z archive is kept open too, with
 //! its parsed header and the key of an encrypted header.
 //!
+//! Every format keeps the file the list pass opened, so extraction never opens
+//! the path again: a file renamed onto it after the listing is not extracted.
+//!
 //! The spool is an optimisation only. Whenever it cannot be trusted to equal
-//! what a fresh decode yields, extraction decodes the archive again, exactly as
-//! it would without it:
+//! what a fresh decode yields, extraction decodes the kept file again, exactly
+//! as it would without it:
 //!
 //! - the decoder failed, or did not reach its end, while the list pass and the
 //!   drain behind it read the stream;
@@ -53,7 +56,6 @@ use crate::Result;
 use crate::SecurityConfig;
 use crate::Staging;
 use crate::api::extract_tar_stream;
-use crate::api::extract_validated;
 use crate::closed_enum::closed_enum;
 use crate::config::ExtractionOptions;
 use crate::encryption::Credentials;
@@ -74,7 +76,6 @@ use crate::formats::zip::ZipArchive;
 use crate::inspection::ArchiveManifest;
 use crate::inspection::integrity::TarTrailer;
 use crate::inspection::list::ListPass;
-use crate::inspection::list::list_detected;
 use crate::inspection::list::list_tar_stream;
 use crate::mark::MarkScope;
 use crate::reader::SeekableFormat;
@@ -110,22 +111,22 @@ const fn replays(codec: CompressionCodec) -> bool {
 
 /// What a list pass kept for extraction.
 enum Kept {
-    Nothing,
-    TarSpool(Spool, SourceFile, CompressionCodec),
+    Tar {
+        source: SourceFile,
+        codec: Option<CompressionCodec>,
+        spool: Option<Spool>,
+    },
     Zip(Box<ZipArchive<SourceFile>>, SourceFile),
     SevenZ(Box<SevenZArchive<SourceFile>>, SourceFile),
 }
 
-/// The archive file the list pass opened, kept so the download mark is read
-/// from that same handle at extraction instead of from the path again.
+/// The archive file the list pass opened, kept so that extraction reads it and
+/// its download mark from that same handle instead of from the path again.
 ///
 /// Reads and seeks through a shared reference, so the list pass's reader and
 /// the extraction's mark read use one open file with no extra syscall. An
 /// extraction the kept state cannot serve decodes this handle again, so a
 /// file renamed onto the path after the listing is never extracted.
-///
-/// A list pass that keeps nothing (plain TAR, zstd, a TAR whose spool was not
-/// kept) holds no handle, so that extraction opens the path again.
 #[derive(Clone, Debug)]
 struct SourceFile(Arc<File>);
 
@@ -200,9 +201,7 @@ pub struct ListedExtractOptions {
     /// Whether the archive file's download-origin mark is copied onto the
     /// extracted files; see [`ExtractionOptions::mark_propagation`].
     ///
-    /// The mark is read from the handle the listing opened. A listing that kept
-    /// nothing (plain TAR, zstd, a TAR too large to spool) holds no handle, and
-    /// the mark is read from the file then found at the archive path.
+    /// The mark is read from the handle the listing opened.
     pub mark_propagation: MarkPropagation,
 }
 
@@ -323,8 +322,8 @@ pub struct ListedArchive {
 impl std::fmt::Debug for ListedArchive {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kept = match self.kept {
-            Kept::Nothing => "nothing",
-            Kept::TarSpool(..) => "tar spool",
+            Kept::Tar { spool: None, .. } => "tar",
+            Kept::Tar { spool: Some(_), .. } => "tar spool",
             Kept::Zip(..) => "zip archive",
             Kept::SevenZ(..) => "7z archive",
         };
@@ -343,7 +342,7 @@ const _: () = {
 impl ListedArchive {
     #[cfg(test)]
     const fn has_spool(&self) -> bool {
-        matches!(self.kept, Kept::TarSpool(..))
+        matches!(self.kept, Kept::Tar { spool: Some(_), .. })
     }
 
     /// Refuses a destination that the write phase would refuse, with the same
@@ -385,11 +384,11 @@ impl ListedArchive {
     /// for.
     ///
     /// Behaves as [`ExtractRequest`](crate::ExtractRequest) does for the listed
-    /// archive, reading the decoded stream kept by the list pass when it is
-    /// available. A ZIP or 7z archive is extracted from the archive the list
-    /// pass opened: a ZIP with the decoded output it kept, a 7z with its parsed
-    /// header and the key of an encrypted header, so that key is derived once
-    /// for the listing and the extraction together.
+    /// archive, reading the file the list pass opened and never the path again.
+    /// A TAR is replayed from the decoded stream the list pass kept, or decoded
+    /// again when there is none; a ZIP is extracted with the decoded output it
+    /// kept, a 7z with its parsed header and the key of an encrypted header, so
+    /// that key is derived once for the listing and the extraction together.
     ///
     /// # Errors
     ///
@@ -426,8 +425,8 @@ impl ListedArchive {
 }
 
 /// Extracts a listed archive from what the list pass kept. When that does not
-/// serve `config`, the archive is decoded again from the handle the list pass
-/// opened; only a pass that kept nothing opens the path again.
+/// serve `config`, or a TAR has no spool, the archive is decoded again from the
+/// handle the list pass opened.
 ///
 /// The config the archive was listed for is always served: the list pass runs
 /// under the same decoder limits, ZIP consistency policy and allowances, and
@@ -464,8 +463,12 @@ fn extract_kept(
                 sevenz, &source, archive, output_dir, config, options, progress,
             )
         }
-        Kept::TarSpool(spool, mut source, codec) => {
-            let spool = spool.into_replay(config);
+        Kept::Tar {
+            mut source,
+            codec,
+            spool,
+        } => {
+            let spool = spool.and_then(|spool| spool.into_replay(config));
             if spool.is_none() {
                 source.rewind()?;
             }
@@ -488,34 +491,24 @@ fn extract_kept(
                 },
             )
         }
-        Kept::Nothing => extract_staged(
-            output_dir,
-            options,
-            &config.selection,
-            Some(archive),
-            progress,
-            |dir, options, progress| {
-                extract_validated(archive, dir, config, options, progress, credentials.clone())
-            },
-        ),
     }
 }
 
-/// Decodes the compressed TAR `source` and extracts it.
+/// Decodes the TAR `source` and extracts it.
 fn decode_again(
     source: SourceFile,
-    codec: CompressionCodec,
+    codec: Option<CompressionCodec>,
     dir: OutputRoot<'_>,
     config: &SecurityConfig,
     options: &ExtractionOptions,
     progress: &mut dyn ProgressCallback,
 ) -> Result<ExtractionReport> {
-    let decoded = decode_tar_stream(source, Some(codec), DecoderLimits::of(config))?;
+    let decoded = decode_tar_stream(source, codec, DecoderLimits::of(config))?;
     let tap = decoded.source();
     extract_tar_stream(
         decoded.stream,
         tap,
-        TarTrailer::for_codec(Some(codec)),
+        TarTrailer::for_codec(codec),
         dir,
         config,
         options,
@@ -635,16 +628,25 @@ fn list_with_limit(
         pass = pass.with_progress(progress);
     }
     let (manifest, kept) = match format.family() {
-        FormatFamily::Tar(Some(codec)) if replays(codec) && fits(archive, codec, limit) => {
+        FormatFamily::Tar(codec) => {
+            let spools = codec.is_some_and(|codec| replays(codec) && fits(archive, codec, limit));
             let file = SourceFile::open(archive)?;
-            let decoded = decode_tar_stream(file.clone(), Some(codec), DecoderLimits::of(config))?;
+            let decoded = decode_tar_stream(file.clone(), codec, DecoderLimits::of(config))?;
             let source = decoded.source();
-            let mut tee = SpoolTee::new(decoded.stream, limit, config.max_decoder_memory.get());
-            let manifest =
-                list_tar_stream(&mut tee, source, Some(codec), format, config, &mut pass)?;
-            let kept = tee
-                .finish_spool(config)
-                .map_or(Kept::Nothing, |spool| Kept::TarSpool(spool, file, codec));
+            let (manifest, spool) = if spools {
+                let mut tee = SpoolTee::new(decoded.stream, limit, config.max_decoder_memory.get());
+                let manifest = list_tar_stream(&mut tee, source, codec, format, config, &mut pass)?;
+                (manifest, tee.finish_spool(config))
+            } else {
+                let manifest =
+                    list_tar_stream(decoded.stream, source, codec, format, config, &mut pass)?;
+                (manifest, None)
+            };
+            let kept = Kept::Tar {
+                source: file,
+                codec,
+                spool,
+            };
             (manifest, kept)
         }
         FormatFamily::Seekable(SeekableFormat::Zip) => {
@@ -660,10 +662,6 @@ fn list_with_limit(
             let manifest = sevenz.list_with(config, &mut pass)?;
             (manifest, Kept::SevenZ(Box::new(sevenz), file))
         }
-        _ => (
-            list_detected(archive, format, config, &mut pass)?,
-            Kept::Nothing,
-        ),
     };
     Ok(ListedArchive {
         manifest,
@@ -959,6 +957,29 @@ mod tests {
             &zip_of(b"other"),
             b"other",
         );
+    }
+
+    #[test]
+    fn a_tar_without_a_spool_is_decoded_from_the_listed_handle() {
+        let dir = TempDir::new().unwrap();
+        let plain = dir.path().join("a.tar");
+        std::fs::write(&plain, small_tar()).unwrap();
+        let zst = write_archive(
+            &dir,
+            CompressionCodec::Zstd,
+            &encoded(CompressionCodec::Zstd, &small_tar()),
+        );
+
+        for archive in [plain, zst] {
+            let listed = list(&archive, REPLAY_LIMIT);
+            std::fs::remove_file(&archive).unwrap();
+            let out = TempDir::new().unwrap();
+
+            extract_into(listed, &out).unwrap();
+
+            let extracted = std::fs::read(out.path().join("out/a.txt")).unwrap();
+            assert_eq!(extracted, CONTENT, "{}", archive.display());
+        }
     }
 
     #[test]

@@ -99,7 +99,7 @@ SHARED = [
         ["ExarchSecurityViolationDetail"],
         ["sub_code", "relaxable_by", "by"],
     ),
-    ("OccupiedPath", ["OccupiedPath"], ["path", "occupant"]),
+    ("OccupiedPath", ["OccupiedPath"], ["path", "occupant", "role"]),
     (
         "_IOErrorAttributes",
         ["ExarchIoDetail", "ExarchErrorBase"],

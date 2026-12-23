@@ -23,6 +23,8 @@ use std::fs::File;
 use std::io;
 use std::io::Read;
 use std::num::NonZeroU64;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use walkdir::cursor::Dir;
 
@@ -237,24 +239,35 @@ const SEARCH_ACCESS: rustix::fs::OFlags =
 ))]
 const SEARCH_ACCESS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY;
 
-/// Opens the directory holding the source without blocking, with search
-/// access only, and requires it to be the directory the walk saw.
+/// Opens the directory `directory` without blocking, with search access only,
+/// refusing a link at its end under [`LinkPolicy::Refuse`].
 #[cfg(unix)]
-fn open_parent(path: &Path, walked: WalkedSource) -> Result<File> {
+fn open_directory(directory: &Path, links: LinkPolicy) -> rustix::io::Result<OwnedFd> {
     use rustix::fs::Mode;
     use rustix::fs::OFlags;
     use rustix::io::Errno;
 
-    let parent = parent_of(path);
-    let base = OFlags::DIRECTORY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-    let open = |access: OFlags| rustix::fs::open(parent, base | access, Mode::empty());
-    let opened = match open(SEARCH_ACCESS) {
+    let mut base = OFlags::DIRECTORY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    if links == LinkPolicy::Refuse {
+        base |= OFlags::NOFOLLOW;
+    }
+    let open = |access: OFlags| rustix::fs::open(directory, base | access, Mode::empty());
+    match open(SEARCH_ACCESS) {
         // Older Apple kernels reject `O_SEARCH` with `EINVAL`, and NetBSD
         // with `EACCES` for a directory it cannot read.
         Err(Errno::INVAL | Errno::ACCESS) => open(OFlags::RDONLY),
         other => other,
-    };
-    let directory = match opened {
+    }
+}
+
+/// Opens the directory holding the source and requires it to be the directory
+/// the walk saw.
+#[cfg(unix)]
+fn open_parent(path: &Path, walked: WalkedSource) -> Result<File> {
+    use rustix::io::Errno;
+
+    let parent = parent_of(path);
+    let directory = match open_directory(parent, LinkPolicy::Follow) {
         Ok(fd) => File::from(fd),
         Err(Errno::NOTDIR) => return Err(changed(path)),
         Err(error) => return Err(source_error(parent, error.into())),
@@ -263,6 +276,35 @@ fn open_parent(path: &Path, walked: WalkedSource) -> Result<File> {
         Err(changed(path))
     } else {
         Ok(directory)
+    }
+}
+
+/// Opens `directory` again after the walk closed its handle, and accepts it
+/// only when it is verifiably the directory the walk read as `recorded`.
+///
+/// Stricter than [`differs`]: an unknown identity is refused, since nothing
+/// else ties the path to the handle that was closed.
+///
+/// # Errors
+///
+/// [`ArchiveError::SourceChanged`] when the path is no longer that directory,
+/// or neither identity can show it is; a source error when it cannot be opened.
+#[cfg(unix)]
+pub(crate) fn reopen_directory(
+    directory: &Path,
+    recorded: FileIdentity,
+    links: LinkPolicy,
+) -> Result<Dir> {
+    use rustix::io::Errno;
+
+    let handle = match open_directory(directory, links) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOTDIR | Errno::LOOP | Errno::MLINK) => return Err(changed(directory)),
+        Err(error) => return Err(source_error(directory, error.into())),
+    };
+    match FileIdentity::of_file(&handle).check(recorded) {
+        IdentityCheck::Same => Ok(Dir::from(OwnedFd::from(handle))),
+        IdentityCheck::Different | IdentityCheck::Unknown => Err(changed(directory)),
     }
 }
 
@@ -462,6 +504,73 @@ mod tests {
         assert_matches!(
             open_source(&path, WalkedSource::unknown(), LinkPolicy::Refuse),
             Err(ArchiveError::SourceChanged { .. })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reopened_directory_must_be_verifiably_the_recorded_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink("real", &link).unwrap();
+        let identity = SourceStat::lstat(&real).unwrap().identity();
+        let other = SourceStat::lstat(dir.path()).unwrap().identity();
+
+        assert!(reopen_directory(&real, identity, LinkPolicy::Refuse).is_ok());
+        assert!(reopen_directory(&link, identity, LinkPolicy::Follow).is_ok());
+        for (path, recorded) in [
+            (&real, FileIdentity::Unknown),
+            (&real, other),
+            (&link, identity),
+        ] {
+            assert_matches!(
+                reopen_directory(path, recorded, LinkPolicy::Refuse),
+                Err(ArchiveError::SourceChanged { .. })
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_or_a_fifo_is_not_reopened_as_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        let pipe = dir.path().join("pipe");
+        std::fs::write(&file, "data").unwrap();
+        crate::test_utils::make_fifo(&pipe);
+
+        for path in [file, pipe] {
+            // Its own identity, so only the refusal to open it can reject it.
+            let identity = SourceStat::lstat(&path).unwrap().identity();
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let reopened = reopen_directory(&path, identity, LinkPolicy::Refuse);
+                drop(done.send(reopened.map(drop)));
+            });
+            let reopened = result
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the open blocked");
+            assert_matches!(reopened, Err(ArchiveError::SourceChanged { .. }));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_handle_is_not_inherited_and_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let handle = open_directory(dir.path(), LinkPolicy::Refuse).unwrap();
+
+        let descriptor = rustix::io::fcntl_getfd(&handle).unwrap();
+        assert!(descriptor.contains(rustix::io::FdFlags::CLOEXEC));
+        // Linux drops `O_NONBLOCK` from an `O_PATH` descriptor.
+        #[cfg(target_vendor = "apple")]
+        assert!(
+            rustix::fs::fcntl_getfl(&handle)
+                .unwrap()
+                .contains(rustix::fs::OFlags::NONBLOCK)
         );
     }
 

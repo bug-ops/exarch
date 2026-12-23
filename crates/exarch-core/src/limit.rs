@@ -103,6 +103,37 @@ impl<T> From<T> for Limit<T> {
     }
 }
 
+impl<T> From<Option<T>> for Limit<T> {
+    /// `None` is [`Limit::Unbounded`]; the inverse of [`Limit::bound`].
+    fn from(bound: Option<T>) -> Self {
+        bound.map_or(Self::Unbounded, Self::Bounded)
+    }
+}
+
+impl<T: Copy> Limit<T> {
+    /// The bound, or `None` when there is none, so a front end can show the
+    /// limit without a sentinel value.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use exarch_core::Limit;
+    /// use exarch_core::non_zero;
+    /// use std::num::NonZeroU64;
+    ///
+    /// let bounded: Limit<NonZeroU64> = non_zero!(10).into();
+    /// assert_eq!(bounded.bound(), Some(non_zero!(10)));
+    /// assert_eq!(Limit::<NonZeroU64>::Unbounded.bound(), None);
+    /// ```
+    #[must_use]
+    pub const fn bound(self) -> Option<T> {
+        match self {
+            Self::Bounded(bound) => Some(bound),
+            Self::Unbounded => None,
+        }
+    }
+}
+
 impl Limit<NonZeroU64> {
     /// Whether `value` is within the limit.
     #[must_use]
@@ -113,7 +144,8 @@ impl Limit<NonZeroU64> {
         }
     }
 
-    /// The bound as a number, `u64::MAX` when unbounded, for reporting.
+    /// The bound as a number, `u64::MAX` when unbounded, for the `max` field of
+    /// an error; compare with [`Self::admits`] or [`Self::bound`] instead.
     #[must_use]
     pub const fn ceiling(self) -> u64 {
         match self {
@@ -143,7 +175,8 @@ impl Limit<NonZeroUsize> {
         }
     }
 
-    /// The bound as a number, `usize::MAX` when unbounded, for reporting.
+    /// The bound as a number, `usize::MAX` when unbounded, for the `max` field
+    /// of an error; compare with [`Self::admits`] or [`Self::bound`] instead.
     #[must_use]
     pub const fn ceiling(self) -> usize {
         match self {

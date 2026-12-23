@@ -9,7 +9,7 @@ tags:
   - extraction
   - platform
 created: 2026-11-08
-updated: 2026-11-25
+updated: 2026-12-23
 status: implemented
 related:
   - "[[constitution]]"
@@ -76,7 +76,7 @@ SO THAT scripts can assert protection was preserved
 | FR-002 | Under `Never` the system SHALL NOT read the archive's mark and SHALL NOT write any mark; no `MarkRun` is built and no deferred create happens | must |
 | FR-003 | Under `WhenMarked` and a marked, file-backed archive on macOS or Windows, the system SHALL write an equivalent mark to every file the run creates: regular files, hardlink copies, `--force` temporary siblings that replace a file, and 7z writers | must |
 | FR-004 | An archive without a mark SHALL yield `MarkOutcome::Unmarked` and no writes | must |
-| FR-005 | The source mark SHALL be read once, from the archive file's own open handle, never by re-opening the path; on the listed route (`ListRequest::for_extraction`) it is the list-time `Arc<File>` kept in `Kept::TarSpool` / `Kept::Zip`, so replacing the archive path after listing changes nothing | must |
+| FR-005 | The source mark SHALL be read once, from the archive file's own open handle, never by re-opening the path; on the listed route (`ListRequest::for_extraction`) it is the list-time `Arc<File>` kept for every format (`Kept::Tar`, `Kept::Zip`, `Kept::SevenZ`; #1474), so replacing the archive path after listing changes nothing | must |
 | FR-006 | A mark SHALL be written only through the handle that created the output (`fsetxattr` on the descriptor on macOS, handle-relative stream creation on Windows through `pinned_dir`), never through a path string or a `file:stream` name | must |
 | FR-007 | Under `WhenMarked` a file SHALL be created in deferred mode, and the create call depends on the policy ([[001-security-pipeline/spec]] FR-060): under `Preserve` (exact mode) it is created `0600`, content written, mark written, then the exact sanitized mode applied through `PendingMode` with `fchmod`; under `Normalize` (umasked mode) it is created with the sanitized mode plus owner read and write (`mode \| 0o600`), so the kernel applies the umask and execute and group bits are present from the create, content and the mark are written first, and `PendingMode` then takes back only the owner read and write bits the mode lacks, from the mode the kernel actually gave (`fstat` then `fchmod`), without reading the umask, applying nothing when the mode already has owner read and write; in both cases the final mode SHALL be applied even when the mark write fails, so a read-only entry (`0444`) is marked and ends `0444` (`Preserve`) or `0444` minus the umask (`Normalize`); the final mode is always a subset of the sanitized mode, so the transient mode before the mark grants no access the final mode does not (#1308) | must |
 | FR-008 | Windows: the mark is the `Zone.Identifier` stream carrying `ZoneId` only (rendered `[ZoneTransfer]\r\nZoneId=N\r\n`); `ReferrerUrl` and `HostUrl` are not copied; the source `ZoneId` is parsed from the first 4096 bytes (BOM and LF endings accepted; values 0 to 4 valid) | must |

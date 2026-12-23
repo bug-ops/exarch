@@ -145,7 +145,7 @@ Generators must be biased toward collisions (small name alphabet, shared prefixe
 4. L1 statements, witnesses, proof stubs, critic review, human approval, `trace.yaml`, gate in CI.
 5. Make the job required. L2 and L3 are decided separately; revisit L3 when a pure core is separated and Aeneas covers it.
 
-The three L1 statements (023 FR-013, 023 FR-021, 030 FR-002) are partly proved in the prototype only: `..` non-matching (not the rooted case) and repeat refusal for a single step. The `Display` round-trip was tested, not proved. Do not count these as discharged. The fourth candidate, 022 FR-020, is deferred until its contradiction with the model and the CLI is decided ([[spec]] FR-011).
+The three L1 statements (023 FR-013, 023 FR-021, 030 FR-002) are partly proved in the prototype only: `..` non-matching (not the rooted case) and repeat refusal for a single step. The `Display` round-trip was tested, not proved. Do not count these as discharged. The fourth candidate, 022 FR-020, stays untraced; its contradiction with the model and the CLI was settled by #1508 ([[spec]] FR-011).
 
 Approval order for step 4: statements proposed, then the critic's `spec_strength` review, then adjustments, then the implementation review; the maintainer is asked last and the approval is recorded for the final digest. Any edit to `formal/Exarch/Model/` or `formal/Exarch/Spec/` after approval voids it, so the maintainer is asked again before the commit. The CI gate runs with `--allow-unapproved` until an approval exists for the final digest, then in strict mode.
 
@@ -162,8 +162,8 @@ Approval order for step 4: statements proposed, then the critic's `spec_strength
 | Risk | Impact | Probability | Mitigation |
 |---|---|---|---|
 | Trace ids collide: requirement ids repeat across specs (FR-002, FR-013, FR-020, FR-021 exist in 001 and in 022, 023, 030) | high | high | Decided: trace keys are `NNN/FR-NNN` and headings stay `### FR-NNN`. The vendored `trace-check.py` fails on a duplicate key or a key-count mismatch instead of keeping the last one silently. Known limitation: `specs/001-exarch-system` and `specs/001-security-pipeline` share the number 001, so `001/FR-NNN` stays ambiguous if both trace the same id; tracing anything in 001 needs a new key rule first |
-| 022 FR-020 contradicts the model and the CLI for a hardlink before a file on one landing | medium | certain | Deferred: not tagged `Formal`, not traced, still exercised at L0; decide the spec or the code, then tag it again (statement count 3 to 4) |
-| Approving the digest also approves open readings embedded in `Model/` (#1493 symlink over a file under `Overwrite`, decided afterwards in 022 FR-020 as the reading the model already follows; the hardlink second pass of the 022 FR-020 contradiction) | medium | certain | The approval prompt named both as open readings; only the second one stays open |
+| 022 FR-020 contradicted the model and the CLI for a hardlink before a file on one landing | medium | settled | #1508 changed the spec text to the implemented behavior; still not tagged `Formal` or traced, exercised at L0 |
+| Approving the digest also approves open readings embedded in `Model/` (#1493 symlink over a file under `Overwrite`, decided afterwards in 022 FR-020 as the reading the model already follows; the hardlink second pass of the 022 FR-020 contradiction) | medium | certain | The approval prompt named both as open readings; both are now decided (the second by #1508) |
 | Specs 022 and 023 list requirements in tables; the gate needs a `### FR-NNN` heading | medium | certain | Spec delta in step 3 |
 | Model copies the code instead of the spec | high | medium | FR-005; review model diffs against requirement text |
 | Open contradictions (#1441) block a final model | medium | certain | FR-005: decide in an issue before approval; no exclusion list |

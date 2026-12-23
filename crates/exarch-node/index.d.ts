@@ -3074,6 +3074,12 @@ export interface OccupiedPath {
    * plain string.
    */
   occupant?: 'file' | 'directory' | 'symlink' | (string & {})
+  /**
+   * `'landing'` when `path` is where the refused entry lands, `'parent'`
+   * when a non-directory above that place blocked the entry. A core value
+   * this binding does not know reads as a plain string.
+   */
+  role: 'landing' | 'parent' | (string & {})
 }
 
 /** A link target above the host's name limits. */

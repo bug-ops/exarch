@@ -61,6 +61,7 @@ use crate::types::safe_path::Walked;
 use super::common;
 use super::dir_walker::DirWalker;
 use super::file_identity::FileIdentity;
+use super::file_identity::IdentityCheck;
 use super::output_root::OutputRoot;
 use super::pinned_dir::PinnedRoot;
 use super::pinned_dir::TempFileGuard;
@@ -619,6 +620,7 @@ impl ExtractTarget for HostTarget<'_> {
                     .key()
                     .is_some_and(|key| self.root.created().created_with(key))
             },
+            |spelling| self.names_same_file(spelling, &target_file),
         )?;
         require_regular(kind, target.as_path())?;
         let ctx = host_context(&self.core, &self.root);
@@ -747,6 +749,19 @@ impl HostTarget<'_> {
             self.core.note_written(path.as_path());
         }
         Ok(())
+    }
+
+    /// Whether `spelling`, a landing the run wrote, names the file `opened`.
+    /// Anything that cannot be opened or identified is not.
+    fn names_same_file(&self, spelling: &Path, opened: &File) -> bool {
+        self.dirs
+            .open_resolved_parent(&self.root, spelling)
+            .ok()
+            .and_then(|(dir, leaf)| dir.open_read(leaf).ok())
+            .is_some_and(|written| {
+                FileIdentity::of_file(&written).check(FileIdentity::of_file(opened))
+                    == IdentityCheck::Same
+            })
     }
 
     /// Opens the content source of a hardlink and returns it with its `fstat`

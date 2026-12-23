@@ -16,7 +16,9 @@ use exarch_core::ErrorCode;
 use exarch_core::StripComponents;
 use link_views::Format;
 use link_views::Refusal;
+use link_views::cause;
 use link_views::config;
+use link_views::refusal;
 use link_views::run;
 use sink_support::tar_archive;
 use sink_support::tar_dir;
@@ -73,6 +75,26 @@ fn hardlink_to_a_directory_entry_sharing_a_file_name_is_a_directory_target() {
     let strip = StripComponents::new(NonZeroU64::MIN, base.max_path_depth);
     let config = base.with_selection(EntrySelection::default().with_strip(strip.ok()));
 
-    run(Format::Tar, &bytes, &config)
-        .assert_refused("directory entry", &link_target(ErrorCode::InvalidArchive));
+    let views = run(Format::Tar, &bytes, &config);
+
+    // `Staging::Atomic` lifts `Skip` to `Refuse` (005 FR-131), so the file
+    // entry over the directory is refused in the first pass (019, edge cases).
+    let expected = link_target(ErrorCode::InvalidArchive);
+    for (view, outcome) in [("extract", &views.extract), ("sink", &views.sink)] {
+        let error = outcome.as_ref().expect_err(view);
+        assert_eq!(refusal(cause(error)), expected, "{view}: {error}");
+    }
+    let atomic = views.atomic.as_ref().expect_err("atomic");
+    assert_eq!(
+        refusal(cause(atomic)).code,
+        ErrorCode::OutputExists,
+        "{atomic}"
+    );
+    assert!(
+        !views.dir.path().join("atomic").exists(),
+        "nothing committed"
+    );
+    assert!(!views.dir.path().join("out/h").exists(), "no hardlink");
+    assert_eq!(views.verify.first(), Some(&expected), "{:?}", views.verify);
+    assert!(views.list_refused, "list accepts");
 }

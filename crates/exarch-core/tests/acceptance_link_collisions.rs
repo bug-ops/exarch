@@ -15,6 +15,8 @@ use collision_views::Entry::D;
 use collision_views::Entry::F;
 use collision_views::Entry::H;
 use collision_views::Entry::L;
+use collision_views::Except;
+use collision_views::assert_ambiguous_except;
 use collision_views::assert_every_view_refuses_as_ambiguous;
 use collision_views::assert_same_file_collision;
 
@@ -47,7 +49,7 @@ fn hardlink_target_landing_through_an_archive_symlink_is_ambiguous() {
 
 #[test]
 fn hardlink_target_where_a_file_meets_a_symlink_is_ambiguous() {
-    assert_every_view_refuses_as_ambiguous(
+    assert_ambiguous_except(
         "file over symlink",
         &[
             F("x/f", "first"),
@@ -55,8 +57,12 @@ fn hardlink_target_where_a_file_meets_a_symlink_is_ambiguous() {
             F("y/a", "second"),
             H("z/h", "y/a"),
         ],
+        &[Except::Earlier {
+            view: "overwrite",
+            message: "refusing to replace the existing symlink at a",
+        }],
     );
-    assert_every_view_refuses_as_ambiguous(
+    assert_ambiguous_except(
         "symlink over file",
         &[
             F("x/f", "first"),
@@ -64,12 +70,13 @@ fn hardlink_target_where_a_file_meets_a_symlink_is_ambiguous() {
             L("y/a", "f"),
             H("z/h", "y/a"),
         ],
+        &[Except::VerifyLater],
     );
 }
 
 #[test]
 fn hardlink_target_where_a_hardlink_meets_a_file_is_ambiguous_in_either_order() {
-    assert_every_view_refuses_as_ambiguous(
+    assert_ambiguous_except(
         "link last",
         &[
             F("x/a", "first"),
@@ -77,6 +84,10 @@ fn hardlink_target_where_a_hardlink_meets_a_file_is_ambiguous_in_either_order() 
             H("q/a", "x/g"),
             H("z/h", "q/a"),
         ],
+        &[Except::Earlier {
+            view: "overwrite",
+            message: "refusing to replace the existing file at a",
+        }],
     );
     assert_every_view_refuses_as_ambiguous(
         "link first",

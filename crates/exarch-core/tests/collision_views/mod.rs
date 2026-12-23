@@ -45,6 +45,19 @@ pub enum Entry {
     H(&'static str, &'static str),
 }
 
+/// A view where the spec puts another refusal before the second-pass one.
+#[derive(Clone, Copy)]
+pub enum Except {
+    /// The extraction view stops at an earlier entry, naming `message`
+    /// (022 FR-020 and FR-043: first pass, then second pass in archive order).
+    Earlier {
+        view: &'static str,
+        message: &'static str,
+    },
+    /// `verify` reports the ambiguity after another finding (019 FR-043).
+    VerifyLater,
+}
+
 const AMBIGUOUS: Refusal = Refusal {
     code: ErrorCode::SecurityViolation,
     sub_code: Some("LINK_TARGET"),
@@ -118,20 +131,33 @@ impl Case {
 
     /// The views that do not refuse the row as ambiguous, each with what it
     /// said instead.
-    fn dissenters(&self) -> Vec<String> {
+    fn dissenters(&self, except: &[Except]) -> Vec<String> {
         let mut dissenters = Vec::new();
         for (view, outcome) in self.extractions() {
+            let earlier = except.iter().find_map(|e| match *e {
+                Except::Earlier { view: v, message } if v == view => Some(message),
+                _ => None,
+            });
             match outcome {
                 Ok(report) => dissenters.push(format!("{view} accepts: {report:?}")),
-                Err(error) if refusal(cause(&error)) != AMBIGUOUS => {
-                    dissenters.push(format!("{view}: {error}"));
+                Err(error) => {
+                    let expected = earlier.map_or_else(
+                        || refusal(cause(&error)) == AMBIGUOUS,
+                        |message| error.to_string().contains(message),
+                    );
+                    if !expected {
+                        dissenters.push(format!("{view}: {error}"));
+                    }
                 }
-                Err(_) => {}
+            }
+            let link = self.dir.path().join(view).join("h");
+            if link.symlink_metadata().is_ok() {
+                dissenters.push(format!("{view} leaves the hardlink behind"));
             }
         }
         let archive = self.dir.path().join("a.tar");
         let report = verify_archive(&archive, &self.config).unwrap();
-        let first = report.issues().iter().find_map(|issue| {
+        let mut refusals = report.issues().iter().filter_map(|issue| {
             let kind = issue.ffi_kind()?;
             Some(Refusal {
                 code: kind.code(),
@@ -139,8 +165,13 @@ impl Case {
                 io_kind: kind.io_kind(),
             })
         });
-        if first.as_ref() != Some(&AMBIGUOUS) {
-            dissenters.push(format!("verify: {first:?}"));
+        let found = if except.iter().any(|e| matches!(e, Except::VerifyLater)) {
+            refusals.any(|r| r == AMBIGUOUS)
+        } else {
+            refusals.next() == Some(AMBIGUOUS)
+        };
+        if !found {
+            dissenters.push(format!("verify: {:?}", report.issues()));
         }
         let listed_refusal = list_archive(&archive, &self.config).map_or(true, |manifest| {
             manifest
@@ -157,7 +188,13 @@ impl Case {
 type Outcome = Result<ExtractionReport, ArchiveError>;
 
 pub fn assert_every_view_refuses_as_ambiguous(label: &str, entries: &[Entry]) {
-    let dissenters = Case::new(entries).dissenters();
+    assert_ambiguous_except(label, entries, &[]);
+}
+
+/// As [`assert_every_view_refuses_as_ambiguous`], with the views of `except`
+/// refusing for their stated earlier reason.
+pub fn assert_ambiguous_except(label: &str, entries: &[Entry], except: &[Except]) {
+    let dissenters = Case::new(entries).dissenters(except);
     assert!(dissenters.is_empty(), "{label}: {dissenters:#?}");
 }
 
@@ -177,7 +214,7 @@ pub fn assert_same_file_collision(label: &str, entries: &[Entry], expected: &str
     };
     let name = |path: &'static str| path.rsplit('/').next().unwrap();
     if volume_folds(case.dir.path(), name(one), name(other)) {
-        let dissenters = case.dissenters();
+        let dissenters = case.dissenters(&[]);
         assert!(dissenters.is_empty(), "{label}: {dissenters:#?}");
     } else {
         for (view, outcome) in case.extractions().into_iter().take(3) {

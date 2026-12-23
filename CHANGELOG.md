@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Core: `ListOptions::existing_files` and `with_existing_files` (#1532).
+- Core: `ListOptions::existing_files` and `with_existing_files` (#1532, #1538).
 - Core: `Limit::bound` and `From<Option<T>> for Limit<T>` (#1475, #1519).
 
 ### Changed
@@ -30,8 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Core: extraction no longer refuses a hardlink as ambiguous under `--strip-components` after a self-link spelled through a symlink already in the destination (#1533).
-- Core, CLI: `extract` and `ListRequest::for_extraction` report the first refused entry instead of the listing's later I/O or quota error, including for 7z (#1532).
+- Core: extraction no longer refuses a hardlink as ambiguous under `--strip-components` after a self-link spelled through a symlink already in the destination (#1533, #1538).
+- Core, CLI: `extract` and `ListRequest::for_extraction` report the first refused entry instead of the listing's later I/O or quota error, including for 7z (#1532, #1538).
 - Core: an over-long link target is "file name too long" in every command, also when it is too deep; a hardlink under a selection is judged on the mapped target in `extract` (#1510, #1519).
 - Core: `list` no longer judges the whole manifest for long symlink target components that nothing can reach (#1461, #1519).
 - Core: a hardlink to a case or normalization variant of a written file or directory gets the same verdict past the run record and over an existing destination (#1501, #1511, #1519).

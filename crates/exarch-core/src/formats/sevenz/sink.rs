@@ -16,6 +16,7 @@ use crate::PathModel;
 use crate::Result;
 use crate::SecurityConfig;
 use crate::SinkOptions;
+use crate::formats::common;
 use crate::security::fs_view::CollisionRecording;
 use crate::security::fs_view::NodeBudget;
 use crate::security::fs_view::VirtualRoot;
@@ -40,6 +41,8 @@ struct SinkPrePass<'a> {
     tree: &'a VirtualTree,
     model: PathModel,
     config: &'a SecurityConfig,
+    /// Whether the destination can create the links it admits.
+    link_support: fn() -> Result<()>,
 }
 
 impl SinkPrePass<'_> {
@@ -66,6 +69,7 @@ impl PrePass for SinkPrePass<'_> {
     }
 
     fn symlink(&mut self, link: &SafePath, file: &sevenz_rust2::ArchiveEntry) -> Result<()> {
+        (self.link_support)()?;
         self.check_name_lengths(link.as_path())?;
         refuse_undecoded_target_in(link, file, self.root, self.config, self.tree)
     }
@@ -88,6 +92,44 @@ impl PrePass for SinkPrePass<'_> {
     }
 }
 
+/// Runs `run` against a pre-pass over an empty tree, on the host's path model,
+/// for a listing that precedes a host extraction.
+pub(super) fn with_detached_pre_pass(
+    config: &SecurityConfig,
+    run: &mut dyn FnMut(&mut dyn PrePass) -> Result<()>,
+) -> Result<()> {
+    with_virtual_pre_pass(
+        config,
+        PathModel::Host,
+        common::require_symlink_creation,
+        run,
+    )
+}
+
+fn with_virtual_pre_pass(
+    config: &SecurityConfig,
+    model: PathModel,
+    link_support: fn() -> Result<()>,
+    run: &mut dyn FnMut(&mut dyn PrePass) -> Result<()>,
+) -> Result<()> {
+    let root = VirtualRoot::new();
+    let tree = VirtualTree::new(
+        &root,
+        model,
+        NodeBudget::from_config(config),
+        CollisionRecording::Discard,
+    );
+    let mut pre = SinkPrePass {
+        core: ValidatorCore::new(config),
+        root: &root,
+        tree: &tree,
+        model,
+        config,
+        link_support,
+    };
+    run(&mut pre)
+}
+
 impl<S: EntrySink> SevenZTarget for SinkTarget<'_, S> {
     fn with_pre_pass(
         &self,
@@ -95,21 +137,6 @@ impl<S: EntrySink> SevenZTarget for SinkTarget<'_, S> {
         _options: SinkOptions,
         run: &mut dyn FnMut(&mut dyn PrePass) -> Result<()>,
     ) -> Result<()> {
-        let model = self.model();
-        let root = VirtualRoot::new();
-        let tree = VirtualTree::new(
-            &root,
-            model,
-            NodeBudget::from_config(config),
-            CollisionRecording::Discard,
-        );
-        let mut pre = SinkPrePass {
-            core: ValidatorCore::new(config),
-            root: &root,
-            tree: &tree,
-            model,
-            config,
-        };
-        run(&mut pre)
+        with_virtual_pre_pass(config, self.model(), || Ok(()), run)
     }
 }

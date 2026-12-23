@@ -108,7 +108,7 @@ The 300 MiB ext4 `temp-file` cell is dominated by writeback outliers (standard d
 
 ## Pre-flight listing and partial extraction
 
-Non-atomic extract into an existing destination first lists the archive (same quotas) to detect conflicts and size the progress bar. Quota violations there fail with a plain error and **no** `partial_report`; only checks needing the real destination (symlink/hardlink escape) can leave a partial extraction.
+Non-atomic extract into an existing destination first lists the archive (same quotas) to detect conflicts and size the progress bar. Quota violations there fail with a plain error and **no** `partial_report`; only checks needing the real destination (symlink/hardlink escape) can leave a partial extraction. If extraction refuses an entry at or before the one the list pass fails on (name, link policy or target, 7z compression ratio, conflict with an earlier entry), that refusal is reported instead of the list pass's quota or I/O error: react to it, raising a quota will not help.
 
 The list pass is skipped for a TAR extracted with `--atomic`, or into a not-yet-existing destination whose parent exists. Such runs are atomic: any refusal leaves nothing on disk and reports `writes: "rolled_back"`; staging can grow up to `--max-total-size`. For an existing destination, a gz/bz2/xz TAR decoding to at most 256 MiB is decoded once (the list pass spools to an unnamed temp file in `TMPDIR`); otherwise it is decoded twice.
 

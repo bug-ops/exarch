@@ -104,6 +104,12 @@ def linked (c : String) : Except Fail St → Bool
   | .error ⟨.unmodeled .linkInPath, _, _, _, _⟩ => true
   | _ => false
 
+-- #1533: the same through a symlink of the destination.
+#guard match run strip1 [⟨["s"], .symlink ".", false⟩]
+    [⟨"p/x", .file "X"⟩, ⟨"p/h", .hardlink "p/x"⟩, ⟨"p/x", .hardlink "p/s/x"⟩] with
+  | .error ⟨.unmodeled .linkInPath, _, _, _, _⟩ => true
+  | _ => false
+
 -- Without a rewrite a repeated name is a duplicate, not a collision.
 #guard linked "X"
   (passes (cfgOf .skip .keep) []

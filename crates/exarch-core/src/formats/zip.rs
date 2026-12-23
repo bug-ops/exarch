@@ -519,7 +519,7 @@ enum SealedStep {
 }
 
 /// The shape extraction gives an entry of this central-directory kind.
-const fn zip_entry_shape(kind: ZipEntryKind) -> EntryShape {
+pub(crate) const fn zip_entry_shape(kind: ZipEntryKind) -> EntryShape {
     match kind {
         ZipEntryKind::Directory => EntryShape::Directory,
         ZipEntryKind::Symlink => EntryShape::Link(LinkKind::Symlink),

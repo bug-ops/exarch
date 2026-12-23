@@ -1223,7 +1223,7 @@ pub(crate) enum Node {
 
 impl Node {
     /// What this node is to an entry that lands on its path.
-    const fn occupant(&self) -> Occupant {
+    pub(crate) const fn occupant(&self) -> Occupant {
         match self {
             Self::Dir => Occupant::Directory,
             Self::File => Occupant::File,
@@ -1851,13 +1851,19 @@ impl VirtualTree {
     pub(crate) fn occupant(&self, rel: &Path) -> Option<Occupant> {
         #[cfg(test)]
         occupant_lookups::count();
+        self.node_at(rel).map(Node::occupant)
+    }
+
+    /// The node behind [`occupant`](Self::occupant), under whichever spelling
+    /// the path model matches.
+    pub(crate) fn node_at(&self, rel: &Path) -> Option<&Node> {
         let name = rel.file_name()?;
         let parent = match self.resolve(&self.root.join(rel.parent()?)) {
             Ok(Resolved::Inside { id, .. }) if self.nodes.node(id).kind == Node::Dir => id,
             _ => return None,
         };
         let found = self.lookup(parent, name)?;
-        Some(self.nodes.node(found.id).kind.occupant())
+        Some(&self.nodes.node(found.id).kind)
     }
 
     /// Returns `true` if `path` resolves, through symlinks, to a directory.

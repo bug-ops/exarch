@@ -15,8 +15,10 @@ use std::io::Seek;
 use std::path::Path;
 use std::path::PathBuf;
 
+use super::CachedEntry;
 use super::SevenZArchive;
 use super::StoredLinkTarget;
+use super::cached_entries;
 use super::classify;
 use super::classify::SevenZClass;
 use super::classify::SevenZKind;
@@ -25,11 +27,16 @@ use super::classify::reparse_point_refusal;
 use super::decode::DecodeFailure;
 use super::decode::decode_archive_entries;
 use super::header::BlockIndex;
+use super::header::FileIndex;
+use super::header::SevenZHeader;
 use super::iter_sevenz_refusals;
 use super::links::BlockCipher;
+use super::links::LinkStorage;
+use super::links::link_storage;
 use super::links::read_sevenz_link_target;
 use super::lzma2::DecodeKnobs;
 use super::push_anti_item_warning;
+use super::sink::with_detached_pre_pass;
 use crate::ArchiveError;
 use crate::EncryptionRefusal;
 use crate::EntryPosition;
@@ -108,7 +115,7 @@ pub(crate) enum FilePlan {
 ///
 /// Each method is one place where the host filesystem and an entry sink
 /// differ; the order of the checks around them is fixed by
-/// [`SevenZArchive::run_pre_pass`].
+/// [`run_pre_pass`].
 pub(crate) trait PrePass {
     /// Validates an entry's path against the destination as it is now and
     /// applies the selection: the entry is skipped, or admitted at its
@@ -191,6 +198,88 @@ pub(crate) trait SevenZTarget: ExtractTarget {
     ) -> Result<()>;
 }
 
+/// The checks that need only the file table, in the order every destination
+/// applies them.
+///
+/// `name_only` ends the pass at that file once its name passed.
+fn run_pre_pass(
+    header: &SevenZHeader,
+    entries: &[CachedEntry],
+    config: &SecurityConfig,
+    pre: &mut dyn PrePass,
+    name_only: Option<FileIndex>,
+) -> Result<()> {
+    let mut claims = RepeatClaims::of(config.repeated_paths);
+    for (index, entry) in header.file_indices().zip(entries) {
+        let Some(kind) = entry.class.present(&entry.name)? else {
+            continue;
+        };
+        let path = PathBuf::from(common::normalize_entry_name(&entry.name));
+        let safe_path = match pre.validate_path(&path, kind.shape())? {
+            Gated::Skip(_) | Gated::Admit(EntryPath::Root(_)) => continue,
+            Gated::Admit(EntryPath::Child(safe_path)) => safe_path,
+        };
+        if name_only == Some(index) {
+            return Ok(());
+        }
+        match kind {
+            SevenZKind::Directory => pre.directory(&safe_path)?,
+            SevenZKind::ReparsePoint => return Err(reparse_point_refusal(&entry.name)),
+            SevenZKind::UnixSymlink => {
+                validate_entry_compression(&entry.compression, Uncompressed(entry.size), config)?;
+                require_symlinks_allowed(config)?;
+                pre.symlink(&safe_path, header.file(index))?;
+                pre.reserve_symlink(entry.size)?;
+            }
+            SevenZKind::File => {
+                // The ratio is a property of the archive, not of the
+                // destination, so it is checked before the duplicate skip,
+                // matching what `verify` reports.
+                validate_entry_compression(&entry.compression, Uncompressed(entry.size), config)?;
+                if !common::is_extension_allowed(safe_path.as_path(), config) {
+                    pre.charge_skipped()?;
+                    continue;
+                }
+                match pre.file(&safe_path)? {
+                    FilePlan::Reserve => pre.reserve_file(entry.size)?,
+                    FilePlan::Skip => pre.charge_skipped()?,
+                }
+            }
+        }
+        // After the gates above, so a repeat is refused only once its copy
+        // would have been admitted.
+        claims.claim(safe_path.as_path(), kind.shape())?;
+    }
+    Ok(())
+}
+
+/// The refusal extraction raises before it decodes anything, into a
+/// destination nothing occupies: admission, then the pre-pass in file order.
+///
+/// A listing that failed before an extraction reports it in place of its own
+/// error. `refused_link` is the link that listing refused for its target: when
+/// the file table alone gives that target, only the link's name is judged, so
+/// the listing's refusal stands over the link policy.
+pub(crate) fn first_sevenz_refusal(
+    header: &SevenZHeader,
+    source_len: u64,
+    config: &SecurityConfig,
+    refused_link: Option<FileIndex>,
+) -> Option<ArchiveError> {
+    if let Some(refusal) = iter_sevenz_refusals(header, config).next() {
+        return Some(refusal.into_error());
+    }
+    let name_only = refused_link
+        .filter(|&index| !matches!(link_storage(header.file(index)), LinkStorage::Stream));
+    cached_entries(header, source_len)
+        .and_then(|entries| {
+            with_detached_pre_pass(config, &mut |pre| {
+                run_pre_pass(header, &entries, config, pre, name_only)
+            })
+        })
+        .err()
+}
+
 impl<R: Read + Seek> SevenZArchive<R> {
     /// Admits the archive under `config`, or returns the first refusal.
     ///
@@ -222,7 +311,9 @@ impl<R: Read + Seek> SevenZArchive<R> {
         progress: &mut dyn ProgressCallback,
     ) -> Result<ExtractionReport> {
         let options = options.under(config);
-        target.with_pre_pass(config, options, &mut |pre| self.run_pre_pass(config, pre))?;
+        target.with_pre_pass(config, options, &mut |pre| {
+            run_pre_pass(&self.header, &self.entries, config, pre, None)
+        })?;
 
         let total = self
             .entries
@@ -240,58 +331,6 @@ impl<R: Read + Seek> SevenZArchive<R> {
         let report = self.decode_into(target, config, options, progress, total, anti_items)?;
         progress.on_complete();
         Ok(report)
-    }
-
-    /// The checks that need only the file table, in the order every
-    /// destination applies them.
-    fn run_pre_pass(&self, config: &SecurityConfig, pre: &mut dyn PrePass) -> Result<()> {
-        let mut claims = RepeatClaims::of(config.repeated_paths);
-        for (index, entry) in self.header.file_indices().zip(&self.entries) {
-            let Some(kind) = entry.class.present(&entry.name)? else {
-                continue;
-            };
-            let path = PathBuf::from(common::normalize_entry_name(&entry.name));
-            let safe_path = match pre.validate_path(&path, kind.shape())? {
-                Gated::Skip(_) | Gated::Admit(EntryPath::Root(_)) => continue,
-                Gated::Admit(EntryPath::Child(safe_path)) => safe_path,
-            };
-            match kind {
-                SevenZKind::Directory => pre.directory(&safe_path)?,
-                SevenZKind::ReparsePoint => return Err(reparse_point_refusal(&entry.name)),
-                SevenZKind::UnixSymlink => {
-                    validate_entry_compression(
-                        &entry.compression,
-                        Uncompressed(entry.size),
-                        config,
-                    )?;
-                    require_symlinks_allowed(config)?;
-                    pre.symlink(&safe_path, self.header.file(index))?;
-                    pre.reserve_symlink(entry.size)?;
-                }
-                SevenZKind::File => {
-                    // The ratio is a property of the archive, not of the
-                    // destination, so it is checked before the duplicate skip,
-                    // matching what `verify` reports.
-                    validate_entry_compression(
-                        &entry.compression,
-                        Uncompressed(entry.size),
-                        config,
-                    )?;
-                    if !common::is_extension_allowed(safe_path.as_path(), config) {
-                        pre.charge_skipped()?;
-                        continue;
-                    }
-                    match pre.file(&safe_path)? {
-                        FilePlan::Reserve => pre.reserve_file(entry.size)?,
-                        FilePlan::Skip => pre.charge_skipped()?,
-                    }
-                }
-            }
-            // After the gates above, so a repeat is refused only once its
-            // copy would have been admitted.
-            claims.claim(safe_path.as_path(), kind.shape())?;
-        }
-        Ok(())
     }
 
     fn decode_into<T: SevenZTarget>(

@@ -28,12 +28,15 @@ use crate::security::context::ValidationContext;
 use crate::security::fs_view::FsView;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::ModelRoot as _;
+use crate::security::fs_view::VirtualRoot;
+use crate::security::fs_view::VirtualTree;
 use crate::security::fs_view::first_blocking_ancestor;
 use crate::security::hardlink::HardlinkPlan;
 use crate::security::hardlink::HardlinkTarget;
-use crate::security::hardlink::HardlinkTracker;
 use crate::security::hardlink::LinkNames;
+use crate::security::hardlink::check_mapped_in;
 use crate::security::hardlink::require_hardlinks_allowed;
+use crate::security::hardlink::settle_on_tree;
 use crate::security::permissions::RawMode;
 use crate::security::quota::EntryCount;
 use crate::security::quota::QuotaPermit;
@@ -299,7 +302,7 @@ pub(crate) fn route_validated<'a, V: FsView, P: ParentCheck>(
 }
 
 /// The validation state and rules shared by every extraction target: quota,
-/// hardlink and symlink tracking plus the per-entry checks.
+/// collision claims and symlink tracking plus the per-entry checks.
 ///
 /// It holds neither a root nor a view. Both are passed per call, tied by
 /// [`FsView::Root`], so a target can mutate its view between validations and a
@@ -307,7 +310,6 @@ pub(crate) fn route_validated<'a, V: FsView, P: ParentCheck>(
 pub(crate) struct ValidatorCore<'a> {
     config: &'a SecurityConfig,
     quota_tracker: QuotaTracker,
-    hardlink_tracker: HardlinkTracker,
     symlink_seen: bool,
     include_hits: IncludeHits,
     claims: LandingClaims,
@@ -318,10 +320,9 @@ impl<'a> ValidatorCore<'a> {
         Self {
             config,
             quota_tracker: QuotaTracker::new(),
-            hardlink_tracker: HardlinkTracker::new(),
             symlink_seen: false,
             include_hits: IncludeHits::of(&config.selection),
-            claims: LandingClaims::new(config.allowed.hardlinks),
+            claims: LandingClaims::new(config.allowed.hardlinks, &config.selection),
         }
     }
 
@@ -433,8 +434,7 @@ impl<'a> ValidatorCore<'a> {
             self.charge_skipped()?;
             return Ok(Gated::Skip(SkipKind::ExtensionNotAllowed));
         }
-        self.claims
-            .claim(&self.config.selection, safe_path.as_path());
+        self.claims.claim(safe_path.as_path());
         Ok(Gated::Admit(PendingFile::new(safe_path, size, mode)))
     }
 
@@ -445,6 +445,26 @@ impl<'a> ValidatorCore<'a> {
         pending: PendingFile<P>,
     ) -> Result<ValidatedFile<P>> {
         pending.admit(&mut self.quota_tracker, self.config)
+    }
+
+    /// [`Self::settle_target`] followed by the checks of the target against
+    /// the finished `tree`, for a run with no destination.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the link.
+    pub(crate) fn settle_in_tree<'t>(
+        &self,
+        link: &Path,
+        plan: &'t HardlinkPlan,
+        root: &VirtualRoot,
+        tree: &VirtualTree,
+    ) -> Result<&'t HardlinkTarget> {
+        let names = LinkNames {
+            entry: link,
+            landing: link,
+        };
+        settle_on_tree(names, plan, &self.claims, root, self.config, tree)
     }
 
     /// Validates a directory entry: path, selection and ratio.
@@ -495,6 +515,8 @@ impl<'a> ValidatorCore<'a> {
             view,
         )?;
         self.symlink_seen = true;
+        self.claims
+            .claim_symlink(symlink.link().as_path(), Some(symlink.target_path()));
         Ok(Gated::Admit(ValidatedSymlink { symlink }))
     }
 
@@ -526,7 +548,7 @@ impl<'a> ValidatorCore<'a> {
             .map_link_target(target, self.config.allowed.absolute_paths)?;
         let counted = self.quota_tracker.reserve_count(self.config)?;
 
-        let linked = HardlinkTracker::check_mapped_in(
+        let linked = check_mapped_in(
             LinkNames {
                 entry: path,
                 landing: link.as_path(),
@@ -537,7 +559,11 @@ impl<'a> ValidatorCore<'a> {
             self.config,
             view,
         )?;
-        let target = self.hardlink_tracker.record(linked, link.as_path());
+        let target = HardlinkPlan::from(linked);
+        self.claims.claim_hardlink(
+            link.as_path(),
+            target.extracted().map(HardlinkTarget::as_path),
+        );
 
         Ok(Gated::Admit(ValidatedHardlink {
             link: link.into_owned(),

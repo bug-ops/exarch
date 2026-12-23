@@ -217,7 +217,7 @@ impl<P: ParentCheck> SafeSymlink<P> {
         // AND a root), yet still resolves relative to the current directory
         // on that drive — letting a malicious archive escape via a
         // drive-relative symlink target. Mirrors the identical guard in
-        // `HardlinkTracker::validate_hardlink` (`security/hardlink.rs`) and
+        // `validate_hardlink` (`security/hardlink.rs`) and
         // `SafePath::validate` (issue #491, GHSA-9ppj-qmqm-q256 class).
         if has_root_or_prefix(target) {
             return Err(ArchiveError::SymlinkEscape {

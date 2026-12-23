@@ -9,7 +9,7 @@ tags:
   - rust
   - typestate
 created: 2026-08-04
-updated: 2026-11-05
+updated: 2026-12-23
 status: obsolete
 superseded_by: "[[003-config-api/spec]]"
 obsolete_reason: "The Unvalidated/Validated typestate, validate() and the phantom markers were removed in the 50-issue batch (#898); SecurityConfig and CreationConfig are plain structs with public fields. Remove this spec at the next release."
@@ -131,7 +131,7 @@ THEN the code does not compile — those functions require &CreationConfig<Valid
 | FR-001 | `SecurityConfig<State = Unvalidated>` and `CreationConfig<State = Unvalidated>` SHALL carry a phantom `State` type parameter defaulting to `Unvalidated` | must |
 | FR-002 | The fluent `with_*` builder methods SHALL remain available only on `T<Unvalidated>` | must |
 | FR-003 | `validate()` SHALL consume `self` by value and return `Result<T<Validated>>` instead of `Result<()>` | must |
-| FR-004 | `ArchiveFormat::extract`, `list`, `verify` SHALL require `config: &SecurityConfig<Validated>`; every downstream security function (`EntryValidator`, `SafePath::validate`, `SafeSymlink::validate`, `QuotaTracker::reserve`, `validate_symlink`, `validate_compression_ratio`, `HardlinkTracker::validate_hardlink`, `sanitize_permissions`) SHALL likewise require `&SecurityConfig<Validated>` | must |
+| FR-004 | `ArchiveFormat::extract`, `list`, `verify` SHALL require `config: &SecurityConfig<Validated>`; every downstream security function (`EntryValidator`, `SafePath::validate`, `SafeSymlink::validate`, `QuotaTracker::reserve`, `validate_symlink`, `validate_compression_ratio`, `validate_hardlink` (crate-private checks; exported only with the `testing` feature), `sanitize_permissions`) SHALL likewise require `&SecurityConfig<Validated>` | must |
 | FR-005 | `creation::tar::*`/`creation::zip::*` functions and `FormatCreator::create` SHALL require `&CreationConfig<Validated>`; `creation::filters::should_skip`/`compute_archive_path` SHALL gain a `State` type parameter | must |
 | FR-006 | Top-level `extract_archive*`, `list_archive`, `verify_archive`, and `create_archive*` functions SHALL be unaffected: they SHALL continue to accept a plain `&SecurityConfig`/`CreationConfig` (defaulting to `Unvalidated`) and validate internally before dispatching to the typestate-gated internals | must |
 | FR-007 | `SecurityConfig::default()`/`CreationConfig::default()` SHALL continue to infer `Unvalidated` with no turbofish required at any existing call site | must |

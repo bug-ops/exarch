@@ -441,44 +441,38 @@ def claimants (cfg : Config) (es : List Entry) (q : Path) : Nat :=
     (match e.kind with | .file _ => true | .dir => false | .symlink _ => false | .hardlink _ => false) &&
     landing cfg.rewrite e.kind (normComps e.name) == some q)).length
 
+/-- Whether an admitted entry names `q` as a directory or implies it by landing below it
+(022 FR-032); what the destination held before the run does not matter. -/
+def namesDirectory (cfg : Config) (es : List Entry) (q : Path) : Bool :=
+  es.any (fun e =>
+    !hasDotDot e.name && selected cfg (normComps e.name) &&
+    (match landing cfg.rewrite e.kind (normComps e.name) with
+      | some p => (properPrefixes p).contains q || (match e.kind with | .dir => p == q | _ => false)
+      | none => false))
+
+/-- Colliding entries at `q` (022 FR-032): the file, symlink and hardlink entries that land there.
+Symlinks with the same target count once, and a hardlink whose own target lands on `q` does not
+count, since it repeats the content it finds. A directory entry never collides. -/
+def colliders (cfg : Config) (es : List Entry) (q : Path) : Nat :=
+  let landed := es.filter (fun e =>
+    !hasDotDot e.name && selected cfg (normComps e.name) &&
+    landing cfg.rewrite e.kind (normComps e.name) == some q)
+  let contents := landed.filter (fun e =>
+    match e.kind with
+    | .file _ => true
+    | .hardlink t =>
+      !(selected cfg (normComps t) && landing cfg.rewrite e.kind (normComps t) == some q)
+    | .dir | .symlink _ => false)
+  let targets := landed.filterMap (fun e =>
+    match e.kind with
+    | .symlink t => some t
+    | .file _ | .hardlink _ | .dir => none)
+  contents.length + targets.eraseDups.length
+
 /-- Whether the rewrite is a strip. -/
 def Rewrite.isStrip : Rewrite → Bool
   | .strip _ _ => true
   | _ => false
-
-/-- Materializes one hardlink. -/
-def link (cfg : Config) (es : List Entry) (s : St) (h : Pending) :
-    Except Fail St :=
-  let fail := fun x => Except.error (Fail.mk x (some h.index) s true [])
-  if targetDotDot h.target then fail (.unmodeled .linkTargetDotDot)
-  else
-    let cs := normComps h.target
-    let notExtracted := fail (.refused .hardlinkTargetNotExtracted)
-    if !selected cfg cs then notExtracted
-    else match landing cfg.rewrite (.hardlink h.target) cs with
-      | none => notExtracted
-      | some q =>
-        if claimants cfg es q > 1 && cfg.rewrite.isStrip then
-          fail (.refused .hardlinkTargetAmbiguous)
-        else match lookup s.tree q with
-          | some ⟨_, .file c, true⟩ =>
-            match place cfg s h.landing (.file c) true with
-            | .error x => fail x
-            | .ok s' =>
-              let d := if s'.duplicate > s.duplicate then Disp.skip .duplicate else Disp.extract h.landing
-              .ok { s' with disp := s.disp.set h.index d }
-          | some ⟨_, .file _, false⟩ =>
-            if claimants cfg es q > 0 then notExtracted else fail (.refused .hardlinkTargetAbsent)
-          | some ⟨_, .dir _, true⟩ => fail (.refused .hardlinkTargetDirectory)
-          | some ⟨_, .dir _, false⟩ =>
-            if claimants cfg es q > 0 then notExtracted else fail (.refused .hardlinkTargetAbsent)
-          | some _ => fail (.unmodeled .linkInPath)
-          | none => fail (.refused .hardlinkTargetAbsent)
-
-/-- The hardlink pass: the links are materialized in archive order. -/
-def pass2 (cfg : Config) (es : List Entry) : List Pending → St → Except Fail St
-  | [], s => .ok s
-  | h :: rest, s => do pass2 cfg es rest (← link cfg es s h)
 
 /-- The landings of the symlinks of the run: archive entries and installed slots. -/
 def symlinkLandings (cfg : Config) (pre : List Slot) (es : List Entry) : List Path :=
@@ -493,6 +487,56 @@ def symlinkLandings (cfg : Config) (pre : List Slot) (es : List Entry) : List Pa
 /-- Whether a path is, or lies below, one of the symlink landings. -/
 def throughSymlink (links : List Path) (q : Path) : Bool :=
   (q :: properPrefixes q).any (links.contains ·)
+
+/-- Whether a hardlink landing on `q` names its target apart from `q` but through a symlink entry:
+it may then sit on its own target, which `colliders` cannot tell, so link resolution is needed. -/
+def linksThroughSymlink (cfg : Config) (es : List Entry) (q : Path) : Bool :=
+  es.any (fun e =>
+    !hasDotDot e.name && selected cfg (normComps e.name) &&
+    landing cfg.rewrite e.kind (normComps e.name) == some q &&
+    (match e.kind with
+      | .hardlink t =>
+        selected cfg (normComps t) &&
+          (match landing cfg.rewrite e.kind (normComps t) with
+            | some p => p != q && throughSymlink (symlinkLandings cfg [] es) p
+            | none => false)
+      | .file _ | .dir | .symlink _ => false))
+
+/-- Materializes one hardlink. -/
+def link (cfg : Config) (es : List Entry) (s : St) (h : Pending) :
+    Except Fail St :=
+  let fail := fun x => Except.error (Fail.mk x (some h.index) s true [])
+  if targetDotDot h.target then fail (.unmodeled .linkTargetDotDot)
+  else
+    let cs := normComps h.target
+    let notExtracted := fail (.refused .hardlinkTargetNotExtracted)
+    if !selected cfg cs then notExtracted
+    else match landing cfg.rewrite (.hardlink h.target) cs with
+      | none => notExtracted
+      | some q =>
+        if colliders cfg es q > 1 && cfg.rewrite.isStrip then
+          if linksThroughSymlink cfg es q then fail (.unmodeled .linkInPath)
+          else fail (.refused .hardlinkTargetAmbiguous)
+        else match lookup s.tree q with
+          | some ⟨_, .file c, true⟩ =>
+            match place cfg s h.landing (.file c) true with
+            | .error x => fail x
+            | .ok s' =>
+              let d := if s'.duplicate > s.duplicate then Disp.skip .duplicate else Disp.extract h.landing
+              .ok { s' with disp := s.disp.set h.index d }
+          | some ⟨_, .file _, false⟩ =>
+            if claimants cfg es q > 0 then notExtracted else fail (.refused .hardlinkTargetAbsent)
+          | some ⟨_, .dir _, true⟩ => fail (.refused .hardlinkTargetDirectory)
+          | some ⟨_, .dir _, false⟩ =>
+            if namesDirectory cfg es q then fail (.refused .hardlinkTargetDirectory)
+            else if claimants cfg es q > 0 then notExtracted else fail (.refused .hardlinkTargetAbsent)
+          | some _ => fail (.unmodeled .linkInPath)
+          | none => fail (.refused .hardlinkTargetAbsent)
+
+/-- The hardlink pass: the links are materialized in archive order. -/
+def pass2 (cfg : Config) (es : List Entry) : List Pending → St → Except Fail St
+  | [], s => .ok s
+  | h :: rest, s => do pass2 cfg es rest (← link cfg es s h)
 
 /-- Whether a link of the entries that matter needs link resolution: a hardlink target at or below
 a symlink (hardlinks of index below `hardBound`), or a symlink whose target resolves at or below a

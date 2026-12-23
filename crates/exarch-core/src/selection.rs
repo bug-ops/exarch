@@ -21,7 +21,7 @@ use std::cell::OnceCell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::ops::Bound;
@@ -40,6 +40,7 @@ use crate::pattern::EntryPattern;
 use crate::pattern::PatternList;
 use crate::pattern::normalized;
 use crate::security::fs_view::LinkKind;
+use crate::security::fs_view::MAX_SYMLINK_HOPS;
 use crate::security::fs_view::PathModel;
 use crate::security::hardlink::NotExtractedTarget;
 use crate::security::hardlink::hardlink_target_missing;
@@ -715,6 +716,78 @@ pub(crate) enum OpenedKind {
     Other,
 }
 
+/// Whether a run tracks which places several entries landed on: only a
+/// hardlink under a rewriting selection asks (022 FR-032).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Collisions {
+    /// Places are tracked.
+    Tracked,
+    /// No link of the run can be ambiguous.
+    Ignored,
+}
+
+impl Collisions {
+    pub(crate) fn of(hardlinks: Admit, selection: &EntrySelection) -> Self {
+        if hardlinks.is_allowed() && selection.rewrite != PathRewrite::Keep {
+            Self::Tracked
+        } else {
+            Self::Ignored
+        }
+    }
+}
+
+/// An entry arriving at a place, as far as collisions go. A directory entry
+/// never collides.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Claimant<'a> {
+    /// A file or a hardlink.
+    Content,
+    /// A symlink with its target; `None` when the target was not read.
+    Symlink(Option<&'a Path>),
+}
+
+/// What the entries that landed on one place amount to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlaceClaims {
+    /// One file or hardlink.
+    Content,
+    /// Symlinks, all with this target; `None` for a single unread one.
+    Symlink(Option<PathBuf>),
+    /// Two entries collided.
+    Collided,
+}
+
+impl PlaceClaims {
+    pub(crate) fn of(claimant: Claimant<'_>) -> Self {
+        match claimant {
+            Claimant::Content => Self::Content,
+            Claimant::Symlink(target) => Self::Symlink(target.map(Path::to_path_buf)),
+        }
+    }
+
+    /// Adds a later claimant: only a symlink with the same target as every
+    /// earlier one repeats an entry instead of colliding with it.
+    pub(crate) fn add(&mut self, claimant: Claimant<'_>) {
+        let repeats = matches!(
+            (&*self, claimant),
+            (Self::Symlink(Some(held)), Claimant::Symlink(Some(target))) if held == target
+        );
+        if !repeats {
+            *self = Self::Collided;
+        }
+    }
+}
+
+/// The refusal of the hardlink `link`, whose target `target` names a place
+/// several entries landed on.
+pub(crate) fn ambiguous_target(link: &Path, target: &Path) -> ArchiveError {
+    Violation::HardlinkTargetAmbiguous {
+        link: crate::path_text(link).into(),
+        target: crate::path_text(target).into(),
+    }
+    .into()
+}
+
 /// The landings of the regular files the run admitted and wrote, and of the
 /// directories it admitted.
 ///
@@ -732,8 +805,12 @@ pub(crate) enum OpenedKind {
 /// Stripping or flattening can also make two entries land on one path, and
 /// only one of them wins. A hardlink cannot say which of them it means, so
 /// [`Self::require_unambiguous`] refuses it instead of copying the winner's
-/// bytes. Collisions are recorded only under a rewriting selection: without
-/// one a repeated name is a duplicate, handled by the existing-files policy.
+/// bytes. File, symlink and hardlink entries collide, as [`PlaceClaims`]
+/// says. Collisions are recorded only under a rewriting selection: without one
+/// a repeated name is a duplicate, handled by the existing-files policy.
+/// These claims compare landings as spelled, except that a hardlink's own
+/// target is followed through the symlinks the entries name; names that only
+/// the destination treats as one are found by the caller.
 ///
 /// Where the host folds names, a target spelled in another case or
 /// normalization than its entry is found through a second index keyed by the
@@ -747,8 +824,13 @@ pub(crate) enum OpenedKind {
 #[derive(Debug)]
 pub(crate) struct LandingClaims {
     hardlinks: Admit,
+    collisions: Collisions,
     landed: RefCell<BTreeMap<PathBuf, Landed>>,
-    ambiguous: RefCell<HashSet<PathBuf>>,
+    /// The claims on every landing, kept while collisions are tracked.
+    claimants: RefCell<HashMap<PathBuf, PlaceClaims>>,
+    /// Hardlinks and targets spelled apart, not yet in `claimants`: whether one
+    /// sits on its own target is known once every symlink is claimed.
+    pending_links: RefCell<Vec<(PathBuf, PathBuf)>>,
     /// The landings of the admitted link entries, which `landed` does not
     /// hold. An ordered set, so a directory is implied when the first key
     /// after it lies below it: one key per entry, whatever the depth.
@@ -761,17 +843,19 @@ pub(crate) struct LandingClaims {
 /// The spelling a landing is recorded and looked up under: a leading `./`
 /// names the same file as its absence, and `SafePath` already drops it.
 fn landing_key(landing: &Path) -> &Path {
-    landing.strip_prefix(".").unwrap_or(landing)
+    landing.trim_prefix(".")
 }
 
 impl LandingClaims {
-    /// Creates an empty record that keeps entries only when `hardlinks` is
-    /// admitted.
-    pub(crate) fn new(hardlinks: Admit) -> Self {
+    /// Creates an empty record of a run of `selection` that keeps entries only
+    /// when `hardlinks` is admitted.
+    pub(crate) fn new(hardlinks: Admit, selection: &EntrySelection) -> Self {
         Self {
             hardlinks,
+            collisions: Collisions::of(hardlinks, selection),
             landed: RefCell::default(),
-            ambiguous: RefCell::default(),
+            claimants: RefCell::default(),
+            pending_links: RefCell::default(),
             linked: RefCell::default(),
             model: PathModel::Host,
             folded: OnceCell::new(),
@@ -853,22 +937,104 @@ impl LandingClaims {
     }
 
     /// Records that a file entry is admitted for `landing`.
-    pub(crate) fn claim(&self, selection: &EntrySelection, landing: &Path) {
+    pub(crate) fn claim(&self, landing: &Path) {
         if !self.hardlinks.is_allowed() {
             return;
         }
         let landing = landing_key(landing);
-        let mut landed = self.landed.borrow_mut();
-        if landed.contains_key(landing) {
-            if selection.rewrite != PathRewrite::Keep {
-                self.ambiguous.borrow_mut().insert(landing.to_path_buf());
-            }
-        } else {
-            landed.insert(landing.to_path_buf(), Landed::Claimed);
+        self.landed
+            .borrow_mut()
+            .entry(landing.to_path_buf())
+            .or_insert(Landed::Claimed);
+        self.count(landing, Claimant::Content);
+    }
+
+    /// Records that a hardlink to `target` is admitted for `landing`. One over
+    /// its own target repeats the content it finds and collides with nothing;
+    /// `target` is `None` when the selection leaves it out.
+    pub(crate) fn claim_hardlink(&self, landing: &Path, target: Option<&Path>) {
+        if self.collisions == Collisions::Ignored {
+            return;
+        }
+        let landing = landing_key(landing);
+        match target.map(landing_key) {
+            None => self.count(landing, Claimant::Content),
+            Some(target) if target != landing => self
+                .pending_links
+                .borrow_mut()
+                .push((landing.to_path_buf(), target.to_path_buf())),
+            Some(_) => {}
         }
     }
 
-    /// Records that a directory entry is admitted for `landing`.
+    /// Counts the pending hardlinks that do not sit on their own target.
+    fn count_pending_links(&self) {
+        let mut colliding = self.pending_links.take();
+        // All judged before any is counted, so their order does not matter.
+        colliding.retain(|(landing, target)| {
+            let place = self.place_of(landing);
+            place != self.place_of(target) && place != self.followed(target)
+        });
+        for (landing, _) in colliding {
+            self.count(&landing, Claimant::Content);
+        }
+    }
+
+    /// `path` with the symlinks above its last name followed.
+    fn place_of(&self, path: &Path) -> PathBuf {
+        match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => self.followed(parent).join(name),
+            _ => path.to_path_buf(),
+        }
+    }
+
+    /// `path` with every symlink the entries name followed, as far as
+    /// [`MAX_SYMLINK_HOPS`] goes.
+    fn followed(&self, path: &Path) -> PathBuf {
+        let claims = self.claimants.borrow();
+        let mut followed = PathBuf::new();
+        let mut rest: Vec<_> = path.components().rev().collect();
+        let mut hops = 0;
+        while let Some(part) = rest.pop() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    followed.pop();
+                }
+                part => {
+                    followed.push(part);
+                    if hops < MAX_SYMLINK_HOPS
+                        && let Some(PlaceClaims::Symlink(Some(to))) = claims.get(&followed)
+                    {
+                        hops = hops.saturating_add(1);
+                        followed.pop();
+                        rest.extend(to.components().rev());
+                    }
+                }
+            }
+        }
+        followed
+    }
+
+    /// Records that a symlink to `target` is admitted for `landing`.
+    pub(crate) fn claim_symlink(&self, landing: &Path, target: Option<&Path>) {
+        self.count(landing_key(landing), Claimant::Symlink(target));
+    }
+
+    fn count(&self, landing: &Path, claimant: Claimant<'_>) {
+        if self.collisions == Collisions::Ignored {
+            return;
+        }
+        self.claimants
+            .borrow_mut()
+            .entry(landing.to_path_buf())
+            .and_modify(|claims| claims.add(claimant))
+            .or_insert_with(|| PlaceClaims::of(claimant));
+    }
+
+    /// Records that a directory entry is admitted for `landing`. It makes the
+    /// landing a directory also when a file entry claimed it first, unless the
+    /// run wrote that file.
     pub(crate) fn claim_directory(&self, landing: &Path) {
         if !self.hardlinks.is_allowed() {
             return;
@@ -876,6 +1042,11 @@ impl LandingClaims {
         self.landed
             .borrow_mut()
             .entry(landing_key(landing).to_path_buf())
+            .and_modify(|held| {
+                if *held == Landed::Claimed {
+                    *held = Landed::Directory;
+                }
+            })
             .or_insert(Landed::Directory);
     }
 
@@ -954,12 +1125,10 @@ impl LandingClaims {
     ///
     /// Returns [`Violation::HardlinkTargetAmbiguous`].
     pub(crate) fn require_unambiguous(&self, link: &Path, target: &Path) -> Result<()> {
-        if self.ambiguous.borrow().contains(landing_key(target)) {
-            return Err(Violation::HardlinkTargetAmbiguous {
-                link: crate::path_text(link).into(),
-                target: crate::path_text(target).into(),
-            }
-            .into());
+        self.count_pending_links();
+        let claims = self.claimants.borrow();
+        if claims.get(landing_key(target)) == Some(&PlaceClaims::Collided) {
+            return Err(ambiguous_target(link, target));
         }
         Ok(())
     }
@@ -1258,9 +1427,8 @@ mod tests {
 
     #[test]
     fn claims_look_a_landing_up_without_its_leading_dot_slash() {
-        let claims = LandingClaims::new(Admit::Allow);
-        let selection = EntrySelection::default();
-        claims.claim(&selection, Path::new("./x"));
+        let claims = LandingClaims::new(Admit::Allow, &EntrySelection::default());
+        claims.claim(Path::new("./x"));
         claims.note_written(Path::new("x"));
 
         for spelling in ["x", "./x"] {
@@ -1279,7 +1447,7 @@ mod tests {
 
     #[test]
     fn a_claimed_directory_passes_only_for_a_directory_target() {
-        let claims = LandingClaims::new(Admit::Allow);
+        let claims = LandingClaims::new(Admit::Allow, &EntrySelection::default());
         claims.claim_directory(Path::new("./x"));
         let check = |opened| {
             claims.require_written(
@@ -1297,13 +1465,30 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_entry_over_a_skipped_file_names_a_directory() {
+        let claims = LandingClaims::new(Admit::Allow, &EntrySelection::default());
+        claims.claim(Path::new("x"));
+        claims.claim_directory(Path::new("x"));
+
+        claims
+            .require_written(
+                Path::new("h"),
+                Path::new("x"),
+                Path::new("x"),
+                OpenedKind::Directory,
+                || false,
+                |_| false,
+            )
+            .unwrap();
+    }
+
+    #[test]
     fn claims_imply_a_directory_below_any_admitted_entry_and_stay_one_key_per_entry() {
-        let claims = LandingClaims::new(Admit::Allow);
-        let selection = EntrySelection::default();
+        let claims = LandingClaims::new(Admit::Allow, &EntrySelection::default());
         let deep = "d/".repeat(30);
-        claims.claim(&selection, Path::new(&format!("{deep}f")));
+        claims.claim(Path::new(&format!("{deep}f")));
         claims.claim_link(Path::new("l/s"));
-        claims.claim(&selection, Path::new("xy/z"));
+        claims.claim(Path::new("xy/z"));
 
         assert_eq!(
             claims.landed.borrow().len() + claims.linked.borrow().len(),
@@ -1319,7 +1504,7 @@ mod tests {
 
     #[test]
     fn an_unclaimed_directory_is_an_absent_target() {
-        let claims = LandingClaims::new(Admit::Allow);
+        let claims = LandingClaims::new(Admit::Allow, &EntrySelection::default());
         let err = claims
             .require_written(
                 Path::new("h"),
@@ -1342,10 +1527,10 @@ mod tests {
     fn folding_claims(files: &[&str], written: &[&str]) -> LandingClaims {
         let claims = LandingClaims {
             model: PathModel::Portable,
-            ..LandingClaims::new(Admit::Allow)
+            ..LandingClaims::new(Admit::Allow, &EntrySelection::default())
         };
         for file in files {
-            claims.claim(&EntrySelection::default(), Path::new(file));
+            claims.claim(Path::new(file));
         }
         for file in written {
             claims.note_written(Path::new(file));
@@ -1414,12 +1599,12 @@ mod tests {
 
     #[test]
     fn claims_keep_nothing_while_hardlinks_are_refused() {
-        let claims = LandingClaims::new(Admit::Refuse);
-        claims.claim(&EntrySelection::default(), Path::new("x"));
+        let claims = LandingClaims::new(Admit::Refuse, &EntrySelection::default());
+        claims.claim(Path::new("x"));
         claims.note_written(Path::new("y"));
 
         assert!(claims.landed.borrow().is_empty());
         assert!(claims.linked.borrow().is_empty());
-        assert!(claims.ambiguous.borrow().is_empty());
+        assert!(claims.claimants.borrow().is_empty());
     }
 }

@@ -63,7 +63,10 @@ use crate::formats::handle_resolution::Refusal;
 use crate::formats::occupant::OccupiedSite;
 use crate::formats::pinned_dir::PinnedRoot;
 use crate::formats::short_name::AliasedName;
+use crate::selection::Claimant;
+use crate::selection::Collisions;
 use crate::selection::LandingName;
+use crate::selection::PlaceClaims;
 use crate::types::DestDir;
 use crate::types::SafePath;
 use crate::types::safe_path::ParentCheck;
@@ -1352,6 +1355,8 @@ struct Walked {
     tail: PathBuf,
     /// A `..` left a name the walk could not look up.
     lost: bool,
+    /// The symlinks the walk followed.
+    followed: Vec<NodeId>,
 }
 
 impl Walked {
@@ -1360,6 +1365,7 @@ impl Walked {
             end: Resolved::Outside,
             tail: PathBuf::new(),
             lost: false,
+            followed: Vec::new(),
         }
     }
 }
@@ -1405,6 +1411,10 @@ pub(crate) struct VirtualTree {
     /// Whether a symlink landing on a file replaces it (overwrite) or leaves
     /// it (default extraction), so a later hardlink sees what extraction does.
     link_over_file: LinkOverFile,
+    /// The claims on every place, `None` unless collisions are tracked.
+    places: Option<HashMap<PathBuf, PlaceClaims>>,
+    /// Whether any place in `places` is [`PlaceClaims::Collided`].
+    any_collided: bool,
 }
 
 /// What a symlink does to the file already at its path.
@@ -1477,7 +1487,17 @@ impl VirtualTree {
             links_seen: false,
             link_over_file: LinkOverFile::Replace,
             aliases_seen: false,
+            places: None,
+            any_collided: false,
         }
+    }
+
+    /// Keeps the claims on every place when `collisions` says a link of the
+    /// run can be ambiguous.
+    #[must_use]
+    pub(crate) fn tracking_collisions(mut self, collisions: Collisions) -> Self {
+        self.places = (collisions == Collisions::Tracked).then(HashMap::new);
+        self
     }
 
     /// Records `node` at `rel` (relative to the root), creating missing
@@ -1650,6 +1670,86 @@ impl VirtualTree {
                 Ok(Resolved::Outside) | Err(_) => return None,
             }
         }
+    }
+
+    /// Records that `claimant` arrives at `rel`. Call before inserting it, so
+    /// a symlink already there does not decide the place.
+    pub(crate) fn claim_place(&mut self, rel: &Path, claimant: Claimant<'_>) {
+        if self.places.is_some()
+            && let Some(place) = self.place_of(rel)
+        {
+            self.claim(place, claimant);
+        }
+    }
+
+    /// Records that a hardlink to `target` arrives at `rel`. One over a place
+    /// its own target reaches repeats the content it finds and collides with
+    /// nothing; `target` is `None` when the selection leaves it out.
+    pub(crate) fn claim_hardlink_place(&mut self, rel: &Path, target: Option<&Path>) {
+        if self.places.is_none() {
+            return;
+        }
+        let Some(place) = self.place_of(rel) else {
+            return;
+        };
+        if target.is_none_or(|target| !self.places_reached(target).contains(&place)) {
+            self.claim(place, Claimant::Content);
+        }
+    }
+
+    /// Whether `target`, or a symlink it resolves through, is a place several
+    /// entries landed on. Names are folded as the model folds them, so a
+    /// destination that treats other names as one is not known here.
+    pub(crate) fn crosses_collision(&self, target: &Path) -> bool {
+        // Walking the target is the costly part, and most runs collide nowhere.
+        if !self.any_collided {
+            return false;
+        }
+        self.places.as_ref().is_some_and(|places| {
+            self.places_reached(target)
+                .iter()
+                .any(|place| places.get(place) == Some(&PlaceClaims::Collided))
+        })
+    }
+
+    fn claim(&mut self, place: PathBuf, claimant: Claimant<'_>) {
+        if let Some(places) = self.places.as_mut() {
+            let claims = places
+                .entry(place)
+                .and_modify(|claims| claims.add(claimant))
+                .or_insert_with(|| PlaceClaims::of(claimant));
+            self.any_collided |= *claims == PlaceClaims::Collided;
+        }
+    }
+
+    fn folded(&self, place: &Path) -> PathBuf {
+        place.iter().map(|name| (self.fold)(name)).collect()
+    }
+
+    /// The place an entry at `rel` arrives at.
+    fn place_of(&self, rel: &Path) -> Option<PathBuf> {
+        self.projected_landing(rel).map(|place| self.folded(&place))
+    }
+
+    /// Every place `target` names or passes: its own, those of the symlinks it
+    /// resolves through and the one it ends at.
+    fn places_reached(&self, target: &Path) -> Vec<PathBuf> {
+        let mut places: Vec<PathBuf> = self.place_of(target).into_iter().collect();
+        let start = Path::new("");
+        if let Ok(walked) = self.walk(&self.root.join(target), AbsentName::Track { start }) {
+            places.extend(
+                walked
+                    .followed
+                    .iter()
+                    .map(|&id| self.folded(&self.path_of(id))),
+            );
+            if !walked.lost
+                && let Resolved::Inside { rel, .. } = walked.end
+            {
+                places.push(self.folded(&joined(&rel, &walked.tail)));
+            }
+        }
+        places
     }
 
     #[cfg(test)]
@@ -1966,6 +2066,7 @@ impl VirtualTree {
         let mut tail = PathBuf::new();
         let mut hops = 0usize;
         let mut lost = false;
+        let mut followed = Vec::new();
 
         while let Some(component) = pending.pop_front() {
             match component {
@@ -2022,6 +2123,7 @@ impl VirtualTree {
                             current.push(&self.nodes.node(id).name);
                         }
                         Node::Symlink(target) => {
+                            followed.push(id);
                             hops = hops.saturating_add(1);
                             if hops > self.model.limits().hops {
                                 return Err(model_loop_error());
@@ -2044,7 +2146,12 @@ impl VirtualTree {
             rel: current,
             id: stack.last().copied().unwrap_or(NodeId::ROOT),
         };
-        Ok(Walked { end, tail, lost })
+        Ok(Walked {
+            end,
+            tail,
+            lost,
+            followed,
+        })
     }
 }
 
@@ -2150,7 +2257,9 @@ impl FsView for VirtualTree {
         let start = start
             .strip_prefix(&self.root)
             .unwrap_or_else(|_| Path::new(""));
-        let Walked { end, tail, lost } = self.walk(path, AbsentName::Track { start })?;
+        let Walked {
+            end, tail, lost, ..
+        } = self.walk(path, AbsentName::Track { start })?;
         match end {
             Resolved::Inside { rel, .. } if lost => {
                 Ok(Followed::Absent(joined(&self.root.join(rel), &tail)))

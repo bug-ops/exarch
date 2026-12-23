@@ -21,7 +21,6 @@ use exarch_core::CheckedLinkTarget;
 use exarch_core::Compressed;
 use exarch_core::DestDir;
 use exarch_core::EntrySink;
-use exarch_core::HardlinkTracker;
 use exarch_core::SafePath;
 use exarch_core::SanitizedMode;
 use exarch_core::SecurityConfig;
@@ -29,6 +28,7 @@ use exarch_core::SinkExtractRequest;
 use exarch_core::SinkOptions;
 use exarch_core::Uncompressed;
 use exarch_core::validate_compression_ratio;
+use exarch_core::validate_hardlink;
 use exarch_core::validate_symlink;
 use std::hint::black_box;
 use std::io;
@@ -189,11 +189,10 @@ fn benchmark_hardlink_validation(c: &mut Criterion) {
 
     // Valid hardlink
     group.bench_function("valid_target", |b| {
-        let mut tracker = HardlinkTracker::new();
         let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
         let target = PathBuf::from("target.txt");
         b.iter(|| {
-            tracker.validate_hardlink(
+            validate_hardlink(
                 black_box(&link),
                 black_box(&target),
                 black_box(&dest),
@@ -202,41 +201,34 @@ fn benchmark_hardlink_validation(c: &mut Criterion) {
         });
     });
 
-    // Multiple hardlinks (tracker grows)
     group.bench_function("multiple_unique_targets", |b| {
         b.iter(|| {
-            let mut tracker = HardlinkTracker::new();
             for i in 0..100 {
                 let link = SafePath::validate(&PathBuf::from(format!("link_{i}")), &dest, &config)
                     .unwrap();
                 let target = PathBuf::from(format!("target_{i}.txt"));
-                let _ = tracker.validate_hardlink(&link, &target, &dest, &config);
+                let _ = black_box(validate_hardlink(&link, &target, &dest, &config));
             }
-            black_box(tracker.count())
         });
     });
 
-    // Same target multiple times (de-duplication)
     group.bench_function("multiple_same_target", |b| {
         b.iter(|| {
-            let mut tracker = HardlinkTracker::new();
             let target = PathBuf::from("shared_target.txt");
             for i in 0..100 {
                 let link = SafePath::validate(&PathBuf::from(format!("link_{i}")), &dest, &config)
                     .unwrap();
-                let _ = tracker.validate_hardlink(&link, &target, &dest, &config);
+                let _ = black_box(validate_hardlink(&link, &target, &dest, &config));
             }
-            black_box(tracker.count())
         });
     });
 
     // Escape attempt (should fail fast)
     group.bench_function("escape_reject", |b| {
-        let mut tracker = HardlinkTracker::new();
         let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
         let target = PathBuf::from("../../etc/passwd");
         b.iter(|| {
-            tracker.validate_hardlink(
+            validate_hardlink(
                 black_box(&link),
                 black_box(&target),
                 black_box(&dest),

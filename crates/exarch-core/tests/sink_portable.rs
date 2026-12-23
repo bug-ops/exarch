@@ -8,17 +8,21 @@ mod sink_support;
 
 use std::assert_matches;
 use std::io::Cursor;
+use std::num::NonZeroU64;
 
 use exarch_core::ArchiveError;
 use exarch_core::ArchiveReader;
+use exarch_core::EntrySelection;
 use exarch_core::ExtractionReport;
 use exarch_core::MemorySink;
 use exarch_core::PathModel;
 use exarch_core::SecurityConfig;
 use exarch_core::SinkExtractRequest;
 use exarch_core::SinkOptions;
+use exarch_core::StripComponents;
 use sink_support::tar_archive;
 use sink_support::tar_file;
+use sink_support::tar_hardlink;
 use sink_support::tar_symlink;
 
 fn run(
@@ -359,4 +363,31 @@ fn portable_accepts_an_ordinary_archive() {
         + 5
         + 12;
     assert_eq!(sink.stored_bytes(), expected);
+}
+
+/// `x/A` and `y/a` are one place under the portable model, so a hardlink to it
+/// is ambiguous once a strip brings them together, on every host.
+#[test]
+fn portable_refuses_a_hardlink_to_case_variants_a_strip_brings_together() {
+    let base = SecurityConfig::default().with_allow_hardlinks(true);
+    let strip = StripComponents::new(NonZeroU64::MIN, base.max_path_depth).ok();
+    let config = base.with_selection(EntrySelection::default().with_strip(strip));
+    let archive = |second: &str| {
+        tar_archive(&[
+            tar_file("x/A", b"first"),
+            tar_file(second, b"second"),
+            tar_hardlink("z/h", "x/A"),
+        ])
+    };
+
+    let (collided, sink) = run(archive("y/a"), PathModel::Portable, &config);
+    let message = collided.unwrap_err().to_string();
+    assert!(
+        message.contains("which several entries map to"),
+        "{message}"
+    );
+    assert!(sink.get(std::path::Path::new("h")).is_none());
+
+    let (distinct, _) = run(archive("y/b"), PathModel::Portable, &config);
+    assert!(distinct.is_ok(), "{distinct:?}");
 }

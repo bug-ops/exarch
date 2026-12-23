@@ -254,7 +254,7 @@ THEN the written file has those bits cleared; the mode carried by the validated 
 | `ValidatedFile` / `ValidatedSymlink` / `ValidatedHardlink` | Typed proofs, one per entry kind, handed out only by `ValidatorCore` (`security::admitted`); they replace the removed `ValidatedEntry` and `ValidatedEntryType` (#900) | `ValidatedFile { path, permit, mode }`; `ValidatedSymlink` exposes `checked_target() -> CheckedLinkTarget`; `ValidatedHardlink { target, counted }` |
 | `AdmittedSize` | `Copy` view of the bytes a `QuotaPermit` admitted; passed to `EntrySink::create_file*` (#909) and the write ceiling of every extraction copy (#1340) | `get()`; built only by `QuotaPermit::admitted` and `QuotaPermit::into_admitted` |
 | `CheckedLinkTarget<'a>` | Link target that passed `SafeSymlink` validation; passed to `EntrySink::create_symlink` (#909) | `as_path()`; built only by `SafeSymlink::checked_target` |
-| `ValidatorCore` | Crate-private stateful orchestrator running all security checks in order per entry; the public `EntryValidator` wrapper was removed (#900) | Holds `QuotaTracker`, `HardlinkTracker`, `symlink_seen` flag, the selection state (`IncludeHits`, `LandingClaims`), `&SecurityConfig`; takes the root and `FsView` per call (`HostFs` for the disk, `VirtualTree` for verification and sinks); exposes `validate_file_in`/`validate_directory_in`/`validate_symlink_in`/`validate_hardlink_in` returning typed proofs, and keeps `validate_entry_path_in` + `reserve_file` split for 7z's duplicate check |
+| `ValidatorCore` | Crate-private stateful orchestrator running all security checks in order per entry; the public `EntryValidator` wrapper was removed (#900) | Holds `QuotaTracker`, `symlink_seen` flag, the selection state (`IncludeHits`, `LandingClaims`), `&SecurityConfig`; takes the root and `FsView` per call (`HostFs` for the disk, `VirtualTree` for verification and sinks); exposes `validate_file_in`/`validate_directory_in`/`validate_symlink_in`/`validate_hardlink_in` returning typed proofs, and keeps `validate_entry_path_in` + `reserve_file` split for 7z's duplicate check |
 | `VirtualTree::project_landing` | The one projection of an entry's landing through in-archive links, with the projected length check (#903, #945) | `project_landing(&SafePath, Node, LandingLimits) -> Result<SafePath, PlaceError>` |
 | `BoundaryPath` | Owned, validated path string from a binding (#927) | `parse(String)`, `as_str`, `into_string`, `AsRef<Path>` |
 | `PolicySetting` | `#[non_exhaustive]` enum naming the `SecurityConfig` setting whose current value refused an entry | `as_str()` identifier (`symlinks`, `hardlinks`, `solid_archives`, `banned_components`, `max_path_depth`, `windows_reserved_names`, `max_tar_metadata_bytes`); `PolicySetting::ALL` |
@@ -262,7 +262,7 @@ THEN the written file has those bits cleared; the mode carried by the validated 
 | `QuotaTracker` | Accumulates entry count (files, symlinks, hardlinks) and total bytes; rejects on limit exceeded | `reserve()` (renamed from `record_file()` in v0.6.0) produces `QuotaPermit`; crate-private `reserve_count()` produces `EntryCount` and `charge()` spends it |
 | `QuotaPermit` | Capability token proving a file's size was reserved against a `QuotaTracker`; carries the reserved `bytes: Uncompressed`, non-`Clone`/non-`Copy` (v0.6.0, see [[013-quota-permit-capability-token/spec]]) | Private `bytes` field; produced by `QuotaTracker::reserve` and `charge`; read without spending by crate-private `admitted(&self)` and spent by `into_admitted(self)`, which yields the `AdmittedSize` that is the write ceiling of every extraction copy (`copy_cancellable` takes it; no `Option<u64>`, so no uncapped extraction copy is expressible; `into_bytes` is removed, #1340) |
 | `EntryCount` | Capability token proving a hardlink was counted against `max_file_count` in the first pass; zero-sized, non-`Clone`/non-`Copy` | only producer is `QuotaTracker::reserve_count`; spent by `ValidatorCore::charge_hardlink` in the second pass (see [[013-quota-permit-capability-token/spec]]) |
-| `HardlinkTracker` | Validates hardlink targets and records each resolved target | `seen_targets: HashMap<PathBuf, PathBuf>` (resolved target to first link); `validate_hardlink` resolves the target through on-disk symlinks |
+| `check_target_in`, `settle_on_tree` | Stateless crate-private hardlink checks in `security/hardlink.rs`: target validation, and the second-pass verdict shared by `verify`, `list` and the sink (#1524) | `validate_hardlink` (free function, exported only with `testing`) runs the checks every hardlink entry gets |
 | `DestDir` | Canonicalized output directory; used as the trust boundary for symlink/hardlink validation | Wraps `PathBuf`; a symlinked destination *root* is accepted and resolved via `canonicalize()` (matching `tar -C`/`unzip -d`), unaffected by the `--atomic --force` CLI hardening in [[015-atomic-force-destination-swap-hardening/spec]], which is scoped to that one CLI code path |
 
 > [!note] v0.4.1 API changes
@@ -271,7 +271,7 @@ THEN the written file has those bits cleared; the mode carried by the validated 
 > The `_path: &Path` parameter previously accepted by `sanitize_permissions` has been
 > removed; call sites must omit that argument.
 > All security primitives (`validate_path`, `validate_symlink`, `sanitize_permissions`,
-> `validate_compression_ratio`, `QuotaTracker`, `HardlinkTracker`) are now `pub(crate)`;
+> `validate_compression_ratio`, `QuotaTracker`, `validate_hardlink`) are now `pub(crate)`;
 > external benchmarks or integration tests that reference them directly must add
 > `--features testing`.
 
@@ -329,7 +329,7 @@ THEN the written file has those bits cleared; the mode carried by the validated 
 > is an attacker-writable destination directory, not a malicious archive alone.
 
 > [!note] v0.6.0: symlink/hardlink target NUL-byte and emptiness validation (#415, #491)
-> `SafeSymlink::validate` and `HardlinkTracker::validate_hardlink` now reject a null byte or empty
+> `SafeSymlink::validate` and the hardlink target check (`validate_hardlink`) now reject a null byte or empty
 > value in the *target* (linkname), matching the checks already applied to the link path itself.
 > Separately, `SafeSymlink::validate` gained the same explicit Windows drive/UNC-prefix and
 > root-relative rejection `SafeHardlink`/`SafePath` already had — a drive-relative target like

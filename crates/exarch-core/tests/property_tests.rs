@@ -12,7 +12,6 @@ use exarch_core::ArchiveError;
 use exarch_core::ArchiveType;
 use exarch_core::Compressed;
 use exarch_core::DestDir;
-use exarch_core::HardlinkTracker;
 use exarch_core::QuotaResource;
 use exarch_core::QuotaTracker;
 use exarch_core::SafePath;
@@ -21,6 +20,7 @@ use exarch_core::SecurityConfig;
 use exarch_core::Uncompressed;
 use exarch_core::detect_format;
 use exarch_core::is_windows_reserved_component;
+use exarch_core::validate_hardlink;
 use proptest::prelude::*;
 use tempfile::TempDir;
 
@@ -230,8 +230,7 @@ proptest! {
         let target = PathBuf::from(format!("{spelled}/file"));
         prop_assert!(SafeSymlink::validate(&link, &target, &dest, &config).is_err());
         prop_assert!(
-            HardlinkTracker::new()
-                .validate_hardlink(&link, &target, &dest, &config)
+            validate_hardlink(&link, &target, &dest, &config)
                 .is_err()
         );
     }
@@ -534,12 +533,11 @@ proptest! {
         let mut config = SecurityConfig::default();
         config.allowed.hardlinks = exarch_core::Admit::Allow;
 
-        let mut tracker = HardlinkTracker::new();
         let link = SafePath::validate(&PathBuf::from("link"), &dest, &config)
             .expect("link path should be valid");
 
         let target = PathBuf::from(components.join("/"));
-        let result = tracker.validate_hardlink(&link, &target, &dest, &config);
+        let result = validate_hardlink(&link, &target, &dest, &config);
 
         prop_assert!(result.is_ok(), "safe relative target should be accepted");
     }
@@ -553,12 +551,11 @@ proptest! {
         let mut config = SecurityConfig::default();
         config.allowed.hardlinks = exarch_core::Admit::Allow;
 
-        let mut tracker = HardlinkTracker::new();
         let link = SafePath::validate(&PathBuf::from("link"), &dest, &config)
             .expect("link path should be valid");
 
         let target = PathBuf::from("../".repeat(parent_count) + "etc/passwd");
-        let result = tracker.validate_hardlink(&link, &target, &dest, &config);
+        let result = validate_hardlink(&link, &target, &dest, &config);
 
         prop_assert!(
             matches!(result, Err(ArchiveError::HardlinkEscape { .. })),
@@ -566,7 +563,7 @@ proptest! {
         );
     }
 
-    /// Multiple hardlinks to same target should be tracked.
+    /// Multiple hardlinks to the same target should all be accepted.
     #[test]
     fn prop_hardlink_multiple_to_same_target(
         num_links in 1usize..20
@@ -575,21 +572,18 @@ proptest! {
         let mut config = SecurityConfig::default();
         config.allowed.hardlinks = exarch_core::Admit::Allow;
 
-        let mut tracker = HardlinkTracker::new();
         let target = PathBuf::from("shared_target.txt");
 
         for i in 0..num_links {
             let link = SafePath::validate(&PathBuf::from(format!("link{i}")), &dest, &config)
                 .expect("link path should be valid");
 
-            let result = tracker.validate_hardlink(&link, &target, &dest, &config);
+            let result = validate_hardlink(&link, &target, &dest, &config);
             prop_assert!(result.is_ok(), "all links to same target should succeed");
         }
-
-        prop_assert_eq!(tracker.count(), 1, "should track unique targets only");
     }
 
-    /// Hardlinks to different targets should all be tracked.
+    /// Hardlinks to different targets should all be accepted.
     #[test]
     fn prop_hardlink_different_targets(
         num_targets in 1usize..50
@@ -598,18 +592,14 @@ proptest! {
         let mut config = SecurityConfig::default();
         config.allowed.hardlinks = exarch_core::Admit::Allow;
 
-        let mut tracker = HardlinkTracker::new();
-
         for i in 0..num_targets {
             let link = SafePath::validate(&PathBuf::from(format!("link{i}")), &dest, &config)
                 .expect("link path should be valid");
             let target = PathBuf::from(format!("target{i}.txt"));
 
-            let result = tracker.validate_hardlink(&link, &target, &dest, &config);
+            let result = validate_hardlink(&link, &target, &dest, &config);
             prop_assert!(result.is_ok(), "each unique target should be accepted");
         }
-
-        prop_assert_eq!(tracker.count(), num_targets, "should track all unique targets");
     }
 
     // ========================================================================

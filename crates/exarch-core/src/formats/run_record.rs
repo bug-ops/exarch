@@ -35,6 +35,15 @@
 //! and every occupant counts as not created by this run, so the run fails
 //! closed.
 //!
+//! A run that rewrites paths with hardlinks allowed also keeps collision marks
+//! (022 FR-032): the files and symlinks two entries landed on, and what each
+//! hardlink copied from, so a hardlink never takes another entry's content.
+//! Marks are keyed like the record but do not count against its budget: there
+//! is at most one per skipped or replaced entry and one source per hop of a
+//! copied target, which `max_file_count` bounds. Where the volume gives no
+//! identity, or past the record budget, only exact spellings are certain to be
+//! found.
+//!
 //! # Races
 //!
 //! The record can be wrong when another process replaces a file this run made
@@ -49,8 +58,10 @@
 //! overwritten.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::File;
+use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -233,6 +244,86 @@ fn key_of(dir: &VettedDir, leaf: Leaf<'_>, rel: &Path) -> Option<LandingKey> {
     Some(key_for(identity, rel))
 }
 
+/// The hardlink that copied from a file or through a symlink, as a later
+/// collision there refuses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinkSource {
+    /// Where the hardlink lands.
+    pub(crate) link: PathBuf,
+    /// The target it names.
+    pub(crate) target: PathBuf,
+}
+
+/// The symlinks one walk of a hardlink target followed, and whether it crossed
+/// a place several entries landed on.
+#[derive(Debug, Default)]
+pub(crate) struct Trail {
+    followed: Vec<LandingKey>,
+    crossed: bool,
+}
+
+impl Trail {
+    /// Whether a followed symlink is a place several entries landed on.
+    pub(crate) const fn crossed_collision(&self) -> bool {
+        self.crossed
+    }
+
+    /// Whether the entry `leaf` of `dir` is the file `file`, opened at
+    /// `file_rel`, or one of the symlinks on the way to it, so a hardlink
+    /// there is over its own target.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the entry's identity cannot be read.
+    pub(crate) fn passes(
+        &self,
+        dir: &VettedDir,
+        leaf: Leaf<'_>,
+        rel: &Path,
+        (file, file_rel): (&File, &Path),
+    ) -> io::Result<bool> {
+        let Some(identity) = dir.identity(leaf)? else {
+            return Ok(false);
+        };
+        let key = key_for(identity, rel);
+        Ok(key == key_for(FileIdentity::of_file(file), file_rel) || self.followed.contains(&key))
+    }
+}
+
+/// The collision marks of a run that rewrites paths.
+#[derive(Debug, Default)]
+struct Marks {
+    places: HashSet<LandingKey>,
+    /// Whether any place was marked by file identity rather than by path.
+    by_identity: bool,
+    sources: HashMap<LandingKey, LinkSource>,
+    /// The walk under way, which records what it follows.
+    trail: Option<Trail>,
+}
+
+impl Marks {
+    /// Whether the entry with `identity` at `rel` is a marked place. A volume
+    /// that stops giving file ids once places are marked by id counts as
+    /// marked, so the check fails closed.
+    fn holds(&self, identity: FileIdentity, rel: &Path) -> bool {
+        (identity.key().is_none() && self.by_identity)
+            || self.places.contains(&key_for(identity, rel))
+    }
+
+    fn mark(&mut self, identity: FileIdentity, rel: &Path) {
+        let key = key_for(identity, rel);
+        self.by_identity |= matches!(key, LandingKey::Identity(_));
+        self.places.insert(key);
+    }
+
+    /// Drops what is known of `key`: the run just created an entry there, and
+    /// a volume may give it the identity of one it freed.
+    fn forget(&mut self, key: &LandingKey) {
+        self.places.remove(key);
+        self.sources.remove(key);
+    }
+}
+
 /// How much of what the run created the record still holds.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Completeness {
@@ -282,6 +373,8 @@ pub(crate) enum Maker {
 pub(crate) struct RunRecord {
     budget: RecordBudget,
     created: RefCell<Created>,
+    /// `None` unless the run tracks collisions.
+    marks: RefCell<Option<Marks>>,
     /// Names, exactly as spelled, known to be stored as spelled in their
     /// directory.
     #[cfg(any(windows, test))]
@@ -294,6 +387,7 @@ impl RunRecord {
         Self {
             budget,
             created: RefCell::default(),
+            marks: RefCell::default(),
             #[cfg(any(windows, test))]
             spellings: RefCell::default(),
         }
@@ -344,6 +438,11 @@ impl RunRecord {
     /// one, but a refusal asks whether the run made the occupant.
     pub(crate) fn note(&self, dir: &VettedDir, leaf: Leaf<'_>, rel: &Path) {
         self.note_created_spelling(dir, leaf, rel);
+        if let Some(marks) = self.marks.borrow_mut().as_mut()
+            && let Some(key) = key_of(dir, leaf, rel)
+        {
+            marks.forget(&key);
+        }
         if !self.is_saturated() {
             self.insert(key_of(dir, leaf, rel));
         }
@@ -354,6 +453,9 @@ impl RunRecord {
     /// handle gives no identity, which the lookup by name then classifies.
     pub(crate) fn note_file(&self, file: &File, dir: &VettedDir, leaf: Leaf<'_>, rel: &Path) {
         self.note_created_spelling(dir, leaf, rel);
+        if let Some(marks) = self.marks.borrow_mut().as_mut() {
+            marks.forget(&key_for(FileIdentity::of_file(file), rel));
+        }
         if self.is_saturated() {
             return;
         }
@@ -361,6 +463,122 @@ impl RunRecord {
             FileIdentity::Unknown => self.insert(key_of(dir, leaf, rel)),
             known @ FileIdentity::Known(_) => self.insert(Some(key_for(known, rel))),
         }
+    }
+
+    /// Starts keeping collision marks, for a run whose hardlinks can be
+    /// refused over them.
+    pub(crate) fn track_collisions(&self) {
+        self.marks.borrow_mut().get_or_insert_default();
+    }
+
+    /// Whether the run keeps collision marks.
+    pub(crate) fn tracks_collisions(&self) -> bool {
+        self.marks.borrow().is_some()
+    }
+
+    /// Marks the entry `leaf` of `dir` as a place several entries landed on.
+    /// An absent entry needs no mark.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the entry's identity cannot be read, so a collision is never
+    /// lost in silence.
+    pub(crate) fn mark_collision(
+        &self,
+        dir: &VettedDir,
+        leaf: Leaf<'_>,
+        rel: &Path,
+    ) -> io::Result<()> {
+        let mut marks = self.marks.borrow_mut();
+        let Some(marks) = marks.as_mut() else {
+            return Ok(());
+        };
+        if let Some(identity) = dir.identity(leaf)? {
+            marks.mark(identity, rel);
+        }
+        Ok(())
+    }
+
+    /// Whether `file`, opened at `rel`, is a place several entries landed on.
+    pub(crate) fn is_collided(&self, file: &File, rel: &Path) -> bool {
+        self.marks
+            .borrow()
+            .as_ref()
+            .is_some_and(|marks| marks.holds(FileIdentity::of_file(file), rel))
+    }
+
+    /// Runs `walk`, the resolution of a hardlink target, and returns with its
+    /// outcome the symlinks it followed.
+    pub(crate) fn walk<T>(&self, walk: impl FnOnce() -> T) -> (T, Trail) {
+        if let Some(marks) = self.marks.borrow_mut().as_mut() {
+            marks.trail = Some(Trail::default());
+        }
+        let outcome = walk();
+        let trail = self
+            .marks
+            .borrow_mut()
+            .as_mut()
+            .and_then(|marks| marks.trail.take())
+            .unwrap_or_default();
+        (outcome, trail)
+    }
+
+    /// Records that the walk under way follows the symlink `leaf` of `dir`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the symlink's identity cannot be read.
+    pub(crate) fn follow(&self, dir: &VettedDir, leaf: Leaf<'_>, rel: &Path) -> io::Result<()> {
+        let mut guard = self.marks.borrow_mut();
+        let Some(marks) = guard.as_mut() else {
+            return Ok(());
+        };
+        if marks.trail.is_none() {
+            return Ok(());
+        }
+        let Some(identity) = dir.identity(leaf)? else {
+            return Ok(());
+        };
+        let crossed = marks.holds(identity, rel);
+        if let Some(trail) = marks.trail.as_mut() {
+            trail.crossed |= crossed;
+            trail.followed.push(key_for(identity, rel));
+        }
+        Ok(())
+    }
+
+    /// Records that a hardlink copied `file`, opened at `rel`, by way of
+    /// `trail`.
+    pub(crate) fn note_source(&self, file: &File, rel: &Path, trail: &Trail, source: &LinkSource) {
+        let mut marks = self.marks.borrow_mut();
+        let Some(marks) = marks.as_mut() else {
+            return;
+        };
+        let target = key_for(FileIdentity::of_file(file), rel);
+        for key in trail.followed.iter().cloned().chain([target]) {
+            marks.sources.entry(key).or_insert_with(|| source.clone());
+        }
+    }
+
+    /// The hardlink that copied from, or through, the entry `leaf` of `dir`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the entry's identity cannot be read.
+    pub(crate) fn source_of(
+        &self,
+        dir: &VettedDir,
+        leaf: Leaf<'_>,
+        rel: &Path,
+    ) -> io::Result<Option<LinkSource>> {
+        let marks = self.marks.borrow();
+        let Some(marks) = marks.as_ref() else {
+            return Ok(None);
+        };
+        let Some(identity) = dir.identity(leaf)? else {
+            return Ok(None);
+        };
+        Ok(marks.sources.get(&key_for(identity, rel)).cloned())
     }
 
     fn is_saturated(&self) -> bool {
@@ -504,9 +722,61 @@ mod completeness_tests {
     }
 }
 
+#[cfg(test)]
+mod mark_tests {
+    use std::path::Path;
+
+    use super::LinkSource;
+    use super::Marks;
+    use super::key_for;
+    use crate::formats::file_identity::FileIdentity;
+    use crate::formats::file_identity::IdentityKey;
+
+    fn identity(ino: u8) -> FileIdentity {
+        FileIdentity::Known(IdentityKey {
+            dev: 1,
+            ino: ino.into(),
+        })
+    }
+
+    #[test]
+    fn a_freed_identity_given_to_a_new_entry_is_no_longer_marked() {
+        let mut marks = Marks::default();
+        marks.mark(identity(7), Path::new("a"));
+        marks.sources.insert(
+            key_for(identity(7), Path::new("a")),
+            LinkSource {
+                link: "h".into(),
+                target: "a".into(),
+            },
+        );
+
+        marks.forget(&key_for(identity(7), Path::new("b")));
+
+        assert!(!marks.holds(identity(7), Path::new("b")));
+        assert!(marks.sources.is_empty());
+    }
+
+    #[test]
+    fn a_target_without_an_identity_is_refused_once_places_are_marked_by_identity() {
+        let mut marks = Marks::default();
+        assert!(!marks.holds(FileIdentity::Unknown, Path::new("x")));
+
+        marks.mark(FileIdentity::Unknown, Path::new("y"));
+        assert!(!marks.holds(FileIdentity::Unknown, Path::new("x")));
+        assert!(marks.holds(FileIdentity::Unknown, Path::new("y")));
+
+        marks.mark(identity(7), Path::new("a"));
+        assert!(marks.holds(FileIdentity::Unknown, Path::new("x")));
+        assert!(!marks.holds(identity(8), Path::new("x")));
+    }
+}
+
 #[cfg(all(test, unix))]
 #[expect(clippy::unwrap_used, reason = "tests assert by panicking")]
 mod tests {
+    use std::assert_matches;
+
     use super::Maker;
     use super::RecordBudget;
     use super::RunRecord;
@@ -520,6 +790,23 @@ mod tests {
         std::fs::write(temp.path().join("made"), b"x").unwrap();
         std::fs::write(temp.path().join("foreign"), b"y").unwrap();
         (temp, dir)
+    }
+
+    #[test]
+    fn a_failed_identity_lookup_while_marking_is_an_error_and_an_absent_entry_is_not() {
+        let (_temp, dir) = made_and_foreign();
+        let record = RunRecord::new(RecordBudget::Full);
+        record.track_collisions();
+        let too_long = "x".repeat(300);
+
+        let error = record
+            .mark_collision(&dir, leaf(&too_long), "x".as_ref())
+            .unwrap_err();
+
+        assert_matches!(crate::ArchiveError::from(error), crate::ArchiveError::Io(_));
+        record
+            .mark_collision(&dir, leaf("absent"), "absent".as_ref())
+            .unwrap();
     }
 
     #[test]

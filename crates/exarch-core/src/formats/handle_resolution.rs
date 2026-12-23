@@ -559,6 +559,11 @@ impl<'r> LinkCursor<'r> {
         if self.hops > MAX_SYMLINK_HOPS {
             return Err(Refusal::Unresolvable);
         }
+        let here = self.position.join(name.as_os_str());
+        let root = self.root;
+        root.created()
+            .follow(self.dir()?, name, &here)
+            .map_err(|e| Refusal::of_probe(&e))?;
         let target = self
             .dir()?
             .read_link(name)

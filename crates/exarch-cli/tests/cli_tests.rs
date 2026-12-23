@@ -10050,20 +10050,37 @@ fn test_hardlink_to_file_shadowed_by_duplicate_symlink_agrees_across_commands() 
     );
 }
 
-// Windows extraction refuses symlinks, so the duplicate symlink is Unix-only.
+/// A stripped file and a stripped symlink at one path collide (022 FR-032).
+// Windows extraction refuses symlinks before it reaches the hardlink.
 #[cfg(unix)]
 #[test]
-fn test_stripped_hardlink_to_file_shadowed_by_duplicate_symlink_agrees_across_commands() {
-    assert_hardlink_agrees_across_commands(
-        &[
-            ("p/x", tar::EntryType::Regular, ""),
-            ("q/x", tar::EntryType::Symlink, "y"),
-            ("p/h", tar::EntryType::Link, "p/x"),
-        ],
-        &["--strip-components", "1"],
-        "p/h",
-        "h",
-    );
+fn test_stripped_hardlink_to_file_shadowed_by_duplicate_symlink_is_refused_across_commands() {
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let archive = temp.path().join("a.tar");
+    let entries = [
+        ("p/x", tar::EntryType::Regular, ""),
+        ("q/x", tar::EntryType::Symlink, "y"),
+        ("p/h", tar::EntryType::Link, "p/x"),
+    ];
+    std::fs::write(&archive, tar_of(&entries)).unwrap();
+    let run = |command: &str| {
+        exarch_cmd()
+            .arg(command)
+            .arg(&archive)
+            .args((command == "extract").then(|| temp.path().join("out")))
+            .args(LINK_FLAGS)
+            .args(["--strip-components", "1"])
+            .assert()
+    };
+    run("verify")
+        .failure()
+        .stdout(predicate::str::contains("which several entries map to"));
+    run("list")
+        .success()
+        .stdout(predicate::str::contains("p/h  [refused]"));
+    run("extract")
+        .failure()
+        .stderr(predicate::str::contains("which several entries map to"));
 }
 
 /// A genuine hardlink escape next to a duplicate symlink is still reported by

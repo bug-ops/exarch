@@ -592,6 +592,68 @@ fn benchmark_tar_sparse(c: &mut Criterion) {
     group.finish();
 }
 
+/// Extraction of one GNU sparse entry by the number of its map slots, which
+/// must grow linearly (#1482).
+fn benchmark_tar_sparse_slots(c: &mut Criterion) {
+    use testkit::sparse::sparse_archive;
+
+    let mut group = c.benchmark_group("tar_sparse_slots");
+    let config = benchmark_config().with_tar_sparse(TarSparsePolicy::Expand);
+    for slots in [1024u64, 4096, 8192, 16_383] {
+        let regions: Vec<(u64, Vec<u8>)> =
+            (0..slots).map(|i| (i * 1024, vec![0xAB; 512])).collect();
+        let archive = write_archive(
+            "archive.tar",
+            &sparse_archive("f.bin", &regions, slots * 1024),
+        );
+        group.throughput(Throughput::Elements(slots));
+        group.bench_function(BenchmarkId::new("slots", slots), |b| {
+            b.iter(|| {
+                let temp = TempDir::new().unwrap();
+                archive.extract(&config, &ExtractionOptions::default(), temp.path());
+            });
+        });
+    }
+    group.finish();
+}
+
+/// Extraction of hardlinks by the depth of their target (#1529).
+fn benchmark_hardlink_target_depth(c: &mut Criterion) {
+    const LINKS: u64 = 200;
+    let mut group = c.benchmark_group("hardlink_target_depth");
+    group.throughput(Throughput::Elements(LINKS));
+    let config = benchmark_config()
+        .with_allow_hardlinks(true)
+        .with_max_path_depth(exarch_core::non_zero!(256));
+    for depth in [1usize, 30, 100, 200] {
+        let target = format!("{}f", "d/".repeat(depth - 1));
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(1);
+        builder
+            .append_data(&mut header, &target, &b"x"[..])
+            .unwrap();
+        for i in 0..LINKS {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_mode(0o644);
+            header.set_size(0);
+            builder
+                .append_link(&mut header, format!("l{i}"), &target)
+                .unwrap();
+        }
+        let archive = write_archive("archive.tar", &builder.into_inner().unwrap());
+        group.bench_function(BenchmarkId::new("depth", depth), |b| {
+            b.iter(|| {
+                let temp = TempDir::new().unwrap();
+                archive.extract(&config, &ExtractionOptions::default(), temp.path());
+            });
+        });
+    }
+    group.finish();
+}
+
 fn benchmark_nested_directories(c: &mut Criterion) {
     let mut group = c.benchmark_group("nested_directories");
 
@@ -1032,6 +1094,8 @@ criterion_group!(
     benchmark_zip_inspection,
     benchmark_large_files,
     benchmark_tar_sparse,
+    benchmark_tar_sparse_slots,
+    benchmark_hardlink_target_depth,
     benchmark_nested_directories,
     benchmark_compression_methods,
     benchmark_sevenz_simple,

@@ -1590,6 +1590,54 @@ fn hardlink_target_regressions() -> Vec<RunCase> {
             vec![f("c"), h("b", "c"), h("a", "b")],
         ),
     ]
+    .into_iter()
+    .chain(hardlink_collision_regressions())
+    .collect()
+}
+
+/// Shapes behind #1517 and #1527: what a hardlink under a strip says when the
+/// place it names holds a directory, or the content of two entries.
+fn hardlink_collision_regressions() -> Vec<RunCase> {
+    use Existing::Overwrite;
+    use Existing::Skip;
+    use Repeats::KeepFirst;
+    use Rewrite::Strip;
+    let strip =
+        |existing, pre, entries| with(case(existing, KeepFirst, Strip(1)), &[], &[], pre, entries);
+    let over_a_file = || vec![f("x/a"), f("x/g"), h("q/a", "x/g"), h("z/h", "q/a")];
+    let under_a_file = || vec![f("x/a"), f("x/g"), h("z/h", "q/a"), h("q/a", "x/g")];
+    vec![
+        // #1527: a directory the run did not make but an entry implies.
+        strip(
+            Skip,
+            vec![pd("a"), pf("a/b")],
+            vec![h("a/a", "a/a"), f("a/a/a")],
+        ),
+        strip(Skip, vec![pd("c")], vec![f("a/c"), h("a/c/a", "a/c")]),
+        // A directory entry collides with nothing.
+        strip(Skip, Vec::new(), vec![h("a/a", "a/a"), d("a/a"), f("a/a")]),
+        strip(
+            Skip,
+            Vec::new(),
+            vec![d("a/x"), f("b/x"), f("c/x"), h("d/h", "a/x")],
+        ),
+        strip(
+            Skip,
+            vec![pd("x")],
+            vec![f("a/x"), d("b/x"), h("c/h", "a/x")],
+        ),
+        // #1517: a hardlink over a file, in either order.
+        strip(Skip, Vec::new(), over_a_file()),
+        strip(Skip, Vec::new(), under_a_file()),
+        strip(Overwrite, Vec::new(), over_a_file()),
+        strip(Overwrite, Vec::new(), under_a_file()),
+        // A hardlink over its own target repeats it.
+        strip(
+            Skip,
+            Vec::new(),
+            vec![f("v1/a"), h("v2/a", "v1/a"), h("v3/b", "v1/a")],
+        ),
+    ]
 }
 
 /// Shapes the model answers `unmodeled`, with the token it names (spec 032

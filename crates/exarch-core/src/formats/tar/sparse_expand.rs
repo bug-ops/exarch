@@ -1,22 +1,21 @@
-//! The read side of a map-guided write of an accepted GNU sparse entry.
+//! The read side of an accepted GNU sparse entry.
 //!
 //! Reading a sparse `tar::Entry` yields its holes as zeros that no archive
-//! byte backs, so streaming it into a file writes every zero. A
-//! [`SparseExpand`] instead walks the entry in the order of its
-//! [`SparseMap`]: a hole is read into a scratch buffer and discarded, and each
-//! data segment is written at its offset. A file system that keeps holes then
-//! stores only the archived bytes.
+//! byte backs, and costs time quadratic in the number of map slots (#1482).
+//! A [`SparsePayload`] instead walks the entry's [`SparseMap`] itself and
+//! takes the archived bytes from the input under `tar`, so no byte of the
+//! entry is read through `tar`. It yields the holes as zeros for a target that
+//! materializes them, and [`SparseExpand`] leaves them unwritten: each data
+//! segment is written at its offset, so a file system that keeps holes stores
+//! only the archived bytes.
 //!
-//! The expanded bytes, the length and the quota charge are the same as when
-//! the entry is streamed. Cancellation is polled at the same interval as any
-//! other entry copy, counted in expanded bytes, holes included.
-
-use std::io::Read;
-
-use crate::formats::tar_extension_headers::SparseMap;
-use crate::formats::tar_metadata_limit::ReadMeter;
+//! The expanded bytes, the length and the quota charge are the same either
+//! way. Cancellation is polled at the same interval as any other entry copy,
+//! counted in expanded bytes, holes included.
 
 use std::fs::File;
+use std::io;
+use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
@@ -25,51 +24,137 @@ use crate::ArchiveError;
 use crate::Malformation;
 use crate::ProgressCallback;
 use crate::Result;
+use crate::copy::CANCEL_POLL_INTERVAL;
 use crate::copy::CancelClock;
 use crate::copy::CopyError;
+use crate::formats::bounded_read::invalid_data;
 use crate::formats::bounded_read::read_up_to;
 use crate::formats::source_fault::ReadFaults;
-use crate::formats::tar_extension_headers::Segment;
+use crate::formats::tar_extension_headers::SparseMap;
+use crate::formats::tar_metadata_limit::DirectInput;
 
 /// Whether a host extraction writes a sparse entry's segments at their offsets
 /// instead of streaming its zeros.
 ///
 /// Measured for #1381 on a 40 MiB file with 2 MiB of archived data in 32
-/// segments: on Linux ext4 the write takes 0.21-0.23 of the streaming time
-/// (the holes are still read and discarded, so the CPU cost stays
-/// proportional to the real size) and allocates 2 MiB instead of 40 MiB. On
-/// macOS APFS a seek-write past the end of the file zero-fills every gap but
-/// the first, so the allocation stays at 40 MiB and the time gain is marginal;
-/// there the entry streams as before.
+/// segments: on Linux ext4 the write takes 0.21-0.23 of the streaming time and
+/// allocates 2 MiB instead of 40 MiB. On macOS APFS a seek-write past the end
+/// of the file zero-fills every gap but the first, so the allocation stays at
+/// 40 MiB and the time gain is marginal; there the entry streams as before.
 pub(crate) const WRITES_SPARSE: bool = cfg!(target_os = "linux");
 
-/// An accepted sparse entry, read in the order of its map.
+/// What a [`SparsePayload`] yields next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Run {
+    /// This many zeros that no archive byte backs.
+    Hole(u64),
+    /// This many archived bytes, the rest of one segment.
+    Data(u64),
+    /// The expanded size is reached.
+    End,
+}
+
+/// The expanded content of one accepted sparse entry, as a reader.
 ///
-/// Holds the entry's reader, the map the header check built, and a meter of
-/// the archive bytes the reader consumes, which checks the entry against its
-/// map as it is read.
-pub(crate) struct SparseExpand<'e, R: Read> {
-    entry: &'e mut R,
+/// Reads each archived byte once from the input under `tar` and produces every
+/// hole as zeros, in time linear in the bytes read.
+pub(crate) struct SparsePayload<R> {
+    input: DirectInput<R>,
     map: SparseMap,
-    meter: ReadMeter,
+    /// Index of the first segment not yet read to its end.
+    segment: usize,
+    /// Offset in the expanded file of the next byte.
+    at: u64,
+}
+
+impl<R: Read> SparsePayload<R> {
+    /// Lays out the data that `input` is positioned at by `map`, the map the
+    /// header check built for it.
+    pub(crate) const fn new(input: DirectInput<R>, map: SparseMap) -> Self {
+        Self {
+            input,
+            map,
+            segment: 0,
+            at: 0,
+        }
+    }
+
+    fn run(&self) -> Run {
+        match self.map.segments().get(self.segment) {
+            Some(segment) if self.at < segment.offset() => {
+                Run::Hole(segment.offset().saturating_sub(self.at))
+            }
+            Some(segment) => Run::Data(
+                segment
+                    .offset()
+                    .saturating_add(segment.len().get())
+                    .saturating_sub(self.at),
+            ),
+            None => match self.map.real_size().saturating_sub(self.at) {
+                0 => Run::End,
+                rest => Run::Hole(rest),
+            },
+        }
+    }
+
+    /// Passes up to `max` bytes of the hole at the current position without
+    /// producing them. Does nothing outside a hole.
+    fn skip_hole(&mut self, max: u64) {
+        if let Run::Hole(len) = self.run() {
+            self.at = self.at.saturating_add(len.min(max));
+        }
+    }
+}
+
+impl<R: Read> Read for SparsePayload<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let capped = |len: u64| usize::try_from(len).map_or(buf.len(), |len| len.min(buf.len()));
+        match self.run() {
+            Run::End => Ok(0),
+            Run::Hole(len) => {
+                let n = capped(len);
+                buf.get_mut(..n).ok_or_else(invalid_data)?.fill(0);
+                self.at = self.at.saturating_add(n as u64);
+                Ok(n)
+            }
+            Run::Data(left) => {
+                let n = capped(left);
+                let n = self
+                    .input
+                    .read(buf.get_mut(..n).ok_or_else(invalid_data)?)?;
+                self.at = self.at.saturating_add(n as u64);
+                if n as u64 == left {
+                    self.segment = self.segment.saturating_add(1);
+                }
+                Ok(n)
+            }
+        }
+    }
+}
+
+/// An accepted sparse entry that has not been read yet.
+///
+/// A target takes it either as a plain reader ([`into_dense`](Self::into_dense))
+/// or writes it around its holes ([`expand_into`](Self::expand_into)).
+pub(crate) struct SparseExpand<'e, R: Read> {
+    payload: &'e mut SparsePayload<R>,
 }
 
 impl<'e, R: Read> SparseExpand<'e, R> {
-    /// Wraps `entry`, a sparse entry whose map was accepted, with its `map`
-    /// and the `meter` of the archive reader it is read from.
-    pub(crate) const fn new(entry: &'e mut R, map: SparseMap, meter: ReadMeter) -> Self {
-        Self { entry, map, meter }
+    /// Wraps `payload`, of which no byte has been read.
+    pub(crate) const fn new(payload: &'e mut SparsePayload<R>) -> Self {
+        Self { payload }
     }
 
     /// Size of the expanded file.
     pub(crate) const fn real_size(&self) -> u64 {
-        self.map.real_size()
+        self.payload.map.real_size()
     }
 
     /// The entry as a plain reader that yields every hole as zeros, for a
     /// target that has to materialize them.
-    pub(crate) fn into_dense(self) -> &'e mut R {
-        self.entry
+    pub(crate) const fn into_dense(self) -> &'e mut SparsePayload<R> {
+        self.payload
     }
 }
 
@@ -79,15 +164,13 @@ impl<R: Read> SparseExpand<'_, R> {
     /// Each segment is written at its offset, so a hole between two segments,
     /// before the first or after the last is never written: a seek skips it,
     /// and `set_len` extends the file over a trailing one. `scratch` carries
-    /// the bytes of both holes and segments, and `progress` is polled every
-    /// time the expanded bytes reach the next poll interval.
+    /// the bytes of the segments, and `progress` is polled every time the
+    /// expanded bytes reach the next poll interval.
     ///
     /// # Errors
     ///
     /// A read fault classified by `faults`, a truncated entry, a write, seek
-    /// or `set_len` failure, a cancellation by `progress`, or
-    /// [`Malformation::TarEntriesUnreadable`] when the reader consumed other
-    /// archive bytes than the map says.
+    /// or `set_len` failure, or a cancellation by `progress`.
     pub(crate) fn expand_into(
         self,
         file: &mut File,
@@ -95,114 +178,94 @@ impl<R: Read> SparseExpand<'_, R> {
         progress: &mut dyn ProgressCallback,
         faults: ReadFaults<'_>,
     ) -> Result<u64> {
-        let real = self.map.real_size();
+        let real = self.real_size();
         let mut walk = Walk {
-            entry: self.entry,
-            meter: &self.meter,
+            payload: self.payload,
             scratch,
             progress,
             clock: CancelClock::standard(),
             faults,
-            real,
-            at: 0,
         };
-        for segment in self.map.segments() {
-            let gap = segment
-                .offset()
-                .checked_sub(walk.at)
-                .ok_or_else(map_mismatch)?;
-            if gap > 0 {
-                walk.hole(gap)?;
-                file.seek(SeekFrom::Start(segment.offset()))
-                    .map_err(|e| walk.faults.classify(CopyError::Write(e)))?;
+        loop {
+            match walk.payload.run() {
+                Run::End => return Ok(real),
+                Run::Hole(_) => walk.hole(file)?,
+                Run::Data(len) => walk.segment(file, len)?,
             }
-            walk.segment(file, *segment)?;
         }
-        let rest = real.checked_sub(walk.at).ok_or_else(map_mismatch)?;
-        if rest > 0 {
-            walk.hole(rest)?;
-            file.set_len(real)
-                .map_err(|e| walk.faults.classify(CopyError::Write(e)))?;
-        }
-        Ok(real)
     }
 }
 
-fn map_mismatch() -> ArchiveError {
+fn scratch_unusable() -> ArchiveError {
     ArchiveError::InvalidArchive(Malformation::TarEntriesUnreadable {
-        detail: "the data of a sparse entry does not follow its map".into(),
+        detail: "no buffer to read a sparse entry into".into(),
     })
 }
 
 /// The state of one [`SparseExpand::expand_into`] pass.
 struct Walk<'a, R: Read> {
-    entry: &'a mut R,
-    meter: &'a ReadMeter,
+    payload: &'a mut SparsePayload<R>,
     scratch: &'a mut [u8],
     progress: &'a mut dyn ProgressCallback,
     clock: CancelClock,
     faults: ReadFaults<'a>,
-    real: u64,
-    /// Offset in the expanded file of the next byte the entry yields.
-    at: u64,
 }
 
 impl<R: Read> Walk<'_, R> {
-    /// Reads and discards `len` bytes of hole, which must not consume any
-    /// archive byte.
-    fn hole(&mut self, mut len: u64) -> Result<()> {
-        while len > 0 {
-            let before = self.meter.total();
-            let n = self.fill(len)?;
-            if self.meter.total() != before {
-                return Err(map_mismatch());
-            }
-            len = len.saturating_sub(n as u64);
+    /// Passes the hole at the current position and moves `file` past it.
+    fn hole(&mut self, file: &mut File) -> Result<()> {
+        while matches!(self.payload.run(), Run::Hole(_)) {
+            self.poll()?;
+            self.payload.skip_hole(CANCEL_POLL_INTERVAL);
         }
-        Ok(())
+        let at = self.payload.at;
+        let moved = match self.payload.run() {
+            Run::End => file.set_len(at),
+            Run::Hole(_) | Run::Data(_) => file.seek(SeekFrom::Start(at)).map(drop),
+        };
+        moved.map_err(|e| self.faults.classify(CopyError::Write(e)))
     }
 
-    /// Reads `segment` and writes it at the position of `file`, which must
-    /// consume exactly its archived bytes.
-    fn segment(&mut self, file: &mut File, segment: Segment) -> Result<()> {
-        let before = self.meter.total();
-        let mut left = segment.len().get();
+    /// Writes the `left` archived bytes of a segment at the position of `file`.
+    fn segment(&mut self, file: &mut File, mut left: u64) -> Result<()> {
         while left > 0 {
             let n = self.fill(left)?;
-            let chunk = self.scratch.get(..n).ok_or_else(map_mismatch)?;
+            let chunk = self.scratch.get(..n).ok_or_else(scratch_unusable)?;
             file.write_all(chunk)
                 .map_err(|e| self.faults.classify(CopyError::Write(e)))?;
             left = left.saturating_sub(n as u64);
         }
-        if self.meter.total().checked_sub(before) != Some(segment.len().get()) {
-            return Err(map_mismatch());
-        }
         Ok(())
     }
 
-    /// Polls for cancellation when due, then reads the next `min(left,
-    /// scratch)` bytes of the entry into the scratch buffer, and returns how
-    /// many.
+    /// Reads the next `min(left, scratch)` bytes of the entry into the scratch
+    /// buffer, and returns how many.
     fn fill(&mut self, left: u64) -> Result<usize> {
-        if self.clock.due(self.at) && self.progress.is_cancelled() {
-            return Err(self.faults.classify(CopyError::Cancelled));
-        }
+        self.poll()?;
         let n =
             usize::try_from(left).map_or(self.scratch.len(), |left| left.min(self.scratch.len()));
-        if n == 0 {
-            return Err(map_mismatch());
-        }
-        let buf = self.scratch.get_mut(..n).ok_or_else(map_mismatch)?;
+        let buf = self
+            .scratch
+            .get_mut(..n)
+            .filter(|buf| !buf.is_empty())
+            .ok_or_else(scratch_unusable)?;
+        let at = self.payload.at;
         let filled =
-            read_up_to(self.entry, buf).map_err(|e| self.faults.classify(CopyError::Read(e)))?;
+            read_up_to(self.payload, buf).map_err(|e| self.faults.classify(CopyError::Read(e)))?;
         if filled < n {
             return Err(self.faults.classify(CopyError::Short {
-                declared: self.real,
-                actual: self.at.saturating_add(filled as u64),
+                declared: self.payload.map.real_size(),
+                actual: at.saturating_add(filled as u64),
             }));
         }
-        self.at = self.at.saturating_add(n as u64);
         Ok(n)
+    }
+
+    fn poll(&mut self) -> Result<()> {
+        if self.clock.due(self.payload.at) && self.progress.is_cancelled() {
+            return Err(self.faults.classify(CopyError::Cancelled));
+        }
+        Ok(())
     }
 }
 
@@ -210,6 +273,7 @@ impl<R: Read> Walk<'_, R> {
 mod tests {
     use std::assert_matches;
     use std::io::Cursor;
+    use std::num::NonZeroU64;
     use std::path::Path;
 
     use tempfile::TempDir;
@@ -219,9 +283,9 @@ mod tests {
     use crate::TarSparsePolicy;
     use crate::copy::CANCEL_POLL_INTERVAL;
     use crate::formats::source_fault::ReadFamily;
-    use crate::formats::tar_metadata_limit::CheckedTarEntry;
-    use crate::formats::tar_metadata_limit::budgeted_reader;
+    use crate::formats::source_fault::TapSource;
     use crate::formats::tar_metadata_limit::budgeted_tar_entries;
+    use crate::formats::tar_metadata_limit::shared_budgeted_reader;
     use crate::testkit::sparse::sparse_archive;
 
     const SCRATCH: usize = 1024;
@@ -267,39 +331,52 @@ mod tests {
         sparse_archive("sparse.bin", regions, realsize)
     }
 
-    /// Opens the first entry of `archive` and hands its checked sparse entry
-    /// to `with`, together with the map and meter it was checked under.
-    fn with_first_entry<T>(
+    /// Opens the first entry of `archive` and hands its unread payload to
+    /// `with`, then lets `tar` read on and returns the names it finds there.
+    fn with_payload<T>(
         archive: Vec<u8>,
-        with: impl FnOnce(&mut CheckedTarEntry<'_, '_, Cursor<Vec<u8>>>, SparseMap, ReadMeter) -> T,
-    ) -> T {
-        let (reader, budget) = budgeted_reader(Cursor::new(archive), 1 << 20);
+        with: impl FnOnce(&mut SparsePayload<Cursor<Vec<u8>>>) -> T,
+    ) -> (T, crate::Result<Vec<String>>) {
+        let limit = NonZeroU64::new(1 << 20).unwrap();
+        let (reader, budget, input) =
+            shared_budgeted_reader(Cursor::new(archive), limit, TapSource::Opaque);
         let mut tar = tar::Archive::new(reader);
         let mut entries = budgeted_tar_entries(&mut tar, budget).unwrap();
-        let mut entry = entries
-            .next_entry()
-            .unwrap()
-            .unwrap()
-            .check(1 << 20, TarSparsePolicy::Expand)
-            .unwrap();
-        let (map, meter) = entry.take_sparse().unwrap();
-        with(&mut entry, map, meter)
+        let out = {
+            let mut entry = entries
+                .next_entry()
+                .unwrap()
+                .unwrap()
+                .check(limit.get(), TarSparsePolicy::Expand)
+                .unwrap();
+            let map = entry.take_sparse().unwrap();
+            with(&mut SparsePayload::new(input, map))
+        };
+        let mut names = Vec::new();
+        let rest = loop {
+            let checked = entries
+                .next_entry()
+                .map(|guard| guard?.check(limit.get(), TarSparsePolicy::Expand));
+            match checked {
+                None => break Ok(names),
+                Some(Err(e)) => break Err(e),
+                Some(Ok(entry)) => {
+                    let name = entry.path_bytes().into_owned();
+                    names.push(String::from_utf8_lossy_owned(name));
+                }
+            }
+        };
+        (out, rest)
     }
 
-    /// Expands the first entry of `archive` under `layout` (the map and meter
-    /// of the entry itself when `None`) with a `SCRATCH`-byte buffer and
+    /// Expands the first entry of `archive` with a `SCRATCH`-byte buffer and
     /// returns the file it wrote, or the error of the pass.
-    fn expand_under(
-        archive: Vec<u8>,
-        layout: Option<(SparseMap, ReadMeter)>,
-        progress: &mut Polls,
-    ) -> crate::Result<(Vec<u8>, u64)> {
-        with_first_entry(archive, |entry, map, meter| {
-            let (map, meter) = layout.unwrap_or((map, meter));
+    fn expand(archive: Vec<u8>, progress: &mut Polls) -> crate::Result<(Vec<u8>, u64)> {
+        let (out, _) = with_payload(archive, |payload| {
             let dir = TempDir::new().unwrap();
             let path = dir.path().join("out");
             let mut file = File::create(&path).unwrap();
-            let written = SparseExpand::new(&mut **entry, map, meter).expand_into(
+            let written = SparseExpand::new(payload).expand_into(
                 &mut file,
                 &mut [0u8; SCRATCH],
                 progress,
@@ -307,11 +384,8 @@ mod tests {
             )?;
             drop(file);
             Ok((std::fs::read(path).unwrap(), written))
-        })
-    }
-
-    fn expand(archive: Vec<u8>, progress: &mut Polls) -> crate::Result<(Vec<u8>, u64)> {
-        expand_under(archive, None, progress)
+        });
+        out
     }
 
     fn polls() -> Polls {
@@ -407,52 +481,41 @@ mod tests {
         );
     }
 
-    /// Two archives of the same real and archived size whose segments sit at
-    /// different offsets: A holds its bytes at the start, B at 1024.
-    fn mismatched_layouts() -> (Vec<u8>, Vec<u8>) {
-        let a = archive_of(&[(0, filled(b'A', 512))], 2048);
-        let b = archive_of(&[(1024, filled(b'B', 512))], 2048);
-        (a, b)
+    /// Appends a regular member `name` in place of the end blocks of `archive`.
+    fn followed_by(mut archive: Vec<u8>, name: &str) -> Vec<u8> {
+        archive.truncate(archive.len() - 1024);
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(4);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, name, &b"tail"[..])
+            .unwrap();
+        archive.extend(builder.into_inner().unwrap());
+        archive
     }
 
+    /// `tar` reads the next header at its own offset, however much of the
+    /// entry was taken under it, its archived size a multiple of a block or
+    /// not.
     #[test]
-    fn a_hole_that_consumes_archive_bytes_is_refused() {
-        let (a, b) = mismatched_layouts();
-        let layout = with_first_entry(b, |_, map, _| map);
-
-        // The map of B puts a hole where entry A has its segment, and the
-        // meter is the entry's own, so the hole is seen to consume bytes.
-        let error = with_first_entry(a, |entry, _, meter| {
-            let dir = TempDir::new().unwrap();
-            let mut file = File::create(dir.path().join("out")).unwrap();
-            SparseExpand::new(&mut **entry, layout, meter).expand_into(
-                &mut file,
-                &mut [0u8; SCRATCH],
-                &mut polls(),
-                ReadFaults::new(ReadFamily::Tar, None),
-            )
-        })
-        .unwrap_err();
-
-        assert_matches!(
-            error,
-            crate::ArchiveError::InvalidArchive(Malformation::TarEntriesUnreadable { .. }),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn a_segment_that_consumes_other_archive_bytes_than_its_length_is_refused() {
-        let (a, b) = mismatched_layouts();
-        let foreign = with_first_entry(b, |_, map, meter| (map, meter));
-
-        // The meter of B never moves while entry A is read.
-        let error = expand_under(a, Some(foreign), &mut polls()).unwrap_err();
-
-        assert_matches!(
-            error,
-            crate::ArchiveError::InvalidArchive(Malformation::TarEntriesUnreadable { .. }),
-            "{error:?}"
-        );
+    fn tar_reads_on_after_a_payload_read_in_part_or_in_whole() {
+        for len in [SCRATCH, SCRATCH + 7] {
+            let regions = vec![((2 * SCRATCH) as u64, filled(b'T', len))];
+            let archive = followed_by(archive_of(&regions, (6 * SCRATCH) as u64), "after.txt");
+            for take in [0, 1, 2 * SCRATCH, 2 * SCRATCH + 3, 6 * SCRATCH] {
+                let (read, rest) = with_payload(archive.clone(), |payload| {
+                    let mut buf = vec![0xAA; take];
+                    let read = read_up_to(payload, &mut buf).unwrap();
+                    assert_eq!(
+                        buf[..read],
+                        expanded(&regions, (6 * SCRATCH) as u64)[..read]
+                    );
+                    read
+                });
+                assert_eq!(read, take, "{len} {take}");
+                assert_eq!(rest.unwrap(), ["after.txt"], "{len} {take}");
+            }
+        }
     }
 }

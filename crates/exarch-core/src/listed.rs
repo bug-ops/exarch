@@ -623,7 +623,7 @@ fn list_with_limit(
     let format = detect_format(archive)?;
     let mut pass = ListPass::strict_with(options.stored_targets)
         .with_credentials(credentials.clone())
-        .leaving_skipped_encrypted_unread();
+        .before_extraction();
     if let Some(progress) = progress {
         pass = pass.with_progress(progress);
     }

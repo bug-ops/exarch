@@ -5,7 +5,7 @@ tags:
   - sdd
   - constitution
 created: 2026-05-20
-updated: 2026-11-04
+updated: 2026-12-23
 status: permanent
 ---
 
@@ -71,7 +71,7 @@ status: permanent
 - Security issues detected during `verify_archive` are reported in `VerificationReport.issues`, not propagated as errors (complete picture for the caller)
 - `ValidationReport` was removed with the entry-validator pipeline (#900)
 - The error type covering all archive operations is `ArchiveError` (renamed from `ExtractionError` in v0.4.1); all public API surfaces use this name
-- Security primitives (`validate_path`, `validate_symlink`, `sanitize_permissions`, `validate_compression_ratio`, `QuotaTracker`, `HardlinkTracker`) are `pub(crate)` and not part of the public API; external tests must use `--features testing`
+- Security primitives (`validate_path`, `validate_symlink`, `sanitize_permissions`, `validate_compression_ratio`, `QuotaTracker`, `validate_hardlink`) are `pub(crate)` and not part of the public API; external tests must use `--features testing`
 - The typed proofs (`ValidatedFile`, `ValidatedSymlink`, `ValidatedHardlink`, `security::admitted`) are assemblable only by `ValidatorCore` inside `exarch-core`; `EntryValidator`, `ValidatedEntry` and `ValidatedEntryType` were removed (#900)
 - Absolute-path stripping for entries with `allow_absolute_paths` enabled is performed centrally in `SafePath::validate_with_context`, not in per-format handlers (v0.5.0)
 - Format handlers MUST NOT drive an upstream extraction API that performs its own path-safety checks ahead of the validator (`ValidatorCore`) — this silently disables the deny-by-default policy for that format. The 7z handler was found doing exactly this after a `sevenz-rust2` 0.21.1 dependency bump and was fixed by switching to an API with no built-in check (v0.5.1, #374, #375)

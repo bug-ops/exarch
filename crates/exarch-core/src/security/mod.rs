@@ -32,7 +32,7 @@ pub use zipbomb::Uncompressed;
 // Security primitives exposed under the `testing` feature for external
 // benchmarks and integration tests that cannot access pub(crate) items.
 #[cfg(feature = "testing")]
-pub use hardlink::HardlinkTracker;
+pub use hardlink::validate_hardlink;
 #[cfg(feature = "testing")]
 pub use path::validate_path;
 #[cfg(feature = "testing")]

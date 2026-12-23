@@ -282,12 +282,6 @@ impl ProbePath {
     pub(crate) fn lstat(&self) -> std::io::Result<std::fs::Metadata> {
         std::fs::symlink_metadata(&self.0)
     }
-
-    /// Returns whether the path resolves to an existing entry, following
-    /// symlinks.
-    pub(crate) fn exists(&self) -> bool {
-        self.0.exists()
-    }
 }
 
 #[cfg(test)]
@@ -619,8 +613,7 @@ mod tests {
         let temp = TempDir::new().expect("failed to create temp dir");
         let dest = DestDir::new(temp.path().to_path_buf()).expect("dest");
         fs::create_dir(temp.path().join("d")).expect("setup");
-        assert!(dest.probe(Path::new("d")).exists());
-        assert!(!dest.probe(Path::new("missing")).exists());
+        assert!(dest.probe(Path::new("missing")).lstat().is_err());
         assert!(dest.probe(Path::new("d")).lstat().expect("lstat").is_dir());
         assert!(dest.probe(Path::new("d/")).lstat().expect("lstat").is_dir());
         assert_matches!(

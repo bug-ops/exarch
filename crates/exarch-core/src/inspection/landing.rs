@@ -50,13 +50,16 @@ use crate::security::fs_view::Placement;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
 use crate::security::hardlink::HardlinkPlan;
-use crate::security::hardlink::HardlinkTracker;
+use crate::security::hardlink::HardlinkTarget;
 use crate::security::hardlink::LinkNames;
 use crate::security::hardlink::LinkedTarget;
+use crate::security::hardlink::check_mapped_in;
 use crate::security::hardlink::require_hardlinks_allowed;
-use crate::security::hardlink::require_target_present;
+use crate::security::hardlink::settle_on_tree;
 use crate::security::validator::Gated;
 use crate::security::validator::route_validated;
+use crate::selection::Claimant;
+use crate::selection::Collisions;
 use crate::selection::EntryShape;
 use crate::selection::LandingClaims;
 use crate::selection::LandingName;
@@ -378,9 +381,34 @@ fn nearest_existing_ancestor(path: &Path) -> std::io::Result<PathBuf> {
 
 /// What a listing remembers of the run so far to judge the next entry.
 struct JudgeRun {
-    hardlinks: HardlinkTracker,
     keys: RunKeys,
     claims: LandingClaims,
+}
+
+impl JudgeRun {
+    fn new(config: &SecurityConfig, selection: &EntrySelection, volume: VolumeIdentity) -> Self {
+        Self {
+            keys: RunKeys::new(volume),
+            claims: LandingClaims::new(config.allowed.hardlinks, selection),
+        }
+    }
+}
+
+/// The tree a listing judges entries against: what earlier entries created,
+/// detached from any destination.
+fn listing_tree(
+    root: &VirtualRoot,
+    config: &SecurityConfig,
+    selection: &EntrySelection,
+) -> VirtualTree {
+    VirtualTree::new(
+        root,
+        PathModel::Host,
+        NodeBudget::from_config(config),
+        CollisionRecording::Discard,
+    )
+    .keeping_files_under_links()
+    .tracking_collisions(Collisions::of(config.allowed.hardlinks, selection))
 }
 
 /// The paths the run created, in the spelling extraction records them under
@@ -585,47 +613,37 @@ impl ArchiveManifest {
         volume: VolumeIdentity,
     ) -> impl Iterator<Item = (&'a ArchiveEntry, Result<Disposition>)> + use<'a> {
         let root = VirtualRoot::new();
-        let mut tree = VirtualTree::new(
-            &root,
-            PathModel::Host,
-            NodeBudget::from_config(config),
-            CollisionRecording::Discard,
-        )
-        .keeping_files_under_links();
-        let mut state = JudgeRun {
-            hardlinks: HardlinkTracker::new(),
-            keys: RunKeys::new(volume),
-            claims: LandingClaims::new(config.allowed.hardlinks),
-        };
         let selection = self.selection();
+        let mut tree = listing_tree(&root, config, selection);
+        let mut state = JudgeRun::new(config, selection, volume);
         // Extraction validates every path at the entry's own position but
         // creates hardlinks after every other entry, so a target that appears
         // later in the archive still exists and a leaf an earlier entry
         // occupies is a duplicate, not a path to resolve.
         let mut judged: Vec<Judged> = Vec::with_capacity(self.entries().len());
         for entry in self.entries() {
-            let screened = screen(entry, selection, config, &root, &tree);
-            judged.push(match screened {
-                Ok(Gated::Admit(unvetted)) => {
-                    let link = check_link_target(entry, &unvetted, selection, config, &root, &tree);
-                    match link {
-                        Ok(Some(checked)) => {
-                            let plan = state.hardlinks.record(checked, unvetted.as_path());
-                            Judged::Deferred(unvetted.into_owned(), plan)
-                        }
-                        Ok(None) => {
-                            Judged::Done(vet(&unvetted, config, &root, &tree).and_then(|safe| {
-                                land(
-                                    entry, &safe, selection, config, &root, &mut tree, &mut state,
-                                )
-                            }))
-                        }
-                        Err(error) => Judged::Done(Err(error)),
-                    }
+            judged.push(match first_pass(entry, selection, config, &root, &tree) {
+                Ok(FirstPass::Hardlink(unvetted, checked)) => {
+                    let plan = HardlinkPlan::from(checked);
+                    state.claims.claim_hardlink(
+                        unvetted.as_path(),
+                        plan.extracted().map(HardlinkTarget::as_path),
+                    );
+                    Judged::Deferred(unvetted.into_owned(), plan)
                 }
-                Ok(Gated::Skip(kind)) => Judged::Done(Ok(Disposition::Skip(kind))),
+                Ok(FirstPass::Place(unvetted)) => Judged::Done(
+                    vet(&unvetted, config, &root, &tree)
+                        .and_then(|safe| land(entry, &safe, config, &root, &mut tree, &mut state)),
+                ),
+                Ok(FirstPass::Skip(kind)) => Judged::Done(Ok(Disposition::Skip(kind))),
                 Err(error) => Judged::Done(Err(error)),
             });
+        }
+        for deferred in &judged {
+            if let Judged::Deferred(unvetted, plan) = deferred {
+                let target = plan.extracted().map(HardlinkTarget::as_path);
+                tree.claim_hardlink_place(unvetted.as_path(), target);
+            }
         }
         self.entries()
             .iter()
@@ -634,12 +652,14 @@ impl ArchiveManifest {
                 let judgement = match judged {
                     Judged::Done(judgement) => judgement,
                     Judged::Deferred(unvetted, plan) => {
-                        hardlink_prelude(entry, &plan, &root, &tree, &state)
-                            .and_then(|()| vet(&unvetted, config, &root, &tree))
+                        let names = LinkNames {
+                            entry: &entry.path,
+                            landing: unvetted.as_path(),
+                        };
+                        settle_on_tree(names, &plan, &state.claims, &root, config, &tree)
+                            .and_then(|_| vet(&unvetted, config, &root, &tree))
                             .and_then(|safe| {
-                                land(
-                                    entry, &safe, selection, config, &root, &mut tree, &mut state,
-                                )
+                                land(entry, &safe, config, &root, &mut tree, &mut state)
                             })
                     }
                 };
@@ -647,6 +667,57 @@ impl ArchiveManifest {
             })
             .collect::<Vec<_>>()
             .into_iter()
+    }
+
+    /// The first refusal extraction raises at an entry's own position (name,
+    /// selection, policy, link target, landing), whatever the existing-files
+    /// mode; `None` when no entry is refused that way.
+    ///
+    /// The entries may be a prefix of the archive, so a listing that stopped
+    /// early can still say what extraction would refuse first. The answer is
+    /// `None` from the first entry that lands on an occupant of this archive
+    /// (a directory over a directory excepted), since the existing-files mode
+    /// decides what happens there, and from an unread symlink target, which
+    /// extraction must read first. Refusals of the second hardlink pass and
+    /// quota refusals are never returned. The destination's own content is
+    /// unknown, and nothing is read or written.
+    pub(crate) fn first_pass_refusal(&self, config: &SecurityConfig) -> Option<ArchiveError> {
+        let root = VirtualRoot::new();
+        let selection = self.selection();
+        let mut tree = listing_tree(&root, config, selection);
+        let mut state = JudgeRun::new(config, selection, VolumeIdentity::default());
+        for entry in self.entries() {
+            let unvetted = match first_pass(entry, selection, config, &root, &tree) {
+                Ok(FirstPass::Place(unvetted)) => unvetted,
+                Ok(FirstPass::Skip(_) | FirstPass::Hardlink(..)) => continue,
+                Err(error) => return Some(error),
+            };
+            if matches!(
+                entry.kind,
+                ManifestEntryKind::Symlink {
+                    target: LinkTarget::Unread
+                }
+            ) {
+                return None;
+            }
+            let safe = match vet(&unvetted, config, &root, &tree) {
+                Ok(safe) => safe,
+                Err(error) => return Some(error),
+            };
+            let merged_directory = entry.kind.shape() == EntryShape::Directory;
+            if tree
+                .occupant(safe.as_path())
+                .is_some_and(|held| !(merged_directory && held == Occupant::Directory))
+            {
+                return None;
+            }
+            match land(entry, &safe, config, &root, &mut tree, &mut state) {
+                Ok(_) => {}
+                Err(ArchiveError::QuotaExceeded { .. }) => return None,
+                Err(error) => return Some(error),
+            }
+        }
+        None
     }
 
     /// Everything extraction would create, entries and the directories it
@@ -724,17 +795,100 @@ impl ArchiveManifest {
     }
 }
 
-/// The error for a link entry whose target the listing could not keep; callers
-/// pass a recorded target never, so it reads as missing.
-fn unusable_target(kind: LinkKind, target: &LinkTarget) -> ArchiveError {
-    match target {
-        LinkTarget::Recorded(_) | LinkTarget::Missing => {
-            Malformation::LinkTargetMissing(kind).into()
+/// Why a link target cannot be judged: the listing kept none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnusableTarget {
+    Missing,
+    Unread,
+    Unreadable,
+    Oversized,
+}
+
+impl UnusableTarget {
+    /// The refusal of a link of `kind` with such a target.
+    fn refusal(self, kind: LinkKind) -> ArchiveError {
+        match self {
+            Self::Missing => Malformation::LinkTargetMissing(kind).into(),
+            Self::Unread => Violation::LinkTargetUnread(kind).into(),
+            Self::Unreadable => Violation::LinkTargetUnreadable(kind).into(),
+            Self::Oversized => stored_target_too_long(),
         }
-        LinkTarget::Unread => Violation::LinkTargetUnread(kind).into(),
-        LinkTarget::Unreadable => Violation::LinkTargetUnreadable(kind).into(),
-        LinkTarget::Oversized { .. } => stored_target_too_long(),
     }
+}
+
+/// The target the listing recorded.
+fn recorded_target(target: &LinkTarget) -> std::result::Result<&Path, UnusableTarget> {
+    match target {
+        LinkTarget::Recorded(path) => Ok(path),
+        LinkTarget::Missing => Err(UnusableTarget::Missing),
+        LinkTarget::Unread => Err(UnusableTarget::Unread),
+        LinkTarget::Unreadable => Err(UnusableTarget::Unreadable),
+        LinkTarget::Oversized { .. } => Err(UnusableTarget::Oversized),
+    }
+}
+
+/// Refuses a link entry whose target the archive does not carry. Extraction
+/// does so while reading the entry, before any selection, name or policy check.
+pub(crate) fn require_stored_target(entry: &ArchiveEntry) -> Result<()> {
+    let kind = match &entry.kind {
+        ManifestEntryKind::Symlink {
+            target: LinkTarget::Missing,
+        } => LinkKind::Symlink,
+        ManifestEntryKind::Hardlink {
+            target: LinkTarget::Missing,
+        } => LinkKind::Hardlink,
+        _ => return Ok(()),
+    };
+    Err(UnusableTarget::Missing.refusal(kind))
+}
+
+/// Claims the place of the file or symlink `entry` arriving at `landing`. A
+/// hardlink is claimed once every entry is known.
+pub(crate) fn claim_landing(
+    entry: &ArchiveEntry,
+    landing: &Path,
+    claims: &LandingClaims,
+    tree: &mut VirtualTree,
+) {
+    match &entry.kind {
+        ManifestEntryKind::File { .. } => {
+            claims.claim(landing);
+            tree.claim_place(landing, Claimant::Content);
+        }
+        ManifestEntryKind::Symlink { target } => {
+            claims.claim_symlink(landing, target.path());
+            tree.claim_place(landing, Claimant::Symlink(target.path()));
+        }
+        ManifestEntryKind::Directory | ManifestEntryKind::Hardlink { .. } => {}
+    }
+}
+
+/// What the first pass does with an admitted entry, before its landing is
+/// vetted.
+enum FirstPass<'a> {
+    Skip(SkipKind),
+    Hardlink(Unvetted<'a, Resolved>, LinkedTarget),
+    Place(Unvetted<'a, Resolved>),
+}
+
+/// Screens the name of `entry` and judges its link target, in the order
+/// extraction does.
+fn first_pass<'a>(
+    entry: &'a ArchiveEntry,
+    selection: &EntrySelection,
+    config: &SecurityConfig,
+    root: &VirtualRoot,
+    tree: &VirtualTree,
+) -> Result<FirstPass<'a>> {
+    let unvetted = match screen(entry, selection, config, root, tree)? {
+        Gated::Admit(unvetted) => unvetted,
+        Gated::Skip(kind) => return Ok(FirstPass::Skip(kind)),
+    };
+    let linked = check_link_target(entry, &unvetted, selection, config, root, tree)?;
+    Ok(match linked {
+        Some(checked) => FirstPass::Hardlink(unvetted, checked),
+        None => FirstPass::Place(unvetted),
+    })
 }
 
 /// A listing judgement: settled, or a hardlink whose path is validated and
@@ -767,10 +921,7 @@ fn recorded_hardlink_target<'a>(
     config: &SecurityConfig,
 ) -> Result<&'a Path> {
     require_hardlinks_allowed(config)?;
-    let LinkTarget::Recorded(recorded) = target else {
-        return Err(unusable_target(LinkKind::Hardlink, target));
-    };
-    Ok(recorded)
+    recorded_target(target).map_err(|unusable| unusable.refusal(LinkKind::Hardlink))
 }
 
 /// Judges the target of a link entry before its landing is vetted, as
@@ -780,8 +931,8 @@ fn recorded_hardlink_target<'a>(
 /// a `..` or a symlink hop through an entry that comes later does not resolve
 /// there yet, even though the link itself is created last.
 ///
-/// A hardlink's checked target is returned for the caller to track once the
-/// landing is vetted.
+/// A hardlink's checked target is returned for the caller to settle once every
+/// entry has landed.
 ///
 /// The one judgement `list` and `verify` share: a target the archive does not
 /// carry is refused before the policy, as extraction refuses it. A symlink
@@ -796,17 +947,12 @@ pub(crate) fn check_link_target(
     root: &VirtualRoot,
     tree: &VirtualTree,
 ) -> Result<Option<LinkedTarget>> {
+    require_stored_target(entry)?;
     match &entry.kind {
-        ManifestEntryKind::Hardlink {
-            target: target @ LinkTarget::Missing,
-        } => Err(unusable_target(LinkKind::Hardlink, target)),
-        ManifestEntryKind::Symlink {
-            target: target @ LinkTarget::Missing,
-        } => Err(unusable_target(LinkKind::Symlink, target)),
         ManifestEntryKind::Hardlink { target } => {
             let target = recorded_hardlink_target(target, config)?;
             let mapping = selection.map_link_target(target, config.allowed.absolute_paths)?;
-            HardlinkTracker::check_mapped_in(
+            check_mapped_in(
                 LinkNames {
                     entry: &entry.path,
                     landing: link.as_path(),
@@ -821,40 +967,24 @@ pub(crate) fn check_link_target(
         }
         ManifestEntryKind::Symlink { target } => {
             require_symlinks_allowed(config)?;
-            match target {
-                LinkTarget::Recorded(t) => {
+            match recorded_target(target) {
+                Ok(recorded) => {
                     SafeSymlink::<Resolved>::check_target_in(
                         link.as_path(),
-                        t,
+                        recorded,
                         root,
                         config,
                         tree,
                     )?;
                 }
-                LinkTarget::Unread => {}
-                LinkTarget::Missing | LinkTarget::Unreadable | LinkTarget::Oversized { .. } => {
-                    return Err(unusable_target(LinkKind::Symlink, target));
-                }
+                Err(UnusableTarget::Unread) => {}
+                Err(unusable) => return Err(unusable.refusal(LinkKind::Symlink)),
             }
             require_symlink_creation()?;
             Ok(None)
         }
         ManifestEntryKind::File { .. } | ManifestEntryKind::Directory => Ok(None),
     }
-}
-
-/// What extraction settles about a hardlink before it vets the link's parents:
-/// that its target is unambiguous and present.
-fn hardlink_prelude(
-    entry: &ArchiveEntry,
-    plan: &HardlinkPlan,
-    root: &VirtualRoot,
-    tree: &VirtualTree,
-    state: &JudgeRun,
-) -> Result<()> {
-    let target = plan.require_extracted()?.as_path();
-    state.claims.require_unambiguous(&entry.path, target)?;
-    require_target_present(target, root, tree)
 }
 
 /// Vets the parents of an unvetted landing against the virtual tree.
@@ -873,32 +1003,26 @@ fn vet(
 fn land(
     entry: &ArchiveEntry,
     safe: &SafePath,
-    selection: &EntrySelection,
     config: &SecurityConfig,
     root: &VirtualRoot,
     tree: &mut VirtualTree,
     state: &mut JudgeRun,
 ) -> Result<Disposition> {
-    let claims = &state.claims;
     let shape = entry.kind.shape();
     let is_file = matches!(entry.kind, ManifestEntryKind::File { .. });
     if is_file && !is_extension_allowed(safe.as_path(), config) {
         tree.vet_unwritten_parents(&LandingName::of(safe), root)?;
         return Ok(Disposition::Skip(SkipKind::ExtensionNotAllowed));
     }
-    if is_file {
-        claims.claim(selection, safe.as_path());
-    }
+    claim_landing(entry, safe.as_path(), &state.claims, tree);
     let node = match &entry.kind {
         ManifestEntryKind::File { .. } | ManifestEntryKind::Hardlink { .. } => Node::File,
         ManifestEntryKind::Directory => Node::Dir,
         // The target was checked before the landing was vetted.
-        ManifestEntryKind::Symlink { target } => match target {
-            LinkTarget::Recorded(t) => Node::Symlink(t.clone()),
-            LinkTarget::Unread => Node::OpaqueSymlink,
-            LinkTarget::Missing | LinkTarget::Unreadable | LinkTarget::Oversized { .. } => {
-                return Err(unusable_target(LinkKind::Symlink, target));
-            }
+        ManifestEntryKind::Symlink { target } => match recorded_target(target) {
+            Ok(recorded) => Node::Symlink(recorded.to_path_buf()),
+            Err(UnusableTarget::Unread) => Node::OpaqueSymlink,
+            Err(unusable) => return Err(unusable.refusal(LinkKind::Symlink)),
         },
     };
     match tree.project_landing_found(safe, node.clone(), LandingLimits::Enforced) {
@@ -1527,9 +1651,50 @@ mod tests {
         );
     }
 
+    fn manifest_of(entries: &[(&str, ManifestEntryKind)]) -> ArchiveManifest {
+        let mut manifest = ArchiveManifest::new(crate::ArchiveType::Tar);
+        for (name, kind) in entries {
+            manifest
+                .add_entry(ArchiveEntry::new((*name).into(), kind.clone()))
+                .expect("entry is added");
+        }
+        manifest
+    }
+
+    fn file() -> ManifestEntryKind {
+        ManifestEntryKind::File {
+            size: crate::Uncompressed(1),
+        }
+    }
+
+    #[test]
+    fn first_pass_refusal_is_the_first_refusal_before_any_occupied_path() {
+        let refused = manifest_of(&[("a", file()), ("../evil", file())]);
+        assert_matches!(
+            refused.first_pass_refusal(&config()),
+            Some(ArchiveError::PathTraversal { .. })
+        );
+
+        let blocked = manifest_of(&[("a", file()), ("a/x", file())]);
+        assert!(blocked.first_pass_refusal(&config()).is_some());
+
+        let merged = manifest_of(&[
+            ("d", ManifestEntryKind::Directory),
+            ("d", ManifestEntryKind::Directory),
+            ("../evil", file()),
+        ]);
+        assert!(merged.first_pass_refusal(&config()).is_some());
+
+        let repeated = manifest_of(&[("a", file()), ("a", file()), ("../evil", file())]);
+        assert!(repeated.first_pass_refusal(&config()).is_none());
+
+        let clean = manifest_of(&[("a", file()), ("b", file())]);
+        assert!(clean.first_pass_refusal(&config()).is_none());
+    }
+
     #[cfg(unix)]
     #[test]
-    fn hardlink_to_a_stripped_file_shadowed_by_a_duplicate_symlink_is_extracted() {
+    fn hardlink_to_a_stripped_file_shadowed_by_a_duplicate_symlink_is_refused() {
         assert_hardlink_agrees_under(
             &[
                 (b"p/x", FILE, ""),
@@ -1537,7 +1702,7 @@ mod tests {
                 (b"p/hl", HARD, "p/x"),
             ],
             &strip_one(),
-            true,
+            false,
         );
     }
 

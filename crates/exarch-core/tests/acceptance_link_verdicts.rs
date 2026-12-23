@@ -12,6 +12,7 @@ mod link_views;
 mod sink_support;
 
 use std::assert_matches;
+use std::num::NonZeroU64;
 use std::path::Path;
 
 use exarch_core::ArchiveError;
@@ -22,10 +23,12 @@ use exarch_core::ErrorCode;
 use exarch_core::ExistingFiles;
 use exarch_core::ExtractRequest;
 use exarch_core::ExtractionOptions;
+use exarch_core::ExtractionReport;
 use exarch_core::IssueSeverity;
 use exarch_core::Limit;
 use exarch_core::Malformation;
 use exarch_core::SecurityConfig;
+use exarch_core::StripComponents;
 use exarch_core::list_archive;
 use exarch_core::non_zero;
 use exarch_core::verify_archive;
@@ -461,4 +464,338 @@ fn hardlink_to_a_case_variant_of_an_existing_directory_stays_a_directory_target(
             "{policy:?}: {error}"
         );
     }
+}
+
+// --- #1517 ---------------------------------------------------------------
+
+const AMBIGUOUS: &str = "which several entries map to";
+
+fn strip_one() -> SecurityConfig {
+    let base = config();
+    let strip = StripComponents::new(NonZeroU64::MIN, base.max_path_depth).ok();
+    base.with_selection(EntrySelection::default().with_strip(strip))
+}
+
+/// A TAR whose files hold their own names.
+fn tar_named(entries: &[E]) -> Vec<u8> {
+    let members: Vec<_> = entries
+        .iter()
+        .map(|entry| match *entry {
+            E::F(name) => tar_file(name, name.as_bytes()),
+            E::D(name) => tar_dir(name),
+            E::S(name, target) => tar_symlink(name, target),
+            E::H(name, target) => tar_hardlink(name, target),
+        })
+        .collect();
+    tar_archive(&members)
+}
+
+fn extract_overwriting(dir: &Path, config: &SecurityConfig) -> Result<(), ArchiveError> {
+    ExtractRequest::new(config)
+        .with_options(ExtractionOptions::default().with_existing_files(ExistingFiles::Overwrite))
+        .extract(dir.join("a.tar"), dir.join("forced"))
+        .map(drop)
+}
+
+fn assert_reports_ambiguity(
+    label: &str,
+    outcomes: [(&str, &Result<ExtractionReport, ArchiveError>); 2],
+) {
+    for (view, outcome) in outcomes {
+        let Err(error) = outcome else {
+            panic!("{label}: {view} accepts");
+        };
+        let error = error.to_string();
+        assert!(error.contains(AMBIGUOUS), "{label}: {view}: {error}");
+    }
+}
+
+/// Refused as ambiguous by every view that gets as far as the link: `atomic`
+/// and `--force` may refuse the colliding entry first.
+fn assert_ambiguous(label: &str, entries: &[E]) {
+    let config = strip_one();
+    let views = run(Format::Tar, &tar_named(entries), &config);
+    assert_reports_ambiguity(label, [("extract", &views.extract), ("sink", &views.sink)]);
+    assert!(views.atomic.is_err(), "{label}: atomic accepts");
+    assert!(
+        extract_overwriting(views.dir.path(), &config).is_err(),
+        "{label}: overwrite accepts"
+    );
+    let report = verify_archive(views.dir.path().join("a.tar"), &config).unwrap();
+    assert!(
+        report
+            .issues()
+            .iter()
+            .any(|issue| issue.message().contains(AMBIGUOUS)),
+        "{label}: verify {:?}",
+        report.issues()
+    );
+    assert!(views.list_refused, "{label}: list accepts");
+}
+
+/// Accepted by `extract` (both modes), `list` and the sink, with `h` holding
+/// the bytes of the file `source`; `verify` refuses nothing.
+fn assert_hardlink_copies(label: &str, entries: &[E], source: &str) {
+    let config = strip_one();
+    let views = run(Format::Tar, &tar_named(entries), &config);
+    views
+        .extract
+        .as_ref()
+        .unwrap_or_else(|e| panic!("{label}: extract: {e}"));
+    views
+        .sink
+        .as_ref()
+        .unwrap_or_else(|e| panic!("{label}: sink: {e}"));
+    assert!(views.verify.is_empty(), "{label}: {:?}", views.verify);
+    assert!(!views.list_refused, "{label}: list refuses");
+    let copied = std::fs::read_to_string(views.dir.path().join("out/h")).unwrap();
+    assert_eq!(copied, source, "{label}");
+}
+
+#[test]
+fn hardlink_to_a_collided_place_is_ambiguous() {
+    let rows: &[(&str, &[E])] = &[
+        (
+            "file over symlink",
+            &[
+                E::F("x/f"),
+                E::S("x/a", "f"),
+                E::F("y/a"),
+                E::H("z/h", "y/a"),
+            ],
+        ),
+        (
+            "symlink over file",
+            &[
+                E::F("x/f"),
+                E::F("x/a"),
+                E::S("y/a", "f"),
+                E::H("z/h", "y/a"),
+            ],
+        ),
+        (
+            "hardlink over file",
+            &[
+                E::F("x/a"),
+                E::F("x/g"),
+                E::H("q/a", "x/g"),
+                E::H("z/h", "q/a"),
+            ],
+        ),
+        (
+            "hardlink over file, link first",
+            &[
+                E::F("x/a"),
+                E::F("x/g"),
+                E::H("z/h", "q/a"),
+                E::H("q/a", "x/g"),
+            ],
+        ),
+        (
+            "file under a hardlink",
+            &[
+                E::F("x/a"),
+                E::F("x/b"),
+                E::H("y/b", "x/a"),
+                E::H("z/h", "x/b"),
+            ],
+        ),
+        (
+            "directory symlinks with two targets",
+            &[
+                E::D("x/d"),
+                E::D("x/e"),
+                E::F("x/d/f"),
+                E::F("x/e/f"),
+                E::S("x/l", "d"),
+                E::S("y/l", "e"),
+                E::H("z/h", "y/l/f"),
+            ],
+        ),
+        (
+            "chain through a collided link",
+            &[
+                E::F("x/f"),
+                E::S("x/a", "f"),
+                E::F("y/a"),
+                E::S("x/b", "a"),
+                E::H("z/h", "x/b"),
+            ],
+        ),
+        (
+            "target through a symlink",
+            &[
+                E::F("x/a"),
+                E::F("y/a"),
+                E::S("y/l", "."),
+                E::H("z/h", "y/l/a"),
+            ],
+        ),
+        (
+            "landing through a symlink",
+            &[
+                E::D("x/d"),
+                E::S("x/l", "d"),
+                E::F("x/l/f"),
+                E::F("y/d/f"),
+                E::H("z/h", "y/d/f"),
+            ],
+        ),
+    ];
+    for (label, entries) in rows {
+        assert_ambiguous(label, entries);
+    }
+}
+
+#[test]
+fn hardlink_is_extracted_where_no_two_entries_collided_on_its_way() {
+    assert_hardlink_copies(
+        "directory symlinks with one target",
+        &[
+            E::D("x/d"),
+            E::F("x/d/f"),
+            E::S("x/l", "d"),
+            E::S("y/l", "d"),
+            E::H("z/h", "y/l/f"),
+        ],
+        "x/d/f",
+    );
+    assert_hardlink_copies(
+        "snapshot self-link",
+        &[E::F("v1/h"), E::H("v2/h", "v1/h"), E::H("v3/b", "v1/h")],
+        "v1/h",
+    );
+    assert_hardlink_copies(
+        "snapshot self-link through the second copy",
+        &[E::F("v1/h"), E::H("v2/h", "v1/h"), E::H("v3/b", "v2/h")],
+        "v1/h",
+    );
+    assert_hardlink_copies(
+        "target reached through a symlink with no collision",
+        &[E::F("x/a"), E::S("y/l", "."), E::H("z/h", "y/l/a")],
+        "x/a",
+    );
+}
+
+/// The second hardlink is found over the first one's source only by the
+/// volume, after it was copied; the run still refuses it, and `atomic`
+/// publishes nothing.
+#[test]
+fn a_collision_found_after_the_copy_refuses_the_earlier_hardlink() {
+    if !folds_case() {
+        eprintln!("WARNING: the volume is case sensitive; the late collision was not exercised");
+        return;
+    }
+    let entries = [
+        E::F("x/A"),
+        E::F("x/g"),
+        E::H("z/h", "q/a"),
+        E::H("q/a", "x/g"),
+    ];
+    let views = run(Format::Tar, &tar_named(&entries), &strip_one());
+    assert_reports_ambiguity(
+        "late collision",
+        [("extract", &views.extract), ("atomic", &views.atomic)],
+    );
+    assert!(
+        !views.dir.path().join("atomic").exists(),
+        "atomic published"
+    );
+}
+
+/// Extracts `entries` under a strip of one component into `out` of a fresh
+/// directory, after `prepare` filled it.
+fn extract_stripped_over(
+    entries: &[E],
+    existing: ExistingFiles,
+    prepare: impl FnOnce(&Path),
+) -> (TempDir, Result<ExtractionReport, ArchiveError>) {
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("a.tar");
+    std::fs::write(&archive, tar_named(entries)).unwrap();
+    std::fs::create_dir(dir.path().join("out")).unwrap();
+    prepare(&dir.path().join("out"));
+    let outcome = ExtractRequest::new(&strip_one())
+        .with_options(ExtractionOptions::default().with_existing_files(existing))
+        .extract(&archive, dir.path().join("out"));
+    (dir, outcome)
+}
+
+/// The file is written as `l/f` and replaced as `d/f`, so only the identity of
+/// their directory shows the collision.
+#[test]
+fn a_symlink_replacing_a_file_written_through_a_linked_parent_is_a_collision() {
+    let entries = [
+        E::D("x/d"),
+        E::F("x/d/e"),
+        E::S("x/l", "d"),
+        E::F("x/l/f"),
+        E::S("y/d/f", "e"),
+        E::H("z/h", "y/d/f"),
+    ];
+    let (_dir, outcome) = extract_stripped_over(&entries, ExistingFiles::Overwrite, |_| {});
+    let Err(error) = outcome else {
+        panic!("extraction accepts");
+    };
+    let error = error.to_string();
+    assert!(error.contains(AMBIGUOUS), "{error}");
+}
+
+#[test]
+fn replacing_a_file_the_run_did_not_make_is_no_collision() {
+    let entries = [E::F("x/f"), E::S("y/a", "f"), E::H("z/h", "y/a")];
+    let (dir, outcome) = extract_stripped_over(&entries, ExistingFiles::Overwrite, |out| {
+        std::fs::write(out.join("a"), b"old").unwrap();
+    });
+    outcome.unwrap();
+    assert_eq!(std::fs::read(dir.path().join("out/h")).unwrap(), b"x/f");
+}
+
+#[test]
+fn skipping_over_an_entry_the_run_did_not_make_is_no_collision() {
+    let entries = [E::F("x/f"), E::F("y/a"), E::H("z/h", "y/a")];
+    let (dir, outcome) = extract_stripped_over(&entries, ExistingFiles::Skip, |out| {
+        std::os::unix::fs::symlink("f", out.join("a")).unwrap();
+    });
+    outcome.unwrap();
+    assert_eq!(std::fs::read(dir.path().join("out/h")).unwrap(), b"x/f");
+}
+
+#[test]
+fn a_hardlink_over_its_own_target_named_through_a_symlink_collides_with_nothing() {
+    let self_link = E::H("p/x", "p/s/x");
+    let symlink = E::S("p/s", ".");
+    let rows: [(&str, &[E]); 3] = [
+        (
+            "symlink first",
+            &[symlink, E::F("p/x"), self_link, E::H("p/h", "p/x")],
+        ),
+        (
+            "symlink after the link",
+            &[E::F("p/x"), self_link, symlink, E::H("p/h", "p/x")],
+        ),
+        (
+            "copy before the self-link",
+            &[symlink, E::F("p/x"), E::H("p/h", "p/x"), self_link],
+        ),
+    ];
+    for (label, entries) in rows {
+        assert_hardlink_copies(label, entries, "p/x");
+    }
+}
+
+#[test]
+fn skipping_over_a_destination_symlink_an_earlier_target_passed_is_no_collision() {
+    let entries = [
+        E::F("top/sub/f"),
+        E::H("top/h1", "top/s/f"),
+        E::H("top/s", "top/sub/f"),
+    ];
+    let (dir, outcome) = extract_stripped_over(&entries, ExistingFiles::Skip, |out| {
+        std::os::unix::fs::symlink("sub", out.join("s")).unwrap();
+    });
+    outcome.unwrap();
+    let out = dir.path().join("out");
+    assert_eq!(std::fs::read(out.join("h1")).unwrap(), b"top/sub/f");
+    assert_eq!(std::fs::read_link(out.join("s")).unwrap(), Path::new("sub"));
 }

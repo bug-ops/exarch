@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Vendored from dev-agents 3.16.0 (lean-verify) with one local patch: NNN/REQ_ID keys and a duplicate-key check.
+# Vendored from dev-agents 3.16.0 (lean-verify) with two local patches: NNN/REQ_ID keys and a duplicate-key check,
+# and fixes for the ruff (SIM102, FURB167, UP017) and mypy findings that formal.yml checks.
 """Traceability, approval, and audit logic of the lean-verify gate.
 
 check-gate.sh runs Lake and Lean; this script decides what their output means. Only `audit`
@@ -233,16 +234,14 @@ def parse_lean(path: Path, rel: str) -> LeanFile:
             stack.append(("sec", ""))
         elif MUTUAL.match(line):
             stack.append(("mutual", ""))
-        elif END.match(line):
-            if stack:
-                stack.pop()
+        elif END.match(line) and stack:
+            stack.pop()
         ns = ".".join(name for kind, name in stack if kind == "ns")
         if m := ATTR_ONLY.match(line):
             pending += m.group(1)
             continue
-        if m := ATTRIBUTE_CMD.match(line):
-            if FFI_ATTR.search(m.group(1)):
-                info.ffi.append((qualify(ns, m.group(2)), lineno))
+        if (m := ATTRIBUTE_CMD.match(line)) and FFI_ATTR.search(m.group(1)):
+            info.ffi.append((qualify(ns, m.group(2)), lineno))
         if m := DECL.match(line):
             attrs, kind = pending + m.group(1), m.group(3)
             name = qualify(ns, m.group(4))
@@ -460,7 +459,8 @@ def validate(p: Project, cap: str | None) -> None:
 
     for req in p.requirements:
         where = f"trace.yaml: {req.id}"
-        qualifier, bare = REQ_KEY.match(req.id).groups()
+        key = REQ_KEY.match(req.id)
+        qualifier, bare = key.groups() if key else (None, req.id)
         if not REQ_ID.match(bare):
             p.problems.append(f"{where}: not a requirement id (FR-001, NFR-PERF-002)")
         spec = SPEC_NUMBER.match(req.source)
@@ -477,7 +477,7 @@ def validate(p: Project, cap: str | None) -> None:
         source = p.root / req.source
         if not req.source or not source.is_file():
             p.problems.append(f"{where}: source '{req.source}' does not exist (dangling link)")
-        elif not re.search(rf"^#{{1,6}}\s+{re.escape(bare)}\b", source.read_text(encoding="utf-8"), re.M):
+        elif not re.search(rf"^#{{1,6}}\s+{re.escape(bare)}\b", source.read_text(encoding="utf-8"), re.MULTILINE):
             p.problems.append(f"{where}: {req.source} has no heading for {bare} (dangling link)")
         for module in req.modules:
             if not (p.root / module).exists():
@@ -741,8 +741,9 @@ def audit(p: Project, args: argparse.Namespace) -> int:
     passed = not p.problems
     sorry_count = sum(len(f.sorries) for f in p.files.values())
     levels = [effective(r, cap) for r in p.requirements]
-    event = {
-        "event": "proof_checked" if passed else "proof_failed",
+    verdict = "proof_checked" if passed else "proof_failed"
+    event: dict[str, object] = {
+        "event": verdict,
         "level": max(levels) if levels else (cap or "L0"),
         "requirements": sorted(r.id for r in p.requirements),
         "statements_sha256": statements_sha(p),
@@ -759,12 +760,12 @@ def audit(p: Project, args: argparse.Namespace) -> int:
     for problem in p.problems:
         print(f"FAIL {problem}", file=sys.stderr)
     proved = sum(1 for t in theorems if t["status"] == "proved")
-    print(f"{event['event']}: {len(p.requirements)} requirements, {len(theorems)} checks, {proved} proved, sorry_count {sorry_count}")
+    print(f"{verdict}: {len(p.requirements)} requirements, {len(theorems)} checks, {proved} proved, sorry_count {sorry_count}")
     if args.emit_dir:
         producer = "check-gate.sh"
         if os.environ.get("GITHUB_ACTIONS") == "true":
             producer = f"ci/{os.environ.get('GITHUB_WORKFLOW', 'workflow')}/{os.environ.get('GITHUB_JOB', 'job')}"
-        path = write_event(Path(args.emit_dir), p, event["event"], event, producer)
+        path = write_event(Path(args.emit_dir), p, verdict, event, producer)
         print(f"event: {path}")
     return 0 if passed else 1
 
@@ -774,7 +775,7 @@ def read_text(path: Path) -> str | None:
 
 
 def write_event(directory: Path, p: Project, kind: str, body: dict, producer: str) -> Path:
-    now = dt.datetime.now(dt.timezone.utc)
+    now = dt.datetime.now(dt.UTC)
     stamp = now.strftime("%Y-%m-%dT%H-%M-%SZ")
     directory.mkdir(parents=True, exist_ok=True)
     eid, n = f"evt-{stamp}-{kind}", 2
@@ -782,7 +783,7 @@ def write_event(directory: Path, p: Project, kind: str, body: dict, producer: st
         eid, n = f"evt-{stamp}-{kind}-{n}", n + 1
     head = git(p.root, "rev-parse", "HEAD").strip() or None
     dirty = bool(git(p.root, "status", "--porcelain", "--untracked-files=no").strip())
-    event = {
+    event: dict[str, object] = {
         "event": kind,
         "id": eid,
         "created": now.strftime("%Y-%m-%dT%H:%M:%SZ"),

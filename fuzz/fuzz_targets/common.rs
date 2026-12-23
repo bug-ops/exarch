@@ -7,7 +7,7 @@
 //!
 //! Symlinks, hardlinks, and solid archives are deliberately allowed here,
 //! unlike `SecurityConfig::default()`. The deny-by-default policy return in
-//! `SafeSymlink::validate` / `HardlinkTracker::validate_hardlink` is a
+//! `SafeSymlink::validate` / `validate_hardlink` is a
 //! one-line branch already exhaustively covered by
 //! `crates/exarch-core/tests/security/`; fuzzing it repeatedly finds
 //! nothing new. The escape-detection logic *behind* that branch -- the

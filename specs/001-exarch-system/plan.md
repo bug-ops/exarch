@@ -51,7 +51,7 @@ graph TD
         VALIDATOR[security::EntryValidator]
         SAFEPATH[types::SafePath]
         QUOTA[security::QuotaTracker]
-        HARDLINK[security::HardlinkTracker]
+        HARDLINK[security::hardlink]
         SYMLINK[security::validate_symlink]
         ZIPBOMB[security::validate_compression_ratio]
         PERMS[security::sanitize_permissions]
@@ -123,7 +123,7 @@ exarch/
     │   │   │   ├── context.rs          # ValidationContext (per-entry state)
     │   │   │   ├── path.rs             # validate_path() → SafePath
     │   │   │   ├── symlink.rs          # validate_symlink() → SafeSymlink
-    │   │   │   ├── hardlink.rs         # HardlinkTracker
+    │   │   │   ├── hardlink.rs         # hardlink target checks
     │   │   │   ├── quota.rs            # QuotaTracker (file count, bytes)
     │   │   │   ├── zipbomb.rs          # validate_compression_ratio()
     │   │   │   ├── permissions.rs      # sanitize_permissions() (Unix only)

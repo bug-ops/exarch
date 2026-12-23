@@ -133,12 +133,13 @@ use super::source_fault::SourceRead;
 use super::source_fault::SourceTap;
 use super::source_fault::TapSource;
 use super::source_fault::prefer_fault;
-use super::tar_extension_headers::SparseMap;
 use super::tar_metadata_limit::CheckedTarEntry;
-use super::tar_metadata_limit::ReadMeter;
+use super::tar_metadata_limit::DirectInput;
 use super::tar_metadata_limit::SkipLimits;
+#[cfg(test)]
 use super::tar_metadata_limit::budgeted_reader_with;
 use super::tar_metadata_limit::budgeted_tar_entries;
+use super::tar_metadata_limit::shared_budgeted_reader;
 use super::target::Admission;
 use super::target::ExtractTarget;
 use super::target::FileRequest;
@@ -152,6 +153,7 @@ use crate::formats::output_root::OutputRoot;
 use crate::reader::TarStream;
 use crate::reader::decode_tar_stream;
 use sparse_expand::SparseExpand;
+use sparse_expand::SparsePayload;
 
 pub(crate) mod sparse_expand;
 
@@ -255,9 +257,9 @@ impl<R: Read> TarArchive<R> {
     }
 
     /// Processes a single TAR entry.
-    fn process_entry<ER: Read, T: ExtractTarget>(
+    fn process_entry<ER: Read, IR: Read, T: ExtractTarget>(
         entry: &mut tar::Entry<'_, ER>,
-        sparse: Option<(SparseMap, ReadMeter)>,
+        sparse: Option<SparsePayload<IR>>,
         faults: ReadFaults<'_>,
         target: &mut T,
         tally: &mut Tally<'_>,
@@ -293,8 +295,8 @@ impl<R: Read> TarArchive<R> {
                 match target.validate_file(request, tally)? {
                     Admission::Admit(admitted) => {
                         match sparse {
-                            Some((map, meter)) => target.file_sparse(
-                                SparseExpand::new(entry, map, meter),
+                            Some(mut payload) => target.file_sparse(
+                                SparseExpand::new(&mut payload),
                                 faults,
                                 admitted,
                                 tally,
@@ -340,8 +342,9 @@ impl<R: Read> TarArchive<R> {
     }
 
     /// Processes `entry`, then reads past its data when the entry was skipped.
-    fn process_and_skip<ER: Read, T: ExtractTarget>(
+    fn process_and_skip<ER: Read, IR: Read, T: ExtractTarget>(
         entry: &mut CheckedTarEntry<'_, '_, ER>,
+        input: &DirectInput<IR>,
         faults: ReadFaults<'_>,
         target: &mut T,
         tally: &mut Tally<'_>,
@@ -350,7 +353,9 @@ impl<R: Read> TarArchive<R> {
         if entry.is_skippable_metadata() {
             return Ok(EntryOutcome::Done);
         }
-        let sparse = entry.take_sparse();
+        let sparse = entry
+            .take_sparse()
+            .map(|map| SparsePayload::new(input.clone(), map));
         let outcome = Self::process_entry(entry, sparse, faults, target, tally)?;
         if matches!(outcome, EntryOutcome::Skipped) {
             entry.drain_skipped(skip_limits)?;
@@ -377,8 +382,8 @@ impl<R: Read> TarArchive<R> {
         let mut started: usize = 0;
 
         let source = self.source;
-        let (budgeted, budget) =
-            budgeted_reader_with(self.inner, config.max_tar_metadata_bytes, source.clone());
+        let (budgeted, budget, input) =
+            shared_budgeted_reader(self.inner, config.max_tar_metadata_bytes, source.clone());
         let mut inner_archive = Archive::new(budgeted);
         let mut entries = budgeted_tar_entries(&mut inner_archive, budget).map_err(|e| {
             ArchiveError::InvalidArchive(Malformation::TarEntriesUnreadable {
@@ -417,6 +422,7 @@ impl<R: Read> TarArchive<R> {
                 guard.settle(|guard| {
                     Self::process_and_skip(
                         guard,
+                        &input,
                         ReadFaults::of_tar(&source),
                         target,
                         &mut tally,
@@ -2215,8 +2221,7 @@ mod tests {
     }
 
     /// Regression test for issue #467's pass-1-to-pass-2 TOCTOU: a hardlink
-    /// target that is safe when `EntryValidator::validate_entry`
-    /// (`HardlinkTracker::validate_hardlink`) runs in pass one, but gets
+    /// target that is safe when `validate_hardlink` runs in pass one, but gets
     /// swapped for a symlink escaping `dest` before `create_hardlink` (pass
     /// two) actually reads it, must not have its escape-target content
     /// copied into the destination.
@@ -2227,7 +2232,7 @@ mod tests {
     /// test to inject a filesystem change in between. This is deliberate: a
     /// plain pre-planted symlink present *before* pass one runs is already
     /// rejected by pass one's own `resolve_through_symlinks` check
-    /// (`HardlinkTracker::validate_hardlink`, issue #116) and never reaches
+    /// (`validate_hardlink`, issue #116) and never reaches
     /// `create_hardlink` at all — asserting against that scenario would
     /// pass identically on the pre-#467-fix code and prove nothing about
     /// this change. Simulating the race directly is the only way to

@@ -3,9 +3,10 @@ import Exarch.Model.Run
 /-!
 # Regression guards for the run model
 
-`#guard` checks of the hardlink pass that the oracle cannot reach: the shapes below need link
-resolution, which `run` answers `linkInPath`, so the passes are called directly. This library
-lives outside `Exarch/`, so editing it does not change the hashed model.
+`#guard` checks of the hardlink pass. Shapes that need link resolution, which `run` answers
+`linkInPath`, are out of the oracle's reach and call the passes directly; the others fix rows the
+oracle's generator seldom draws. This library lives outside `Exarch/`, so editing it does not
+change the hashed model.
 -/
 
 namespace ExarchTest.Run
@@ -44,11 +45,68 @@ def holdsFile (s : St) (q : Path) (c : String) : Bool :=
   (run (cfgOf .skip .keep) [⟨["c"], .dir .named, false⟩]
     [⟨"c", .file "F"⟩, ⟨"a", .hardlink "c"⟩])
 
--- A symlink landing on the same path as the only file carrier does not make the target ambiguous
--- under a strip.
-#guard match passes (cfgOf .skip (.strip 1 (by decide))) []
-    [⟨"a/x", .file "X"⟩, ⟨"b/x", .symlink "y"⟩, ⟨"c/h", .hardlink "d/x"⟩] with
-  | .ok s => holdsFile s ["h"] "X" && holdsFile s ["x"] "X" && s.duplicate == 1
+/-- `Skip` with one component stripped. -/
+def strip1 : Config := cfgOf .skip (.strip 1 (by decide))
+
+/-- The run succeeded and the hardlink at `h` holds the file `c`. -/
+def linked (c : String) : Except Fail St → Bool
+  | .ok s => holdsFile s ["h"] c
   | .error _ => false
+
+-- #1527 A: a directory the archive implies, already in the destination (022 FR-032).
+#guard refusedAt .hardlinkTargetDirectory 0
+  (run strip1 [⟨["a"], .dir .named, false⟩, ⟨["a", "b"], .file "B", false⟩]
+    [⟨"a/a", .hardlink "a/a"⟩, ⟨"a/a/a", .file "F"⟩])
+
+-- #1527 B: the implied directory wins over the file entry skipped for it.
+#guard refusedAt .hardlinkTargetDirectory 1
+  (run strip1 [⟨["c"], .dir .named, false⟩]
+    [⟨"a/c", .file "F"⟩, ⟨"a/c/a", .hardlink "a/c"⟩])
+
+-- #1527 C: a directory entry does not collide with a file entry.
+#guard refusedAt .hardlinkTargetDirectory 0
+  (run strip1 [] [⟨"a/a", .hardlink "a/a"⟩, ⟨"a/a/", .dir⟩, ⟨"a/a", .file "F"⟩])
+
+-- Two file entries stay ambiguous below a directory entry (022 FR-043).
+#guard refusedAt .hardlinkTargetAmbiguous 3
+  (run strip1 [] [⟨"a/x/", .dir⟩, ⟨"b/x", .file "B"⟩, ⟨"c/x", .file "C"⟩, ⟨"d/h", .hardlink "b/x"⟩])
+
+-- A hardlink entry collides with a file entry, whichever hardlink comes first (022 FR-032).
+#guard refusedAt .hardlinkTargetAmbiguous 3
+  (run strip1 [] [⟨"a/x", .file "X"⟩, ⟨"a/g", .file "G"⟩, ⟨"b/x", .hardlink "a/g"⟩,
+    ⟨"c/h", .hardlink "b/x"⟩])
+#guard refusedAt .hardlinkTargetAmbiguous 2
+  (run strip1 [] [⟨"a/x", .file "X"⟩, ⟨"a/g", .file "G"⟩, ⟨"c/h", .hardlink "b/x"⟩,
+    ⟨"b/x", .hardlink "a/g"⟩])
+
+-- Two hardlink entries collide.
+#guard refusedAt .hardlinkTargetAmbiguous 4
+  (run strip1 [] [⟨"a/f", .file "F"⟩, ⟨"a/g", .file "G"⟩, ⟨"a/x", .hardlink "a/f"⟩,
+    ⟨"b/x", .hardlink "a/g"⟩, ⟨"c/h", .hardlink "b/x"⟩])
+
+-- A hardlink that lands on its own target does not collide with it.
+#guard linked "X"
+  (run strip1 [] [⟨"a/x", .file "X"⟩, ⟨"b/x", .hardlink "a/x"⟩, ⟨"c/h", .hardlink "b/x"⟩])
+
+-- A symlink entry and a file entry collide in either order, whichever of them the hardlink names.
+#guard refusedAt .hardlinkTargetAmbiguous 2
+  (passes strip1 [] [⟨"a/x", .file "X"⟩, ⟨"b/x", .symlink "y"⟩, ⟨"c/h", .hardlink "a/x"⟩])
+#guard refusedAt .hardlinkTargetAmbiguous 2
+  (passes strip1 [] [⟨"a/x", .symlink "y"⟩, ⟨"b/x", .file "X"⟩, ⟨"c/h", .hardlink "b/x"⟩])
+
+-- Symlink entries collide only when their targets differ.
+#guard colliders strip1 [⟨"a/x", .symlink "y"⟩, ⟨"b/x", .symlink "z"⟩] ["x"] == 2
+#guard colliders strip1 [⟨"a/x", .symlink "y"⟩, ⟨"b/x", .symlink "y"⟩] ["x"] == 1
+
+-- A hardlink may sit on its own target through a symlink entry: left to link resolution.
+#guard match run strip1 [] [⟨"p/s", .symlink "."⟩, ⟨"p/x", .file "X"⟩, ⟨"p/h", .hardlink "p/x"⟩,
+    ⟨"p/x", .hardlink "p/s/x"⟩] with
+  | .error ⟨.unmodeled .linkInPath, _, _, _, _⟩ => true
+  | _ => false
+
+-- Without a rewrite a repeated name is a duplicate, not a collision.
+#guard linked "X"
+  (passes (cfgOf .skip .keep) []
+    [⟨"x", .file "X"⟩, ⟨"x", .symlink "y"⟩, ⟨"h", .hardlink "x"⟩])
 
 end ExarchTest.Run

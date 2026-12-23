@@ -1,0 +1,10 @@
+event: formal_model_drafted
+id: evt-2026-12-23T17-49-24Z-formal_model_drafted
+created: "2026-12-23T17:49:24Z"
+package: Exarch
+commit: "3249c9594c3bff7ff4b05ffd0f73547d767d5e7c"
+dirty: true
+produced_by: sdd-orchestrator
+requirements: ["023/FR-013", "023/FR-021", "030/FR-002"]
+oracle_ops: [run]
+statements_sha256: "942c5a370fa0db0d52ad9700ff30849e53bd40652aec613677978d38f5817e40"

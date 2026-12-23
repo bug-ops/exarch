@@ -98,6 +98,14 @@
 //! `WindowMismatch`. The holes cost anything only where an entry is written,
 //! and there `max_file_size` and `max_total_size` bound them.
 //!
+//! A written entry is not read through the `tar::Entry` either: that reader
+//! costs time quadratic in the number of map slots (issue #1482). Its
+//! archived bytes are read by a [`DirectInput`] under the [`BudgetedReader`],
+//! and the holes come from the map. Every byte taken that way is owed to
+//! `tar`, whose position did not move: [`BudgetedReader`] answers the next
+//! skip with one filler byte per owed byte, which `tar` discards on the way
+//! to the next header.
+//!
 //! # Cumulative synthetic-byte budget (issue #422)
 //!
 //! [`SYNTHETIC_PAD_CAP_BYTES`] bounds the drain cost of any *single* unread
@@ -153,10 +161,12 @@
 //! reports, and the guard only subtracts the byte count from it; no header is
 //! parsed here.
 
+use std::cell::RefCell;
 use std::io;
 use std::io::Read;
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -304,6 +314,9 @@ struct BudgetState {
     /// while armed (see [`SkipPlan::TarSkip`]), and taken whole by
     /// [`BudgetedEntries::next_entry`], which checks that nothing is left.
     exemption: Mutex<Option<Exemption>>,
+    /// Bytes a [`DirectInput`] took that `tar` has not skipped over yet,
+    /// repaid by [`BudgetedReader`] with filler.
+    owed: AtomicU64,
 }
 
 /// Whether the bytes of an [`Exemption`] are charged to the skipped-entry
@@ -439,6 +452,17 @@ impl TarReadBudget {
     /// never reset by `arm()`/`disarm()`.
     fn total_read(&self) -> u64 {
         self.0.total_read.load(Ordering::Relaxed)
+    }
+
+    /// Records `n` bytes taken from the input without `tar` seeing them.
+    fn owe(&self, n: u64) {
+        self.0.total_read.fetch_add(n, Ordering::Relaxed);
+        self.0.owed.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Bytes [`owe`](Self::owe) recorded that `tar` has not skipped yet.
+    fn owed(&self) -> u64 {
+        self.0.owed.load(Ordering::Relaxed)
     }
 
     /// The bound the skipped-entry meter tripped on, if it did.
@@ -679,8 +703,10 @@ pub(crate) fn budget_violation(e: &io::Error) -> Option<crate::ArchiveError> {
 /// Read wrapper that meters bytes against a [`TarReadBudget`] while armed and
 /// passes them through unmetered while disarmed.
 ///
-/// Never buffers, drops, reorders, or fabricates bytes: every byte returned
-/// came from `inner`, in the same order. The only behavior beyond plain
+/// Never buffers, drops or reorders bytes: every byte returned came from
+/// `inner`, in the same order. The one exception is the filler that stands in
+/// for bytes a [`DirectInput`] already took, which `tar` only discards while
+/// it skips to the next header. The only other behavior beyond plain
 /// passthrough is refusing to deliver more than `limit` bytes per armed
 /// window, and it refuses by returning `Err`, never `Ok(0)` — a clamp to a
 /// zero-length read would masquerade as clean end-of-archive to callers like
@@ -692,6 +718,20 @@ pub(crate) struct BudgetedReader<R> {
 }
 
 impl<R: Read> BudgetedReader<R> {
+    /// Fills `buf` with up to `owed` zero bytes, without touching the input.
+    ///
+    /// Only the header search of an armed window may consume them: a read of
+    /// entry data would hand them out as content, so it fails.
+    fn repay(&self, buf: &mut [u8], owed: u64, allowance: u64) -> io::Result<usize> {
+        if allowance == DISARMED {
+            return Err(invalid_data());
+        }
+        let n = usize::try_from(owed).unwrap_or(usize::MAX).min(buf.len());
+        buf.get_mut(..n).ok_or_else(invalid_data)?.fill(0);
+        self.state.owed.fetch_sub(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+
     /// Passes up to `exempt` bytes of an unread sparse entry through, so the
     /// `tar` crate can skip them (see [`SkipPlan::TarSkip`]).
     ///
@@ -720,6 +760,10 @@ impl<R: Read> BudgetedReader<R> {
 impl<R: Read> Read for BudgetedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let allowance = self.state.allowance.load(Ordering::Relaxed);
+        let owed = self.state.owed.load(Ordering::Relaxed);
+        if owed > 0 {
+            return self.repay(buf, owed, allowance);
+        }
         if allowance == DISARMED {
             let n = self.inner.read(buf)?;
             self.state.total_read.fetch_add(n as u64, Ordering::Relaxed);
@@ -813,12 +857,71 @@ pub(crate) fn budgeted_reader_with<R: Read>(
         window: Mutex::new(Vec::new()),
         after_global: AtomicBool::new(false),
         exemption: Mutex::new(None),
+        owed: AtomicU64::new(0),
     });
     let reader = BudgetedReader {
         inner,
         state: Arc::clone(&state),
     };
     (reader, TarReadBudget(state))
+}
+
+/// The archive input, shared between the [`BudgetedReader`] that `tar` reads
+/// and the [`DirectInput`] that reads under it.
+pub(crate) struct SharedInput<R>(Rc<RefCell<R>>);
+
+impl<R: Read> Read for SharedInput<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.borrow_mut().read(buf)
+    }
+}
+
+/// Reads the archive input under `tar`'s back.
+///
+/// Every byte delivered is recorded as owed to `tar`, so a holder cannot take
+/// bytes without the [`BudgetedReader`] keeping `tar`'s position right.
+pub(crate) struct DirectInput<R> {
+    input: SharedInput<R>,
+    budget: TarReadBudget,
+}
+
+impl<R> Clone for DirectInput<R> {
+    fn clone(&self) -> Self {
+        Self {
+            input: SharedInput(Rc::clone(&self.input.0)),
+            budget: self.budget.clone(),
+        }
+    }
+}
+
+impl<R: Read> Read for DirectInput<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = read_prefix(&mut self.input, buf)?.len();
+        self.budget.owe(n as u64);
+        Ok(n)
+    }
+}
+
+/// [`budgeted_reader_with`] whose input can also be read under `tar`, through
+/// the returned [`DirectInput`].
+#[must_use]
+pub(crate) fn shared_budgeted_reader<R: Read>(
+    inner: R,
+    limit: NonZeroU64,
+    source: TapSource,
+) -> (
+    BudgetedReader<SharedInput<R>>,
+    TarReadBudget,
+    DirectInput<R>,
+) {
+    let input = SharedInput(Rc::new(RefCell::new(inner)));
+    let under = SharedInput(Rc::clone(&input.0));
+    let (reader, budget) = budgeted_reader_with(input, limit, source);
+    let direct = DirectInput {
+        input: under,
+        budget: budget.clone(),
+    };
+    (reader, budget, direct)
 }
 
 /// The bytes `tar` consumed between two entries: padding, extension headers
@@ -1015,18 +1118,6 @@ impl<'a, 's, R: Read> TarEntryGuard<'a, 's, R> {
     }
 }
 
-/// A view of how many archive bytes have been read so far, for a reader of
-/// entry data to check that its reads consumed what it expected.
-#[derive(Clone)]
-pub(crate) struct ReadMeter(TarReadBudget);
-
-impl ReadMeter {
-    /// Total bytes read from the underlying reader so far.
-    pub(crate) fn total(&self) -> u64 {
-        self.0.total_read()
-    }
-}
-
 /// The limits that bound decoding an entry whose data is read only to reach
 /// the next header (an entry the extension allowlist or a duplicate skipped).
 ///
@@ -1111,12 +1202,10 @@ impl<R: Read> CheckedTarEntry<'_, '_, R> {
         self.0.skip
     }
 
-    /// Takes the layout of an accepted sparse entry, with the meter of the
-    /// archive bytes its reads consume. `None` for any other entry, and after
-    /// the first call.
-    pub(crate) fn take_sparse(&mut self) -> Option<(SparseMap, ReadMeter)> {
-        let map = self.0.sparse.take()?;
-        Some((map, ReadMeter(self.0.budget.clone())))
+    /// Takes the layout of an accepted sparse entry. `None` for any other
+    /// entry, and after the first call.
+    pub(crate) fn take_sparse(&mut self) -> Option<SparseMap> {
+        self.0.sparse.take()
     }
 
     /// Suppresses the bounded drain on drop; see [`TarEntryGuard::abandon`].
@@ -1362,7 +1451,7 @@ impl<'a, R: Read> BudgetedEntries<'a, R> {
                 self.poisoned = true;
                 Some(Err(self.budget.classify_next(&e, skipping, start)))
             }
-            _ if leftover > 0 => {
+            _ if leftover > 0 || self.budget.owed() > 0 => {
                 self.poisoned = true;
                 Some(Err(self
                     .budget

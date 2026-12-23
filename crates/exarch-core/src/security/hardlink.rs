@@ -1,7 +1,7 @@
-//! Hardlink security validation and tracking.
+//! Hardlink security validation, and the second-pass verdict on a deferred
+//! link.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -23,7 +23,9 @@ use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
 use crate::security::fs_view::relative_below;
 use crate::selection::EntrySelection;
+use crate::selection::LandingClaims;
 use crate::selection::TargetMapping;
+use crate::selection::ambiguous_target;
 #[cfg(any(test, feature = "testing"))]
 use crate::types::DestDir;
 #[cfg(any(test, feature = "testing"))]
@@ -80,7 +82,7 @@ pub(crate) fn require_target_present(
     Ok(())
 }
 
-/// A hardlink target that passed its checks and is not tracked yet.
+/// A hardlink target that passed its checks.
 #[derive(Debug)]
 pub(crate) struct CheckedHardlink {
     resolved: PathBuf,
@@ -152,6 +154,15 @@ pub(crate) enum HardlinkPlan {
     NotExtracted(NotExtractedTarget),
 }
 
+impl From<LinkedTarget> for HardlinkPlan {
+    fn from(linked: LinkedTarget) -> Self {
+        match linked {
+            LinkedTarget::Checked(checked) => Self::Extracted(checked.target),
+            LinkedTarget::NotExtracted(left_out) => Self::NotExtracted(left_out),
+        }
+    }
+}
+
 impl HardlinkPlan {
     /// The validated target, or the refusal of a target the selection left out.
     ///
@@ -175,7 +186,7 @@ impl HardlinkPlan {
     }
 }
 
-/// A hardlink target that passed `HardlinkTracker` validation.
+/// A hardlink target that passed `check_target_in` validation.
 ///
 /// The path is relative, non-empty and free of NUL bytes, root and prefix
 /// components; every normal component passed the component checks, and the
@@ -184,9 +195,8 @@ impl HardlinkPlan {
 /// when opened in the second extraction pass, so it names a lexical location,
 /// not a proof about what is on disk at that time.
 ///
-/// There is no public constructor: the only producer is
-/// `HardlinkTracker`'s validation, so a hardlink target cannot be assembled
-/// from an unchecked path.
+/// There is no public constructor: the only producer is `check_target_in`, so
+/// a hardlink target cannot be assembled from an unchecked path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardlinkTarget(PathBuf);
 
@@ -204,12 +214,6 @@ impl HardlinkTarget {
         self.0
             .components()
             .any(|c| matches!(c, Component::ParentDir))
-    }
-
-    /// Names the target below `dest` for a read-only probe.
-    #[must_use]
-    pub(crate) fn probe_under(&self, dest: &crate::types::DestDir) -> ProbePath {
-        dest.probe(&self.0)
     }
 
     /// Read-only probes of the target's parent directories below `dest`,
@@ -239,52 +243,39 @@ pub(crate) struct LinkNames<'a> {
     pub landing: &'a Path,
 }
 
-/// Tracks hardlink targets during extraction.
+/// Checks and validates the target of a hardlink at `link_path`: it must be a
+/// relative path that stays inside `dest`, whatever symlinks are already there.
 ///
-/// Hardlinks in archives can be used for attacks:
-/// 1. Link to files outside the extraction directory
-/// 2. Create multiple hardlinks to the same file (resource exhaustion)
-/// 3. Link to sensitive files (if absolute paths allowed)
+/// The checks every hardlink entry gets, exposed for benchmarks and property
+/// tests under the `testing` feature.
 ///
-/// This tracker ensures:
-/// - Hardlinks are allowed in the security configuration
-/// - Targets are relative paths
-/// - Targets resolve within the destination directory
-/// - Duplicate hardlinks are detected
+/// # Errors
 ///
-/// # Two-Pass Validation
-///
-/// Hardlinks require two-pass validation:
-/// 1. **First pass (during validation):** Track target paths, verify they're
-///    within bounds
-/// 2. **Second pass (after extraction):** Verify targets actually exist
-///
-/// This is necessary because hardlink targets may appear later in the archive.
+/// Returns an error when hardlinks are not allowed, the target is empty, holds
+/// a NUL byte or is absolute, or it would leave the destination.
 ///
 /// # Examples
 ///
-/// ```ignore
-/// use exarch_core::SecurityConfig;
-/// use exarch_core::HardlinkTracker;
+/// ```
 /// use exarch_core::DestDir;
 /// use exarch_core::SafePath;
+/// use exarch_core::SecurityConfig;
+/// use exarch_core::validate_hardlink;
 /// use std::path::Path;
-/// use std::path::PathBuf;
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let dest = DestDir::new(PathBuf::from("/tmp"))?;
-/// let mut config = SecurityConfig::default();
-/// config.allowed.hardlinks = exarch_core::Admit::Allow;
+/// let temp = tempfile::tempdir()?;
+/// let dest = DestDir::new(temp.path().to_path_buf())?;
+/// let config = SecurityConfig::default().with_allow_hardlinks(true);
+/// let link = SafePath::validate(Path::new("link"), &dest, &config)?;
 ///
-/// let mut tracker = HardlinkTracker::new();
-/// let link = SafePath::validate(&PathBuf::from("link"), &dest, &config)?;
-/// let target = Path::new("target.txt");
-///
-/// tracker.validate_hardlink(&link, target, &dest, &config)?;
+/// let target = validate_hardlink(&link, Path::new("target.txt"), &dest, &config)?;
+/// assert_eq!(target.as_path(), Path::new("target.txt"));
+/// assert!(validate_hardlink(&link, Path::new("../out"), &dest, &config).is_err());
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Default)]
+#[cfg(any(test, feature = "testing"))]
 #[cfg_attr(
     not(feature = "testing"),
     expect(
@@ -292,292 +283,178 @@ pub(crate) struct LinkNames<'a> {
         reason = "reachable outside the crate only with the testing feature"
     )
 )]
-pub struct HardlinkTracker {
-    /// Maps target path to the first link path that referenced it
-    seen_targets: HashMap<PathBuf, PathBuf>,
+pub fn validate_hardlink(
+    link_path: &SafePath,
+    target: &Path,
+    dest: &DestDir,
+    config: &SecurityConfig,
+) -> Result<HardlinkTarget> {
+    check_target_in(link_path.as_path(), target, dest, config, &HostFs)
+        .map(|checked| checked.target)
 }
 
-#[cfg_attr(
-    not(feature = "testing"),
-    expect(
-        unreachable_pub,
-        reason = "reachable outside the crate only with the testing feature"
-    )
-)]
-impl HardlinkTracker {
-    /// Creates a new hardlink tracker.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            seen_targets: HashMap::new(),
+/// Checks the target `mapping` makes of `raw_target`, the target of the
+/// link entry `link`: a target the selection leaves out is carried as
+/// [`LinkedTarget::NotExtracted`] instead of being refused here.
+///
+/// # Errors
+///
+/// Returns the refusal of the checked target.
+pub(crate) fn check_mapped_in<V: FsView>(
+    link: LinkNames<'_>,
+    raw_target: &Path,
+    mapping: TargetMapping<'_>,
+    root: &V::Root,
+    config: &SecurityConfig,
+    view: &V,
+) -> Result<LinkedTarget> {
+    let target = match mapping {
+        TargetMapping::ByLanding(selection) => {
+            return check_by_landing(link, raw_target, selection, root, config, view);
         }
-    }
-
-    /// Validates that a hardlink target is safe and tracks it.
-    ///
-    /// # Performance
-    ///
-    /// Typical execution time: ~1-5 μs (`HashMap` insert + path validation)
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - Hardlinks are not allowed in configuration
-    /// - Target is empty or contains NUL bytes
-    /// - Target is an absolute path (including Windows drive/UNC prefixes)
-    /// - Target would escape the destination directory
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use exarch_core::SecurityConfig;
-    /// use exarch_core::HardlinkTracker;
-    /// use exarch_core::DestDir;
-    /// use exarch_core::SafePath;
-    /// use std::path::Path;
-    /// use std::path::PathBuf;
-    ///
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let dest = DestDir::new(PathBuf::from("/tmp"))?;
-    /// let mut config = SecurityConfig::default();
-    /// config.allowed.hardlinks = exarch_core::Admit::Allow;
-    ///
-    /// let mut tracker = HardlinkTracker::new();
-    /// let link = SafePath::validate(&PathBuf::from("link"), &dest, &config)?;
-    /// let target = Path::new("target.txt");
-    ///
-    /// tracker.validate_hardlink(&link, target, &dest, &config)?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[cfg(any(test, feature = "testing"))]
-    pub fn validate_hardlink(
-        &mut self,
-        link_path: &SafePath,
-        target: &Path,
-        dest: &DestDir,
-        config: &SecurityConfig,
-    ) -> Result<HardlinkTarget> {
-        self.validate_hardlink_in(link_path.as_path(), target, dest, config, &HostFs)
-    }
-
-    /// Validates against `view` instead of the real filesystem.
-    pub(crate) fn validate_hardlink_in<V: FsView>(
-        &mut self,
-        link_path: &Path,
-        target: &Path,
-        root: &V::Root,
-        config: &SecurityConfig,
-        view: &V,
-    ) -> Result<HardlinkTarget> {
-        let checked = Self::check_target_in(link_path, target, root, config, view)?;
-        Ok(self.record_checked(checked, link_path))
-    }
-
-    /// Tracks a checked target for the link at `link_path`, whose parents were
-    /// vetted.
-    fn record_checked(&mut self, checked: CheckedHardlink, link_path: &Path) -> HardlinkTarget {
-        // H-PERF-6: use entry API
-        self.seen_targets
-            .entry(checked.resolved)
-            .or_insert_with(|| link_path.to_path_buf());
-        checked.target
-    }
-
-    /// Tracks the first-pass verdict on the target of the link at `link_path`;
-    /// a target the selection leaves out is not tracked.
-    pub(crate) fn record(&mut self, linked: LinkedTarget, link_path: &Path) -> HardlinkPlan {
-        match linked {
-            LinkedTarget::Checked(checked) => {
-                HardlinkPlan::Extracted(self.record_checked(checked, link_path))
-            }
-            LinkedTarget::NotExtracted(left_out) => HardlinkPlan::NotExtracted(left_out),
-        }
-    }
-
-    /// Checks the target `mapping` makes of `raw_target`, the target of the
-    /// link entry `link`: a target the selection leaves out is carried as
-    /// [`LinkedTarget::NotExtracted`] instead of being refused here.
-    ///
-    /// # Errors
-    ///
-    /// Returns the refusal of the checked target.
-    pub(crate) fn check_mapped_in<V: FsView>(
-        link: LinkNames<'_>,
-        raw_target: &Path,
-        mapping: TargetMapping<'_>,
-        root: &V::Root,
-        config: &SecurityConfig,
-        view: &V,
-    ) -> Result<LinkedTarget> {
-        let target = match mapping {
-            TargetMapping::ByLanding(selection) => {
-                return Self::check_by_landing(link, raw_target, selection, root, config, view);
-            }
-            TargetMapping::Unchanged => Cow::Borrowed(raw_target),
-            TargetMapping::Mapped(mapped) => Cow::Owned(mapped),
-            TargetMapping::NotExtracted => {
-                return Ok(LinkedTarget::NotExtracted(NotExtractedTarget::new(
-                    link.entry, raw_target,
-                )));
-            }
-        };
-        Self::check_target_in(link.landing, &target, root, config, view).map(LinkedTarget::Checked)
-    }
-
-    /// Resolves `raw_target`, then matches the location it resolves to against
-    /// the patterns of `selection`. An escape wins over the selection.
-    fn check_by_landing<V: FsView>(
-        link: LinkNames<'_>,
-        raw_target: &Path,
-        selection: &EntrySelection,
-        root: &V::Root,
-        config: &SecurityConfig,
-        view: &V,
-    ) -> Result<LinkedTarget> {
-        let checked = Self::check_target_in(link.landing, raw_target, root, config, view);
-        let landing = match &checked {
-            Ok(checked) => relative_below(&checked.resolved, root.as_path()).map(Cow::Borrowed),
-            // The lexical form only picks the refusal; it never accepts.
-            Err(ArchiveError::SecurityViolation {
-                kind: Violation::LinkTargetUnresolvable(LinkKind::Hardlink),
-            }) => Some(Cow::Owned(lexical_form(raw_target))),
-            Err(_) => None,
-        };
-        if landing.is_some_and(|landing| selection.leaves_out(&landing)) {
+        TargetMapping::Unchanged => Cow::Borrowed(raw_target),
+        TargetMapping::Mapped(mapped) => Cow::Owned(mapped),
+        TargetMapping::NotExtracted => {
             return Ok(LinkedTarget::NotExtracted(NotExtractedTarget::new(
                 link.entry, raw_target,
             )));
         }
-        checked.map(LinkedTarget::Checked)
-    }
-
-    /// Checks the target of a hardlink at `link_path` without vetting the
-    /// link's own parents, so every front end reports the target's refusal
-    /// first, and without tracking it.
-    ///
-    /// # Errors
-    ///
-    /// Returns the refusal of the target.
-    pub(crate) fn check_target_in<V: FsView>(
-        link_path: &Path,
-        target: &Path,
-        root: &V::Root,
-        config: &SecurityConfig,
-        view: &V,
-    ) -> Result<CheckedHardlink> {
-        require_hardlinks_allowed(config)?;
-
-        view.path_model()
-            .check_link_target_length(target, LinkKind::Hardlink)
-            .map_err(ArchiveError::Io)?;
-
-        // Reject empty targets: they do not point anywhere.
-        if target.is_empty() {
-            return Err(Violation::LinkTargetEmpty(LinkKind::Hardlink).into());
-        }
-
-        // Reject null bytes in the target before any error message can be
-        // built from it. Without this check, a NUL byte either falls
-        // through to the OS as a raw `io::Error`, or gets embedded verbatim
-        // into a formatted `InvalidArchive` message further downstream (e.g.
-        // "hardlink target does not exist: {target}"). The message here
-        // intentionally omits the raw target bytes.
-        if crate::types::safe_path::has_null_bytes(target) {
-            return Err(Violation::LinkTargetNul(LinkKind::Hardlink).into());
-        }
-
-        // H-SEC-2: Reject Windows-specific absolute path components in target
-        // (before resolution) This prevents bypasses on Windows like
-        // C:\ or \\server\share
-        if has_root_or_prefix(target) {
-            return Err(ArchiveError::HardlinkEscape {
-                path: link_path.to_path_buf(),
-            });
-        }
-
-        let site = LinkSite {
-            link: link_path,
-            kind: LinkKind::Hardlink,
-        };
-        check_target_components(target, site, view.path_model(), config)?;
-
-        // Also reject absolute targets (redundant with above, but keeps
-        // existing check)
-        if target.is_absolute() {
-            return Err(ArchiveError::HardlinkEscape {
-                path: link_path.to_path_buf(),
-            });
-        }
-
-        // Resolve target against destination, following any on-disk symlinks
-        // encountered during traversal.
-        //
-        // String-based normalization is insufficient: if a previously extracted
-        // symlink lies on the target path, a hardlink target can escape the
-        // extraction root via on-disk resolution even though string
-        // normalization would pass (two-hop chain bypass,
-        // GHSA-83g3-92jg-28cx variant — #116).
-        let resolved = view
-            .resolve_link_target(link_path, target, LinkBase::Destination, root)
-            .map_err(|refusal| refusal.into_link_error(link_path, target, LinkKind::Hardlink))?;
-
-        // The literal target passed above; the location it resolves to may run
-        // through a symlink already on disk, so it is checked too.
-        config.check_landing(&resolved, root.as_path(), Landing::Link(site))?;
-        if relative_below(&resolved, root.as_path()).is_some_and(Path::is_empty) {
-            return Err(Malformation::HardlinkTargetDirectory {
-                target: target.to_path_buf(),
-            }
-            .into());
-        }
-
-        Ok(CheckedHardlink {
-            resolved,
-            target: HardlinkTarget(target.to_path_buf()),
-        })
-    }
-
-    /// Validates a hardlink target against the final tree: the escape checks
-    /// of [`validate_hardlink_in`](Self::validate_hardlink_in), then that the
-    /// target exists there and is not a directory.
-    ///
-    /// Used by `verify`, which judges a link once the whole tree is known. The
-    /// `list` preview splits the same two steps: the escape checks at the
-    /// link's own position, as extraction does, and
-    /// [`require_target_present`] once every entry has landed.
-    ///
-    /// # Errors
-    ///
-    /// Returns the validation error, [`Malformation::HardlinkTargetAbsent`]
-    /// when nothing lands at the target, or
-    /// [`Malformation::HardlinkTargetDirectory`] when a directory does.
-    pub(crate) fn check_hardlink_target(
-        &mut self,
-        link_path: &Path,
-        target: &Path,
-        root: &VirtualRoot,
-        config: &SecurityConfig,
-        tree: &VirtualTree,
-    ) -> Result<()> {
-        let checked = Self::check_target_in(link_path, target, root, config, tree)?;
-        self.record_checked(checked, link_path);
-        require_target_present(target, root, tree)
-    }
-
-    /// Returns the number of tracked hardlinks.
-    #[cfg(any(test, feature = "testing"))]
-    #[must_use]
-    pub fn count(&self) -> usize {
-        self.seen_targets.len()
-    }
+    };
+    check_target_in(link.landing, &target, root, config, view).map(LinkedTarget::Checked)
 }
 
-#[cfg(test)]
-impl HardlinkTracker {
-    pub(crate) fn has_target(&self, target: &Path) -> bool {
-        self.seen_targets.contains_key(target)
+/// Resolves `raw_target`, then matches the location it resolves to against
+/// the patterns of `selection`. An escape wins over the selection.
+fn check_by_landing<V: FsView>(
+    link: LinkNames<'_>,
+    raw_target: &Path,
+    selection: &EntrySelection,
+    root: &V::Root,
+    config: &SecurityConfig,
+    view: &V,
+) -> Result<LinkedTarget> {
+    let checked = check_target_in(link.landing, raw_target, root, config, view);
+    let landing = match &checked {
+        Ok(checked) => relative_below(&checked.resolved, root.as_path()).map(Cow::Borrowed),
+        // The lexical form only picks the refusal; it never accepts.
+        Err(ArchiveError::SecurityViolation {
+            kind: Violation::LinkTargetUnresolvable(LinkKind::Hardlink),
+        }) => Some(Cow::Owned(lexical_form(raw_target))),
+        Err(_) => None,
+    };
+    if landing.is_some_and(|landing| selection.leaves_out(&landing)) {
+        return Ok(LinkedTarget::NotExtracted(NotExtractedTarget::new(
+            link.entry, raw_target,
+        )));
     }
+    checked.map(LinkedTarget::Checked)
+}
+
+/// Checks the target of a hardlink at `link_path` without vetting the
+/// link's own parents, so every front end reports the target's refusal
+/// first.
+///
+/// # Errors
+///
+/// Returns the refusal of the target.
+pub(crate) fn check_target_in<V: FsView>(
+    link_path: &Path,
+    target: &Path,
+    root: &V::Root,
+    config: &SecurityConfig,
+    view: &V,
+) -> Result<CheckedHardlink> {
+    require_hardlinks_allowed(config)?;
+
+    view.path_model()
+        .check_link_target_length(target, LinkKind::Hardlink)
+        .map_err(ArchiveError::Io)?;
+
+    // Reject empty targets: they do not point anywhere.
+    if target.is_empty() {
+        return Err(Violation::LinkTargetEmpty(LinkKind::Hardlink).into());
+    }
+
+    // Reject null bytes in the target before any error message can be
+    // built from it. Without this check, a NUL byte either falls
+    // through to the OS as a raw `io::Error`, or gets embedded verbatim
+    // into a formatted `InvalidArchive` message further downstream (e.g.
+    // "hardlink target does not exist: {target}"). The message here
+    // intentionally omits the raw target bytes.
+    if crate::types::safe_path::has_null_bytes(target) {
+        return Err(Violation::LinkTargetNul(LinkKind::Hardlink).into());
+    }
+
+    // H-SEC-2: Reject Windows-specific absolute path components in target
+    // (before resolution) This prevents bypasses on Windows like
+    // C:\ or \\server\share
+    if has_root_or_prefix(target) {
+        return Err(ArchiveError::HardlinkEscape {
+            path: link_path.to_path_buf(),
+        });
+    }
+
+    let site = LinkSite {
+        link: link_path,
+        kind: LinkKind::Hardlink,
+    };
+    check_target_components(target, site, view.path_model(), config)?;
+
+    // Resolve target against destination, following any on-disk symlinks
+    // encountered during traversal.
+    //
+    // String-based normalization is insufficient: if a previously extracted
+    // symlink lies on the target path, a hardlink target can escape the
+    // extraction root via on-disk resolution even though string
+    // normalization would pass (two-hop chain bypass,
+    // GHSA-83g3-92jg-28cx variant — #116).
+    let resolved = view
+        .resolve_link_target(link_path, target, LinkBase::Destination, root)
+        .map_err(|refusal| refusal.into_link_error(link_path, target, LinkKind::Hardlink))?;
+
+    // The literal target passed above; the location it resolves to may run
+    // through a symlink already on disk, so it is checked too.
+    config.check_landing(&resolved, root.as_path(), Landing::Link(site))?;
+    if relative_below(&resolved, root.as_path()).is_some_and(Path::is_empty) {
+        return Err(Malformation::HardlinkTargetDirectory {
+            target: target.to_path_buf(),
+        }
+        .into());
+    }
+
+    Ok(CheckedHardlink {
+        resolved,
+        target: HardlinkTarget(target.to_path_buf()),
+    })
+}
+
+/// Settles a hardlink the first pass deferred against the tree of every other
+/// entry, the verdict extraction reaches in its second pass, for the front ends
+/// that have no destination.
+///
+/// The order is extraction's: the selection keeps the target, no two entries
+/// claim it, it resolves inside the root, it exists and is not a directory, and
+/// no symlink on the way to it is a place several entries landed on.
+///
+/// # Errors
+///
+/// Returns the refusal of the link.
+pub(crate) fn settle_on_tree<'p>(
+    link: LinkNames<'_>,
+    plan: &'p HardlinkPlan,
+    claims: &LandingClaims,
+    root: &VirtualRoot,
+    config: &SecurityConfig,
+    tree: &VirtualTree,
+) -> Result<&'p HardlinkTarget> {
+    let target = plan.require_extracted()?;
+    claims.require_unambiguous(link.entry, target.as_path())?;
+    check_target_in(link.landing, target.as_path(), root, config, tree)?;
+    require_target_present(target.as_path(), root, tree)?;
+    if tree.crosses_collision(target.as_path()) {
+        return Err(ambiguous_target(link.entry, target.as_path()));
+    }
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -594,27 +471,15 @@ mod tests {
     }
 
     #[test]
-    fn test_hardlink_tracker_new() {
-        let tracker = HardlinkTracker::new();
-        assert_eq!(tracker.count(), 0);
-    }
-
-    #[test]
     fn test_validate_hardlink_allowed() {
         let (_temp, dest) = create_test_dest();
         let mut config = SecurityConfig::default();
         config.allowed.hardlinks = crate::Admit::Allow;
 
-        let mut tracker = HardlinkTracker::new();
         let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
         let target = PathBuf::from("target.txt");
 
-        assert!(
-            tracker
-                .validate_hardlink(&link, &target, &dest, &config)
-                .is_ok()
-        );
-        assert_eq!(tracker.count(), 1);
+        assert!(validate_hardlink(&link, &target, &dest, &config).is_ok());
     }
 
     #[test]
@@ -622,15 +487,10 @@ mod tests {
         let (_temp, dest) = create_test_dest();
         let config = SecurityConfig::default(); // hardlinks disabled by default
 
-        let mut tracker = HardlinkTracker::new();
         let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
         let target = PathBuf::from("target.txt");
 
-        assert!(
-            tracker
-                .validate_hardlink(&link, &target, &dest, &config)
-                .is_err()
-        );
+        assert!(validate_hardlink(&link, &target, &dest, &config).is_err());
     }
 
     #[test]
@@ -639,11 +499,10 @@ mod tests {
         let mut config = SecurityConfig::default();
         config.allowed.hardlinks = crate::Admit::Allow;
 
-        let mut tracker = HardlinkTracker::new();
         let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
         let target = PathBuf::from("/etc/passwd");
 
-        let result = tracker.validate_hardlink(&link, &target, &dest, &config);
+        let result = validate_hardlink(&link, &target, &dest, &config);
         assert_matches!(result, Err(ArchiveError::HardlinkEscape { .. }));
     }
 
@@ -653,80 +512,24 @@ mod tests {
         let mut config = SecurityConfig::default();
         config.allowed.hardlinks = crate::Admit::Allow;
 
-        let mut tracker = HardlinkTracker::new();
         let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
         let target = PathBuf::from("../../etc/passwd");
 
-        let result = tracker.validate_hardlink(&link, &target, &dest, &config);
+        let result = validate_hardlink(&link, &target, &dest, &config);
         assert_matches!(result, Err(ArchiveError::HardlinkEscape { .. }));
     }
 
     #[test]
-    fn test_hardlink_tracker_multiple() {
+    fn test_validate_hardlink_relative_safe() {
         let (_temp, dest) = create_test_dest();
         let mut config = SecurityConfig::default();
         config.allowed.hardlinks = crate::Admit::Allow;
 
-        let mut tracker = HardlinkTracker::new();
-
-        let link1 = SafePath::validate(&PathBuf::from("link1"), &dest, &config).unwrap();
-        let link2 = SafePath::validate(&PathBuf::from("link2"), &dest, &config).unwrap();
-
-        tracker
-            .validate_hardlink(&link1, &PathBuf::from("target1.txt"), &dest, &config)
-            .unwrap();
-        tracker
-            .validate_hardlink(&link2, &PathBuf::from("target2.txt"), &dest, &config)
-            .unwrap();
-
-        assert_eq!(tracker.count(), 2);
-    }
-
-    #[test]
-    fn test_hardlink_tracker_has_target() {
-        let (_temp, dest) = create_test_dest();
-        let mut config = SecurityConfig::default();
-        config.allowed.hardlinks = crate::Admit::Allow;
-
-        let mut tracker = HardlinkTracker::new();
-        let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
-        let target = PathBuf::from("target.txt");
-
-        tracker
-            .validate_hardlink(&link, &target, &dest, &config)
-            .unwrap();
-
-        let resolved_target = dest.as_path().join(&target);
-        assert!(tracker.has_target(&resolved_target));
-    }
-
-    #[test]
-    fn a_refused_target_is_not_tracked() {
-        let (_temp, dest) = create_test_dest();
-        let mut config = SecurityConfig::default();
-        config.allowed.hardlinks = crate::Admit::Allow;
-        let mut tracker = HardlinkTracker::new();
-        let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
-
-        let refused = tracker.validate_hardlink(&link, &PathBuf::from("../out"), &dest, &config);
-
-        assert!(refused.is_err());
-        assert_eq!(tracker.count(), 0);
-        assert!(!tracker.has_target(&dest.as_path().join("../out")));
-    }
-
-    #[test]
-    fn test_hardlink_tracker_relative_safe() {
-        let (_temp, dest) = create_test_dest();
-        let mut config = SecurityConfig::default();
-        config.allowed.hardlinks = crate::Admit::Allow;
-
-        let mut tracker = HardlinkTracker::new();
         let link = SafePath::validate(&PathBuf::from("foo/link"), &dest, &config).unwrap();
         // Safe relative path within destination
         let target = PathBuf::from("target.txt");
 
-        let result = tracker.validate_hardlink(&link, &target, &dest, &config);
+        let result = validate_hardlink(&link, &target, &dest, &config);
         assert!(result.is_ok());
     }
 
@@ -737,18 +540,13 @@ mod tests {
         config.allowed.hardlinks = crate::Admit::Allow;
         std::fs::create_dir(dest.as_path().join("d")).unwrap();
 
-        let mut tracker = HardlinkTracker::new();
         let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
 
-        let plain = tracker
-            .validate_hardlink(&link, Path::new("d/f"), &dest, &config)
-            .unwrap();
+        let plain = validate_hardlink(&link, Path::new("d/f"), &dest, &config).unwrap();
         assert_eq!(plain.as_path(), Path::new("d/f"));
         assert!(!plain.has_parent_dir());
 
-        let stepping = tracker
-            .validate_hardlink(&link, Path::new("d/../f"), &dest, &config)
-            .unwrap();
+        let stepping = validate_hardlink(&link, Path::new("d/../f"), &dest, &config).unwrap();
         assert_eq!(stepping.as_path(), Path::new("d/../f"));
         assert!(stepping.has_parent_dir());
     }
@@ -772,8 +570,7 @@ mod tests {
             ".gnupg/key",
             "d/.env",
         ] {
-            let mut tracker = HardlinkTracker::new();
-            let result = tracker.validate_hardlink(&link, Path::new(target), &dest, &config);
+            let result = validate_hardlink(&link, Path::new(target), &dest, &config);
             assert_matches!(
                 result,
                 Err(ArchiveError::SecurityViolation {
@@ -794,12 +591,7 @@ mod tests {
         config.allowed.hardlinks = crate::Admit::Allow;
         let link = SafePath::validate(&PathBuf::from("copy"), &dest, &config).unwrap();
 
-        let mut tracker = HardlinkTracker::new();
-        assert!(
-            tracker
-                .validate_hardlink(&link, Path::new("docs/readme.txt"), &dest, &config)
-                .is_ok()
-        );
+        assert!(validate_hardlink(&link, Path::new("docs/readme.txt"), &dest, &config).is_ok());
     }
 
     // H-TEST-2: Duplicate hardlink to same target test
@@ -809,7 +601,6 @@ mod tests {
         let mut config = SecurityConfig::default();
         config.allowed.hardlinks = crate::Admit::Allow;
 
-        let mut tracker = HardlinkTracker::new();
         let target = PathBuf::from("target.txt");
 
         // Create multiple hardlinks to the same target
@@ -817,20 +608,12 @@ mod tests {
             let link =
                 SafePath::validate(&PathBuf::from(format!("link{i}")), &dest, &config).unwrap();
 
-            let result = tracker.validate_hardlink(&link, &target, &dest, &config);
+            let result = validate_hardlink(&link, &target, &dest, &config);
             assert!(
                 result.is_ok(),
                 "multiple hardlinks to same target should be allowed"
             );
         }
-
-        // All three links point to the same target, so only 1 unique target
-        // tracked
-        assert_eq!(
-            tracker.count(),
-            1,
-            "should track unique targets, not individual links"
-        );
     }
 
     #[test]
@@ -839,21 +622,14 @@ mod tests {
         let mut config = SecurityConfig::default();
         config.allowed.hardlinks = crate::Admit::Allow;
 
-        let mut tracker = HardlinkTracker::new();
-
         // Create hardlinks to different targets
         for i in 0..3 {
             let link =
                 SafePath::validate(&PathBuf::from(format!("link{i}")), &dest, &config).unwrap();
             let target = PathBuf::from(format!("target{i}.txt"));
 
-            tracker
-                .validate_hardlink(&link, &target, &dest, &config)
-                .unwrap();
+            validate_hardlink(&link, &target, &dest, &config).unwrap();
         }
-
-        // Three different targets
-        assert_eq!(tracker.count(), 3, "should track each unique target");
     }
 
     #[test]
@@ -874,8 +650,7 @@ mod tests {
         config.allowed.hardlinks = crate::Admit::Allow;
         let link = SafePath::validate(&PathBuf::from("copy"), &dest, &config).unwrap();
 
-        let refused =
-            HardlinkTracker::new().validate_hardlink(&link, Path::new("keys/id"), &dest, &config);
+        let refused = validate_hardlink(&link, Path::new("keys/id"), &dest, &config);
         assert_matches!(
             refused,
             Err(ArchiveError::SecurityViolation {
@@ -886,11 +661,7 @@ mod tests {
             })
         );
 
-        assert!(
-            HardlinkTracker::new()
-                .validate_hardlink(&link, Path::new("manuals/readme"), &dest, &config)
-                .is_ok()
-        );
+        assert!(validate_hardlink(&link, Path::new("manuals/readme"), &dest, &config).is_ok());
     }
 
     /// Hardlink target that traverses through an already-extracted symlink must
@@ -920,12 +691,11 @@ mod tests {
         // a/b/escape -> c/up/../..  (second hop: resolves outside dest on disk)
         unix::fs::symlink("c/up/../..", b.join("escape")).unwrap();
 
-        let mut tracker = HardlinkTracker::new();
         let link = SafePath::validate(&PathBuf::from("exfil"), &dest, &config).unwrap();
         // Target traverses through the escape symlink
         let target = PathBuf::from("a/b/escape/../../etc/passwd");
 
-        let result = tracker.validate_hardlink(&link, &target, &dest, &config);
+        let result = validate_hardlink(&link, &target, &dest, &config);
         assert_matches!(
             result,
             Err(ArchiveError::HardlinkEscape { .. }),
@@ -947,12 +717,8 @@ mod tests {
         config.allowed.hardlinks = crate::Admit::Allow;
         let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
 
-        let result = HardlinkTracker::new().validate_hardlink(
-            &link,
-            Path::new(short.file_name().unwrap()),
-            &dest,
-            &config,
-        );
+        let result =
+            validate_hardlink(&link, Path::new(short.file_name().unwrap()), &dest, &config);
 
         assert_matches!(
             result,
@@ -971,9 +737,8 @@ mod tests {
         let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
 
         for target in ["dir/foo.", "dir/foo ", "dir/a:b", "sub/NUL"] {
-            let mut tracker = HardlinkTracker::new();
             assert_matches!(
-                tracker.validate_hardlink(&link, &PathBuf::from(target), &dest, &config),
+                validate_hardlink(&link, &PathBuf::from(target), &dest, &config),
                 Err(ArchiveError::SecurityViolation { .. }),
                 "{target}"
             );
@@ -988,12 +753,7 @@ mod tests {
         let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
 
         assert_matches!(
-            HardlinkTracker::new().validate_hardlink(
-                &link,
-                Path::new("//host/share/x"),
-                &dest,
-                &config
-            ),
+            validate_hardlink(&link, Path::new("//host/share/x"), &dest, &config),
             Err(ArchiveError::HardlinkEscape { .. })
         );
     }
@@ -1044,13 +804,14 @@ mod tests {
         let mut config = SecurityConfig::default();
         config.allowed.hardlinks = crate::Admit::Allow;
         let link = SafePath::validate(&PathBuf::from("link"), &dest, &config).unwrap();
-        HardlinkTracker::new().validate_hardlink_in(
+        check_target_in(
             link.as_path(),
             Path::new("target"),
             &dest,
             &config,
             &Refusing(refusal),
         )
+        .map(|checked| checked.target)
     }
 
     #[test]
@@ -1088,12 +849,7 @@ mod tests {
             r"\??\UNC\host\share\x",
         ] {
             assert_matches!(
-                HardlinkTracker::new().validate_hardlink(
-                    &link,
-                    &PathBuf::from(target),
-                    &dest,
-                    &config
-                ),
+                validate_hardlink(&link, &PathBuf::from(target), &dest, &config),
                 Err(ArchiveError::HardlinkEscape { .. }),
                 "{target}"
             );

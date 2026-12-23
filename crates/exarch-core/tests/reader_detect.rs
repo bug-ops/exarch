@@ -152,6 +152,22 @@ fn detect_stream_recognizes_every_tar_variant_from_a_read_only_source() {
 }
 
 #[test]
+fn a_zstd_stream_behind_a_skippable_frame_is_detected_everywhere() {
+    let mut bytes = 0x184D_2A50_u32.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&4_u32.to_le_bytes());
+    bytes.extend_from_slice(&[7; 4]);
+    bytes.extend(compress(CompressionCodec::Zstd, &plain_tar()));
+
+    assert_eq!(path_format(&bytes), ArchiveType::TarZst);
+    let seekable = ArchiveReader::detect(Cursor::new(bytes.clone())).unwrap();
+    let stream = ArchiveReader::detect_stream(ReadOnly(OneByte(Cursor::new(bytes)))).unwrap();
+    for reader in [seekable, stream] {
+        assert_eq!(reader.format(), ArchiveType::TarZst);
+        assert!(listing(reader).contains("a.txt"));
+    }
+}
+
+#[test]
 fn detect_stream_needs_a_seekable_source_for_containers() {
     let zip = ArchiveReader::detect_stream(ReadOnly(Cursor::new(zip())));
     assert_eq!(

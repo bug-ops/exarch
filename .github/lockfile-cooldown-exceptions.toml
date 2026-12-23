@@ -1,0 +1,9 @@
+# Versions a pull request may add to Cargo.lock or fuzz/Cargo.lock before the
+# cooldown in .cargo/config.toml has passed, for example a security fix.
+# Read by .github/scripts/check-lockfile-cooldown.py; drop an entry once the
+# cooldown of its version has passed.
+#
+# [[exception]]
+# name = "tokio"
+# version = "1.55.0"
+# reason = "fixes RUSTSEC-0000-0000"

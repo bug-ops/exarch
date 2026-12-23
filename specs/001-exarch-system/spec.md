@@ -289,7 +289,7 @@ THEN extraction runs on the libuv thread pool, files are extracted, and an Extra
 | `SafePath` | Newtype for a validated archive entry path | Wraps `PathBuf`; can only be constructed after traversal/depth/component checks pass |
 | `ValidatedEntry` | Validated archive entry ready for extraction | `safe_path: SafePath`, `entry_type: ValidatedEntryType`, `mode: Option<u32>` |
 | `ValidatedEntryType` | Enum of validated entry types | `File`, `Directory`, `Symlink(SafeSymlink)`, `Hardlink { target: HardlinkTarget }` |
-| `EntryValidator` | Stateful validator orchestrating all security checks per entry | Holds `QuotaTracker`, `HardlinkTracker`, `symlink_seen` flag |
+| `EntryValidator` | Stateful validator orchestrating all security checks per entry | Holds `QuotaTracker`, `symlink_seen` flag |
 | `ExtractionReport` | Result of an extraction operation | `files_extracted`, `directories_created`, `symlinks_created`, `bytes_written`, `duration`, `files_skipped`, `warnings` |
 | `CreationReport` | Result of an archive creation | `files_added`, `bytes_written`, `duration` |
 | `ArchiveManifest` | Listing of archive contents | `total_entries()`, `total_size()`, `format()`, `entries()` (fields private) |

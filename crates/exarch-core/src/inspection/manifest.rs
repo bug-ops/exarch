@@ -575,7 +575,9 @@ closed_enum! {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LinkTarget {
-    /// Target as stored in the archive, within the host's name limits
+    /// Target as stored in the archive. It is within the host's name limits,
+    /// except a TAR hardlink target that the listing's selection maps within
+    /// them, leaves out or refuses, which is kept for that judgement
     Recorded(PathBuf),
 
     /// The archive stores no target

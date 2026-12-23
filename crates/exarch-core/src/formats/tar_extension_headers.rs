@@ -19,7 +19,6 @@
 mod sparse;
 mod window;
 
-pub(crate) use sparse::Segment;
 pub(crate) use sparse::SparseMap;
 
 use window::WindowWalk;

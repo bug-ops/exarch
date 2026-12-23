@@ -21,6 +21,7 @@ use crate::formats::sevenz::wire;
 const MAGIC_READ_LEN: usize = 512;
 
 const TAR_BLOCK_LEN: usize = 512;
+const ZSTD_MAGIC: &[u8; 4] = b"\x28\xb5\x2f\xfd";
 const USTAR_MAGIC_OFFSET: usize = 257;
 const TAR_CKSUM_FIELD: std::ops::Range<usize> = 148..156;
 
@@ -32,7 +33,7 @@ const TAR_CKSUM_FIELD: std::ops::Range<usize> = 148..156;
 /// (`PK\x05\x06` — valid empty ZIP), and split-archive marker (`PK\x07\x08`).
 const MAGIC_SIGNATURES: &[(usize, &[u8], ArchiveType)] = &[
     (0, b"\x1f\x8b", ArchiveType::TarGz),
-    (0, b"\x28\xb5\x2f\xfd", ArchiveType::TarZst),
+    (0, ZSTD_MAGIC, ArchiveType::TarZst),
     (0, b"\x42\x5a\x68", ArchiveType::TarBz2),
     (0, b"\x50\x4b\x03\x04", ArchiveType::Zip),
     (0, b"\x50\x4b\x05\x06", ArchiveType::Zip),
@@ -367,7 +368,11 @@ impl ArchiveType {
 ///
 /// **Phase 2 — magic bytes:** when extension detection fails (unrecognised or
 /// missing extension), the function reads up to the first 512 bytes of the file
-/// and matches against known magic-byte signatures. A file that does not exist
+/// and matches against known magic-byte signatures. A zstd stream may start
+/// with skippable frames, as `pzstd` writes it: they are stepped over within
+/// those bytes, and the stream is zstd only when a zstd frame follows, because
+/// LZ4 uses the same frame numbers. Magic bytes never report such a file as
+/// plain TAR. A file that does not exist
 /// is then [`ArchiveError::SourceNotFound`]; one that cannot be read is
 /// [`ArchiveError::UnknownFormat`]. A path that is not a regular file (a
 /// directory, a named pipe, a device) is refused without being read, with
@@ -567,6 +572,29 @@ fn is_bzip2_stream_start(header: &[u8]) -> bool {
             .is_some_and(|marker| marker == BLOCK_MAGIC || marker == END_MAGIC)
 }
 
+/// Whether `header` opens with the magic of a skippable frame, `0x184D2A50` to
+/// `0x184D2A5F`.
+fn opens_with_skippable_frame(header: &[u8]) -> bool {
+    matches!(header, [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..])
+}
+
+/// Whether the first frame of `header` that is not a skippable one (the magic,
+/// then a little-endian length) is a zstd frame.
+fn is_zstd_after_skippable_frames(header: &[u8]) -> bool {
+    let mut rest = header;
+    while let Some((&[0x50..=0x5f, 0x2a, 0x4d, 0x18, a, b, c, d], body)) = rest.split_first_chunk()
+    {
+        let Some(next) = usize::try_from(u32::from_le_bytes([a, b, c, d]))
+            .ok()
+            .and_then(|len| body.get(len..))
+        else {
+            return false;
+        };
+        rest = next;
+    }
+    rest.starts_with(ZSTD_MAGIC)
+}
+
 /// Matches `header` against [`MAGIC_SIGNATURES`]; the first entry in table
 /// order wins, so an offset-0 magic beats the `ustar` signature at 257.
 ///
@@ -575,8 +603,15 @@ fn is_bzip2_stream_start(header: &[u8]) -> bool {
 /// can start with `BZh`. Input valid under both readings, and every other
 /// magic, keeps the offset-0 view.
 ///
+/// A header that opens with a skippable frame is settled by the frames alone,
+/// whatever stands at offset 257: [`ArchiveType::TarZst`] when a zstd frame
+/// follows within the header, otherwise no type.
+///
 /// The one signature table behind path, seekable and streaming detection.
 pub(crate) fn match_signature(header: &[u8]) -> Option<ArchiveType> {
+    if opens_with_skippable_frame(header) {
+        return is_zstd_after_skippable_frames(header).then_some(ArchiveType::TarZst);
+    }
     let table_match = MAGIC_SIGNATURES
         .iter()
         .find(|&&(offset, sig, _)| {
@@ -1080,6 +1115,58 @@ mod tests {
         let mut block = sealed_block(b"\x1f\x8bfoo");
         block[USTAR_MAGIC_OFFSET..USTAR_MAGIC_OFFSET + 5].fill(0);
         assert_eq!(match_signature(&block), Some(ArchiveType::TarGz));
+    }
+
+    fn skippable(magic: u32, declared: u32, body: &[u8]) -> Vec<u8> {
+        [&magic.to_le_bytes()[..], &declared.to_le_bytes(), body].concat()
+    }
+
+    #[test]
+    fn skippable_frames_before_a_zstd_frame_are_stepped_over() {
+        let pzstd = skippable(0x184D_2A50, 4, &[7; 4]);
+        let other = skippable(0x184D_2A5F, 0, &[]);
+        for prefix in [
+            pzstd.clone(),
+            [pzstd.clone(), other.clone()].concat(),
+            [other, pzstd].concat(),
+        ] {
+            let header = [prefix, ZSTD_MAGIC.to_vec()].concat();
+            assert_eq!(
+                match_signature(&header),
+                Some(ArchiveType::TarZst),
+                "{header:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_skippable_frame_alone_names_no_format() {
+        let lz4 = b"\x04\x22\x4d\x18";
+        let frame = skippable(0x184D_2A50, 4, &[7; 4]);
+        let cases = [
+            [&frame[..], lz4].concat(),
+            frame.clone(),
+            [&frame[..], &ZSTD_MAGIC[..3]].concat(),
+            frame[..7].to_vec(),
+            [skippable(0x184D_2A50, 9, &[7; 4]), ZSTD_MAGIC.to_vec()].concat(),
+            [skippable(0x184D_2A50, u32::MAX, &[]), ZSTD_MAGIC.to_vec()].concat(),
+            [skippable(0x184D_2A60, 0, &[]), ZSTD_MAGIC.to_vec()].concat(),
+        ];
+        for header in cases {
+            assert_eq!(match_signature(&header), None, "{header:02x?}");
+        }
+    }
+
+    #[test]
+    fn a_header_that_opens_with_a_skippable_frame_is_never_plain_tar() {
+        let unfinished = skippable(0x184D_2A50, 0x1000, &[]);
+        assert_eq!(match_signature(&sealed_block(&unfinished)), None);
+
+        let finished = [skippable(0x184D_2A50, 4, &[7; 4]), ZSTD_MAGIC.to_vec()].concat();
+        assert_eq!(
+            match_signature(&sealed_block(&finished)),
+            Some(ArchiveType::TarZst)
+        );
     }
 
     #[test]

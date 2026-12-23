@@ -188,3 +188,15 @@ graph TD
 **Dependencies**: T011
 **Files**: repository settings
 **Complexity**: low
+
+### T013: Scheduled seed sweep and script lint
+
+**Context**: #1530 items 1 and 4.
+**Spec reference**: [[spec#FR-015]], [[spec#FR-016]]
+**Acceptance criteria**:
+- [x] `schedule` trigger with 20 seeds, each printed, in `formal.yml`
+- [x] `ruff` and `mypy` pass on `trace-check.py` and `.github/scripts/`, in a `script-lint` job
+- [ ] The first scheduled run fits the job timeout
+**Dependencies**: T011
+**Files**: `.github/workflows/formal.yml`, `formal/scripts/trace-check.py`
+**Complexity**: low

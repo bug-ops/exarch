@@ -138,6 +138,32 @@ fn an_unread_sparse_entry_is_skipped_without_entering_the_window() {
 }
 
 #[test]
+fn bytes_owed_to_tar_are_never_read_as_entry_data() {
+    let data = sparse_then_regular(&[7u8; 100]);
+    let (reader, budget, mut direct) =
+        shared_budgeted_reader(Cursor::new(data), crate::non_zero!(4096), TapSource::Opaque);
+    let mut archive = tar::Archive::new(reader);
+    let mut entries = budgeted_tar_entries(&mut archive, budget.clone()).unwrap();
+    let mut sparse = entries
+        .next_entry()
+        .unwrap()
+        .unwrap()
+        .check(4096, EXPAND)
+        .unwrap();
+    direct.read_exact(&mut [0u8; 40]).unwrap();
+    assert_eq!(budget.owed(), 40);
+
+    let refused = sparse.read(&mut [0u8; 8]).unwrap_err();
+
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(budget.owed(), 40, "no filler was handed out");
+    drop(sparse);
+    let next = entries.next_entry().unwrap().unwrap().check(4096, EXPAND);
+    assert_eq!(next.unwrap().path().unwrap().to_str(), Some("after.txt"));
+    assert_eq!(budget.owed(), 0);
+}
+
+#[test]
 fn an_exemption_smaller_than_tars_skip_chunk_does_not_swallow_the_next_header() {
     let data = sparse_then_regular(&[7u8; 20]);
     let (reader, budget) = budgeted_reader(Cursor::new(data), 2048);

@@ -107,6 +107,28 @@ jobs:
             exit 1
           fi
 
+  # Cargo exempts locked versions from the publish-age cooldown, so check the
+  # versions a pull request adds to the lockfiles (#1521).
+  lockfile-cooldown:
+    name: Lockfile Cooldown
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    steps:
+      # Depth 2 keeps both parents of the merge commit that is checked out.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Test the cooldown check
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+
+      - name: Check the publish age of new lockfile versions
+        run: python3 .github/scripts/check-lockfile-cooldown.py
+
   # Quick checks first - fail fast
   format:
     name: Format Check
@@ -1025,7 +1047,7 @@ jobs:
   # All checks passed
   ci-success:
     name: CI Success
-    needs: [pin-check, format, clippy, documentation, security, test, test-release, test-python, test-node, test-node-runtimes, msrv, msrv-statements, wasm, bench-build, fuzz-build, skills]
+    needs: [pin-check, lockfile-cooldown, format, clippy, documentation, security, test, test-release, test-python, test-node, test-node-runtimes, msrv, msrv-statements, wasm, bench-build, fuzz-build, skills]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -1034,6 +1056,7 @@ jobs:
           # Required jobs that must pass
           REQUIRED_JOBS=(
             "${{ needs.pin-check.result }}"
+            "${{ needs.lockfile-cooldown.result }}"
             "${{ needs.format.result }}"
             "${{ needs.clippy.result }}"
             "${{ needs.documentation.result }}"

@@ -47,8 +47,10 @@ use crate::security::quota::EntryCount;
 use crate::security::validator::Gated;
 use crate::security::validator::LinkTargetSource;
 use crate::security::validator::ValidatorCore;
+use crate::selection::Collisions;
 use crate::selection::EntryShape;
 use crate::selection::OpenedKind;
+use crate::selection::ambiguous_target;
 use crate::types::SafePath;
 use crate::types::SafeSymlink;
 use crate::types::safe_path::ParentCheck;
@@ -63,8 +65,12 @@ use super::dir_walker::DirWalker;
 use super::file_identity::FileIdentity;
 use super::file_identity::IdentityCheck;
 use super::output_root::OutputRoot;
+use super::pinned_dir::Leaf;
 use super::pinned_dir::PinnedRoot;
 use super::pinned_dir::TempFileGuard;
+use super::pinned_dir::VettedDir;
+use super::run_record::LinkSource;
+use super::run_record::Trail;
 use super::source_fault::ReadFaults;
 use super::tar::sparse_expand::SparseExpand;
 use super::tar::sparse_expand::WRITES_SPARSE;
@@ -371,8 +377,12 @@ impl<'a> HostTarget<'a> {
         output: impl Into<OutputRoot<'o>>,
         config: &'a SecurityConfig,
     ) -> Result<Self> {
+        let root = PinnedRoot::open_output(output.into())?;
+        if Collisions::of(config.allowed.hardlinks, &config.selection) == Collisions::Tracked {
+            root.created().track_collisions();
+        }
         Ok(Self {
-            root: PinnedRoot::open_output(output.into())?,
+            root,
             dirs: DirWalker::new(config),
             copy_buffer: CopyBuffer::new(),
             core: ValidatorCore::new(config),
@@ -603,26 +613,14 @@ impl ExtractTarget for HostTarget<'_> {
         tally: &mut Tally<'_>,
     ) -> Result<()> {
         let target = self.core.settle_target(link.as_path(), target)?;
+        let (opened_target, trail) = self.open_checked_target(link.as_path(), target)?;
         let OpenedTarget {
             file: target_file,
             len: target_size,
             mode: target_mode,
             landing: target_landing,
-            kind,
-        } = self.open_hardlink_target(link.as_path(), target)?;
-        self.core.require_written_target(
-            link.as_path(),
-            target.as_path(),
-            &target_landing,
-            kind,
-            || {
-                FileIdentity::of_file(&target_file)
-                    .key()
-                    .is_some_and(|key| self.root.created().created_with(key))
-            },
-            |spelling| self.names_same_file(spelling, &target_file),
-        )?;
-        require_regular(kind, target.as_path())?;
+            kind: _,
+        } = opened_target;
         let ctx = host_context(&self.core, &self.root);
         let link = link.vet_in(
             self.root.dest(),
@@ -660,6 +658,13 @@ impl ExtractTarget for HostTarget<'_> {
                 )?;
                 return match action {
                     OccupantAction::Skip => {
+                        self.mark_collision_under(
+                            &link_dir,
+                            link_leaf,
+                            link.as_path(),
+                            (&target_file, &target_landing),
+                            &trail,
+                        )?;
                         common::record_duplicate_skip(tally.report, link.as_path())
                     }
                     OccupantAction::Replace(permit) => {
@@ -751,6 +756,78 @@ impl HostTarget<'_> {
         Ok(())
     }
 
+    /// Opens the target of the hardlink at `link` once it is known to hold one
+    /// entry's content, and records that the link copies it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the target.
+    fn open_checked_target<'t>(
+        &self,
+        link: &Path,
+        target: &'t HardlinkTarget,
+    ) -> Result<(OpenedTarget<'t>, Trail)> {
+        let record = self.root.created();
+        let (opened, trail) = record.walk(|| self.open_hardlink_target(link, target));
+        let opened = opened?;
+        self.core.require_written_target(
+            link,
+            target.as_path(),
+            &opened.landing,
+            opened.kind,
+            || {
+                FileIdentity::of_file(&opened.file)
+                    .key()
+                    .is_some_and(|key| record.created_with(key))
+            },
+            |spelling| self.names_same_file(spelling, &opened.file),
+        )?;
+        if opened.kind == OpenedKind::Regular
+            && (trail.crossed_collision() || record.is_collided(&opened.file, &opened.landing))
+        {
+            return Err(ambiguous_target(link, target.as_path()));
+        }
+        require_regular(opened.kind, target.as_path())?;
+        if record.tracks_collisions() {
+            let source = LinkSource {
+                link: link.to_path_buf(),
+                target: target.as_path().to_path_buf(),
+            };
+            record.note_source(&opened.file, &opened.landing, &trail, &source);
+        }
+        Ok((opened, trail))
+    }
+
+    /// Marks the entry a hardlink at `link` is skipped over, unless it is the
+    /// hardlink's own target: that repeats the content it finds. Any other
+    /// entry there collides with the hardlink.
+    ///
+    /// # Errors
+    ///
+    /// Fails when an earlier hardlink already copied from that entry, which is
+    /// ambiguous now.
+    fn mark_collision_under(
+        &self,
+        dir: &VettedDir,
+        leaf: Leaf<'_>,
+        link: &Path,
+        own_target: (&File, &Path),
+        trail: &Trail,
+    ) -> Result<()> {
+        let record = self.root.created();
+        if !record.tracks_collisions() || trail.passes(dir, leaf, link, own_target)? {
+            return Ok(());
+        }
+        // What the run did not make is no entry, even where a target passed it.
+        if !common::mark_skipped_over(&self.root, dir, leaf, link)? {
+            return Ok(());
+        }
+        match record.source_of(dir, leaf, link)? {
+            Some(source) => Err(ambiguous_target(&source.link, &source.target)),
+            None => Ok(()),
+        }
+    }
+
     /// Whether `spelling`, a landing the run wrote, names the file `opened`.
     /// Anything that cannot be opened or identified is not.
     fn names_same_file(&self, spelling: &Path, opened: &File) -> bool {
@@ -815,13 +892,15 @@ impl HostTarget<'_> {
         // symlink: resolved, checked for containment in `dest` and walked
         // again with every symlink refused, which also names the location the
         // file really is at.
-        if self.has_symlink_parent(target) {
-            return self.open_through_symlink(link, target);
-        }
-        let (dir, leaf) = self
-            .dirs
-            .open_parent(&self.root, target.as_path())
-            .map_err(|err| absence_as(err, missing))?;
+        // Success proves that no parent is a symlink, so only a failure pays
+        // for the probe of every parent.
+        let (dir, leaf) = match self.dirs.open_resolved_parent(&self.root, target.as_path()) {
+            Ok(opened) => opened,
+            Err(_) if self.has_symlink_parent(target) => {
+                return self.open_through_symlink(link, target);
+            }
+            Err(err) => return Err(absence_as(err, missing)),
+        };
         match dir.open_read(leaf) {
             Ok(file) => Ok((file, Cow::Borrowed(target.as_path()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(missing()),
@@ -852,11 +931,6 @@ impl HostTarget<'_> {
         target: &HardlinkTarget,
     ) -> Result<(File, Cow<'t, Path>)> {
         let missing = || hardlink_target_missing(target.as_path());
-        // The path-based `exists` only picks the error: a dangling link is a
-        // missing target, not an escape.
-        if !target.probe_under(self.root.dest()).exists() {
-            return Err(missing());
-        }
         let escape = || ArchiveError::HardlinkEscape {
             path: link.to_path_buf(),
         };
@@ -869,6 +943,13 @@ impl HostTarget<'_> {
         let inside = resolved
             .strip_prefix(dest.as_path())
             .map_err(|_| escape())?;
+        // A link to the destination itself names a directory.
+        if inside.is_empty() {
+            return Err(Malformation::HardlinkTargetDirectory {
+                target: target.as_path().to_path_buf(),
+            }
+            .into());
+        }
         let (dir, leaf) = self
             .dirs
             .open_resolved_parent(&self.root, inside)
@@ -932,6 +1013,22 @@ mod tests {
         SecurityConfig::default()
             .with_allow_symlinks(true)
             .with_allow_hardlinks(true)
+    }
+
+    #[test]
+    fn marks_are_kept_only_under_a_rewriting_selection_with_hardlinks() {
+        let strip = crate::StripComponents::new(crate::non_zero!(1), crate::non_zero!(32)).unwrap();
+        let rewriting = crate::EntrySelection::default().with_strip(Some(strip));
+        let temp = tempfile::tempdir().unwrap();
+
+        for (config, kept) in [
+            (config(), false),
+            (config().with_selection(rewriting.clone()), true),
+            (SecurityConfig::default().with_selection(rewriting), false),
+        ] {
+            let target = HostTarget::create(temp.path(), &config).unwrap();
+            assert_eq!(target.root.created().tracks_collisions(), kept);
+        }
     }
 
     /// A target on a destination whose path is then given to another

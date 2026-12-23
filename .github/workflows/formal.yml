@@ -3,13 +3,17 @@ name: Formal
 # Differential test of exarch-core against the Lean model in formal/ (spec 032).
 # Also gates the formal statements (formal/trace.yaml): strict as soon as formal/events/ holds a
 # statements_approved event (a missing or stale approval fails), pre-approval mode before that.
-# Not a required check.
+# Pull requests run one fixed seed, pushes one drawn from the run id, and the nightly
+# schedule sweeps 20 seeds (#1530). Not a required check.
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main, develop]
+  schedule:
+    # ASSUMPTION: nightly; #1530 asks for a schedule without naming a frequency.
+    - cron: '23 2 * * *'
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,11 +27,45 @@ env:
 permissions:
   contents: read
 
+# The event name keeps a push to main from cancelling the scheduled sweep.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  script-lint:
+    name: Script lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.13.7
+
+      # ruff and mypy at the versions crates/exarch-python/uv.lock pins.
+      - name: Install ruff and mypy
+        working-directory: crates/exarch-python
+        run: |
+          uv export --locked --no-emit-project --only-group dev -o "$RUNNER_TEMP/python-dev-requirements.txt"
+          uv pip install --system --require-hashes --no-build -r "$RUNNER_TEMP/python-dev-requirements.txt"
+
+      # trace-check.py is vendored with local patches; a re-vendored copy without them fails here.
+      - name: Lint with ruff
+        run: ruff check formal/scripts/trace-check.py .github/scripts
+
+      - name: Type check with mypy
+        run: mypy formal/scripts/trace-check.py .github/scripts/*.py
+
   oracle:
     name: Lean oracle
     runs-on: ubuntu-latest
@@ -115,8 +153,27 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run the differential test
-        run: cargo test -p exarch-core --test oracle_diff -- --ignored --nocapture
         env:
           FORMAL_ORACLE: ${{ github.workspace }}/formal/.lake/build/bin/oracle
           PROPTEST_CASES: "1024"
-          PROPTEST_RNG_SEED: ${{ github.event_name == 'pull_request' && '20261221' || format('{0}', github.run_id) }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) seeds=(20261221) ;;
+            schedule)
+              seeds=()
+              for i in {0..19}; do seeds+=($((GITHUB_RUN_ID * 100 + i))); done
+              ;;
+            *) seeds=("$GITHUB_RUN_ID") ;;
+          esac
+          cargo test -p exarch-core --test oracle_diff --no-run
+          failed=()
+          for seed in "${seeds[@]}"; do
+            echo "::group::seed $seed"
+            PROPTEST_RNG_SEED=$seed cargo test -p exarch-core --test oracle_diff -- --ignored --nocapture || failed+=("$seed")
+            echo "::endgroup::"
+          done
+          if ((${#failed[@]})); then
+            echo "::error::oracle differential test failed for seeds: ${failed[*]}"
+            exit 1
+          fi

@@ -100,12 +100,14 @@ use crate::security::Uncompressed;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::MAX_SYMLINK_TARGET_BYTES;
 use crate::security::fs_view::PathModel;
+use crate::security::fs_view::check_link_target_length;
 use crate::security::fs_view::name_too_long;
 use crate::security::hardlink::require_hardlinks_allowed;
 use crate::security::quota::QuotaTracker;
 use crate::security::validator::EntryPath;
 use crate::security::validator::NodeKind;
 use crate::security::validator::require_non_empty_name;
+use crate::selection::TargetMapping;
 use crate::types::safe_path::has_null_bytes;
 use crate::types::safe_symlink::require_symlinks_allowed;
 
@@ -234,19 +236,19 @@ pub(crate) struct ListPass<'a, 'c> {
     mode: PassMode<'a, 'c>,
     progress: Progress<'a>,
     credentials: Credentials,
-    skipped_encrypted: SkippedEncrypted,
+    purpose: PassPurpose,
 }
 
-/// What a ZIP listing does with a supplied password for an encrypted entry the
-/// selection does not certainly extract.
+/// Why a listing runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum SkippedEncrypted {
-    /// Opens it with the password, so a wrong password is reported.
+pub(crate) enum PassPurpose {
+    /// A listing or a verification of its own.
     #[default]
-    CheckPassword,
-    /// Lists it from its header with the payload unread, as the extraction the
-    /// listing precedes will skip it.
-    LeaveUnread,
+    Listing,
+    /// The listing that precedes an extraction. It lists an encrypted entry the
+    /// selection does not certainly extract from its header, the payload
+    /// unread, and reports a failure as extraction would.
+    Extraction,
 }
 
 impl<'a, 'c> ListPass<'a, 'c> {
@@ -263,7 +265,7 @@ impl<'a, 'c> ListPass<'a, 'c> {
             mode: PassMode::Strict(targets),
             progress: Progress::noop(),
             credentials: Credentials::NONE,
-            skipped_encrypted: SkippedEncrypted::CheckPassword,
+            purpose: PassPurpose::Listing,
         }
     }
 
@@ -273,7 +275,7 @@ impl<'a, 'c> ListPass<'a, 'c> {
             mode: PassMode::VerifyPreflight(pass),
             progress: Progress::noop(),
             credentials: Credentials::NONE,
-            skipped_encrypted: SkippedEncrypted::CheckPassword,
+            purpose: PassPurpose::Listing,
         }
     }
 
@@ -284,10 +286,9 @@ impl<'a, 'c> ListPass<'a, 'c> {
         self
     }
 
-    /// Leaves the payload of an encrypted entry the selection skips unread,
-    /// whatever the password.
-    pub(crate) const fn leaving_skipped_encrypted_unread(mut self) -> Self {
-        self.skipped_encrypted = SkippedEncrypted::LeaveUnread;
+    /// Makes this the listing that precedes an extraction.
+    pub(crate) const fn before_extraction(mut self) -> Self {
+        self.purpose = PassPurpose::Extraction;
         self
     }
 
@@ -357,17 +358,40 @@ fn reserve_entry(
 /// Settles what only a whole strict listing decides: an include pattern that
 /// matched no entry. The pre-flight leaves that to `verify`, which reports it.
 fn finish_listing(
-    manifest: ArchiveManifest,
+    manifest: &ArchiveManifest,
     config: &SecurityConfig,
     mode: ListMode,
-) -> Result<ArchiveManifest> {
+) -> Result<()> {
     if mode == ListMode::Strict {
         manifest.selection().require_includes_matched(
             manifest.entries().iter().map(|entry| entry.path.as_path()),
         )?;
-        refuse_looked_up_long_components(&manifest, config)?;
+        refuse_looked_up_long_components(manifest, config)?;
     }
-    Ok(manifest)
+    Ok(())
+}
+
+/// Runs the `scan` of a TAR or ZIP listing, then [`finish_listing`].
+///
+/// The listing before an extraction stops at the first entry it cannot list,
+/// which can come after an entry extraction refuses. Its failure is then
+/// reported as that first refusal among the entries scanned so far, if any.
+fn scan_listing<'a, 'c>(
+    format: ArchiveType,
+    config: &SecurityConfig,
+    listing: &mut ListPass<'a, 'c>,
+    scan: impl FnOnce(&mut ArchiveManifest, &mut ListPass<'a, 'c>) -> Result<()>,
+) -> Result<ArchiveManifest> {
+    let mut manifest = ArchiveManifest::with_selection(format, config.selection.clone());
+    let scanned = scan(&mut manifest, listing)
+        .and_then(|()| finish_listing(&manifest, config, listing.mode()));
+    match scanned {
+        Ok(()) => Ok(manifest),
+        Err(error) if listing.purpose == PassPurpose::Extraction && !error.is_cancelled() => {
+            Err(manifest.first_pass_refusal(config).unwrap_or(error))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Refuses a symlink whose target has a component past the host's name limit
@@ -521,7 +545,7 @@ pub(crate) fn list_tar_stream<R: Read>(
 /// wraps — passed explicitly (rather than re-derived) so the reader and the
 /// budget used to arm/disarm around it can never be a mismatched pair.
 fn list_tar_entries<R: std::io::Read>(
-    mut archive: tar::Archive<crate::formats::tar_metadata_limit::BudgetedReader<R>>,
+    archive: tar::Archive<crate::formats::tar_metadata_limit::BudgetedReader<R>>,
     budget: TarReadBudget,
     source: &TapSource,
     format: ArchiveType,
@@ -529,9 +553,24 @@ fn list_tar_entries<R: std::io::Read>(
     listing: &mut ListPass<'_, '_>,
     trailer: TarTrailer,
 ) -> Result<ArchiveManifest> {
+    scan_listing(format, config, listing, |manifest, listing| {
+        scan_tar_entries(archive, budget, source, config, listing, manifest, trailer)
+    })
+}
+
+/// The scan behind [`list_tar_entries`], filling `manifest` entry by entry.
+fn scan_tar_entries<R: std::io::Read>(
+    mut archive: tar::Archive<crate::formats::tar_metadata_limit::BudgetedReader<R>>,
+    budget: TarReadBudget,
+    source: &TapSource,
+    config: &SecurityConfig,
+    listing: &mut ListPass<'_, '_>,
+    manifest: &mut ArchiveManifest,
+    trailer: TarTrailer,
+) -> Result<()> {
     let list_mode = listing.mode();
-    let mut manifest = ArchiveManifest::with_selection(format, config.selection.clone());
     let mut quota = QuotaTracker::new();
+    let mut over_long = OverLongTargets::of(config);
     let skip_limits = SkipLimits::of(config);
 
     let mut entries = budgeted_tar_entries(&mut archive, budget).map_err(|e| {
@@ -601,16 +640,17 @@ fn list_tar_entries<R: std::io::Read>(
 
             // Extraction reads the linkname before it judges the name; only a
             // link without one is judged before the name check.
-            let (link, raw_target) = tar_link_entry(entry, list_mode)?;
+            let tar_link = tar_link_entry(entry, list_mode)?;
+            let link = tar_link.entry();
             let path = reject_traversal(path, config, link)?;
 
             require_non_empty_name(&path)?;
             let tar_type = effective_entry_type(entry)?;
             let kind = NodeKind::directory_if(tar_type == tar::EntryType::Directory);
-            if !admit_path(&path, kind, link, is_file, config, &mut manifest, listing)? {
+            if !admit_path(&path, kind, link, is_file, config, manifest, listing)? {
                 return Ok(());
             }
-            let target = tar_link_target(link, raw_target, &path, config, list_mode)?;
+            let target = tar_link_target(tar_link, &path, config, list_mode, &mut over_long)?;
 
             let entry_type = convert_tar_entry_type(tar_type)?;
             let mode = crate::formats::tar::tar_permission_bits(entry.header());
@@ -653,7 +693,7 @@ fn list_tar_entries<R: std::io::Read>(
         (None, ListMode::VerifyPreflight) => {}
     }
 
-    finish_listing(manifest, config, list_mode)
+    Ok(())
 }
 
 fn tar_link_kind(entry_type: tar::EntryType) -> Option<LinkKind> {
@@ -661,6 +701,26 @@ fn tar_link_kind(entry_type: tar::EntryType) -> Option<LinkKind> {
         tar::EntryType::Symlink => Some(LinkKind::Symlink),
         tar::EntryType::Link => Some(LinkKind::Hardlink),
         _ => None,
+    }
+}
+
+/// The linkname side of a TAR entry.
+enum TarLink {
+    NotALink,
+    WithTarget(LinkKind, PathBuf),
+    /// A link without a linkname.
+    WithoutTarget(LinkKind),
+}
+
+impl TarLink {
+    /// How the entry relates to links, for the checks before its name is
+    /// judged.
+    const fn entry(&self) -> LinkEntry {
+        match self {
+            Self::NotALink => LinkEntry::NotALink,
+            Self::WithTarget(kind, _) => LinkEntry::WithTarget(*kind),
+            Self::WithoutTarget(kind) => LinkEntry::WithoutTarget(*kind),
+        }
     }
 }
 
@@ -672,49 +732,90 @@ fn tar_link_kind(entry_type: tar::EntryType) -> Option<LinkKind> {
 /// A link without a linkname fails a strict listing, as extraction refuses it
 /// before anything else; the verify pre-flight keeps it, so `verify_entry`
 /// reports it.
-fn tar_link_entry<R: Read>(
-    entry: &tar::Entry<'_, R>,
-    list_mode: ListMode,
-) -> Result<(LinkEntry, Option<PathBuf>)> {
+fn tar_link_entry<R: Read>(entry: &tar::Entry<'_, R>, list_mode: ListMode) -> Result<TarLink> {
     let Some(kind) = tar_link_kind(entry.header().entry_type()) else {
-        return Ok((LinkEntry::NotALink, None));
+        return Ok(TarLink::NotALink);
     };
-    let target = entry
-        .link_name()
-        .map_err(|e| {
-            ArchiveError::from(Malformation::LinkTargetUnreadable {
-                detail: e.to_string().into(),
-            })
-        })?
-        .map(std::borrow::Cow::into_owned);
+    let target = entry.link_name().map_err(|e| {
+        ArchiveError::from(Malformation::LinkTargetUnreadable {
+            detail: e.to_string().into(),
+        })
+    })?;
     match target {
-        Some(_) => Ok((LinkEntry::WithTarget(kind), target)),
+        Some(target) => Ok(TarLink::WithTarget(kind, target.into_owned())),
         // `link_name()` returns `None` when neither the ustar linkname field
         // nor a PAX `linkpath` override is present, which is not an empty
         // target (see `validate_link_target`).
         None if list_mode == ListMode::Strict => {
             Err(ArchiveError::from(Malformation::LinkTargetMissing(kind)))
         }
-        None => Ok((LinkEntry::WithoutTarget(kind), None)),
+        None => Ok(TarLink::WithoutTarget(kind)),
     }
 }
 
 /// Classifies the target [`tar_link_entry`] read.
 fn tar_link_target(
-    link: LinkEntry,
-    target: Option<PathBuf>,
+    link: TarLink,
     path: &Path,
     config: &SecurityConfig,
     list_mode: ListMode,
+    over_long: &mut OverLongTargets,
 ) -> Result<LinkTarget> {
-    match (link, target) {
-        (LinkEntry::WithTarget(kind), Some(target)) => classify_link_target(
-            target,
-            kind,
-            config,
-            link_target_mode(config, path, list_mode),
-        ),
-        _ => Ok(LinkTarget::Missing),
+    let TarLink::WithTarget(kind, target) = link else {
+        return Ok(LinkTarget::Missing);
+    };
+    let mode = link_target_mode(config, path, list_mode);
+    if kind == LinkKind::Hardlink && !is_left_out(config, path) && over_long.keeps(&target, config)
+    {
+        validate_link_target(&target, kind, mode)?;
+        return Ok(LinkTarget::Recorded(target));
+    }
+    classify_link_target(target, kind, config, mode)
+}
+
+/// The bytes a TAR listing may still spend on hardlink targets over the host
+/// name limit that it keeps.
+///
+/// Extraction judges the length of a hardlink target as the selection maps it,
+/// so a target the selection shortens, leaves out or refuses must reach that
+/// judgement. All of them share one `max_tar_metadata_bytes`, so hardlinks with
+/// huge targets cannot inflate the manifest; past it such a target is refused
+/// as too long even where extraction would accept it.
+struct OverLongTargets {
+    remaining: u64,
+}
+
+impl OverLongTargets {
+    const fn of(config: &SecurityConfig) -> Self {
+        Self {
+            remaining: config.max_tar_metadata_bytes.get(),
+        }
+    }
+
+    /// Whether the listing keeps the hardlink `target`: one over the limit
+    /// that extraction does not refuse for its length. Every target over the
+    /// limit is charged before it is mapped, so the budget bounds the mapping
+    /// work as well as the bytes kept.
+    fn keeps(&mut self, target: &Path, config: &SecurityConfig) -> bool {
+        let too_long = |path: &Path| check_link_target_length(path, LinkKind::Hardlink).is_err();
+        if !too_long(target) {
+            return false;
+        }
+        let Some(remaining) = u64::try_from(target.as_os_str().len())
+            .ok()
+            .and_then(|bytes| self.remaining.checked_sub(bytes))
+        else {
+            return false;
+        };
+        self.remaining = remaining;
+        match config
+            .selection
+            .map_link_target(target, config.allowed.absolute_paths)
+        {
+            Ok(TargetMapping::Unchanged | TargetMapping::ByLanding(_)) => false,
+            Ok(TargetMapping::Mapped(mapped)) => !too_long(&mapped),
+            Ok(TargetMapping::NotExtracted) | Err(_) => true,
+        }
     }
 }
 
@@ -790,21 +891,32 @@ pub(crate) fn list_tar_reader<R: Read>(
 /// handler rather than the raw reader proves that opening already ran the
 /// admission checks (encryption, method, declared sizes) and the structural
 /// census, so listing does not repeat them.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one pass over the central directory; splitting it would obscure the order of checks"
-)]
 pub(crate) fn list_zip_reader<R: Read + Seek>(
     archive: &mut AdmittedZip<'_, R>,
     config: &SecurityConfig,
     listing: &mut ListPass<'_, '_>,
 ) -> Result<ArchiveManifest> {
+    scan_listing(ArchiveType::Zip, config, listing, |manifest, listing| {
+        scan_zip_entries(archive, config, listing, manifest)
+    })
+}
+
+/// The scan behind [`list_zip_reader`], filling `manifest` entry by entry.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pass over the central directory; splitting it would obscure the order of checks"
+)]
+fn scan_zip_entries<R: Read + Seek>(
+    archive: &mut AdmittedZip<'_, R>,
+    config: &SecurityConfig,
+    listing: &mut ListPass<'_, '_>,
+    manifest: &mut ArchiveManifest,
+) -> Result<()> {
     let list_mode = listing.mode();
-    let mut manifest = ArchiveManifest::with_selection(ArchiveType::Zip, config.selection.clone());
     let mut quota = QuotaTracker::new();
     let reported = archive.structure().findings().to_vec();
     let credentials = archive.credentials().clone();
-    let skipped_encrypted = listing.skipped_encrypted;
+    let purpose = listing.purpose;
     let archive = archive.reader_mut();
     listing.progress.set_total(archive.len());
 
@@ -823,7 +935,7 @@ pub(crate) fn list_zip_reader<R: Read + Seek>(
             let raw = archive.by_index_raw(i).map_err(|e| listed_failure(&e))?;
             raw.encrypted()
                 && (!credentials.is_supplied()
-                    || (skipped_encrypted == SkippedEncrypted::LeaveUnread
+                    || (purpose == PassPurpose::Extraction
                         && !sealed_entry_needs_decryption(&raw, config)))
         };
         let mut entry = if sealed {
@@ -870,7 +982,7 @@ pub(crate) fn list_zip_reader<R: Read + Seek>(
             LinkEntry::of(entry_type),
             is_file,
             config,
-            &mut manifest,
+            manifest,
             listing,
         )? {
             continue;
@@ -979,7 +1091,7 @@ pub(crate) fn list_zip_reader<R: Read + Seek>(
         manifest.add_entry(archive_entry)?;
     }
 
-    finish_listing(manifest, config, list_mode)
+    Ok(())
 }
 
 /// Lists entries from an already-opened 7z source reader.
@@ -1054,7 +1166,8 @@ pub(crate) fn list_sevenz_parsed<R: Read + Seek>(
             verify_sevenz_blocks(header, &mut source, pass, progress, &slots, Some(capture))?;
         }
     }
-    finish_listing(manifest, config, list_mode)
+    finish_listing(&manifest, config, list_mode)?;
+    Ok(manifest)
 }
 
 /// How a 7z listing settles the targets of its Unix symlinks, which every
@@ -1402,8 +1515,8 @@ fn manifest_entry_kind(
 }
 
 /// Checks a symlink/hardlink target parsed during listing for emptiness and
-/// NUL bytes — the same two conditions `SafeSymlink::validate` and
-/// `HardlinkTracker::validate_hardlink` reject during extraction (#424).
+/// NUL bytes — the same two conditions `SafeSymlink::validate` and the hardlink
+/// target check reject during extraction (#424).
 /// `kind` is `"symlink"` or `"hardlink"`, matching the wording used by those
 /// extraction-side checks.
 ///
@@ -1607,6 +1720,29 @@ mod tests {
             ..RawEntry::stored(filename, b"")
         };
         RawZip::new(vec![entry]).build().bytes
+    }
+
+    #[test]
+    fn every_over_long_hardlink_target_uses_the_shared_budget() {
+        let long = "x".repeat(40_000);
+        let still_long = PathBuf::from(format!("a/{long}"));
+        let shortened = PathBuf::from(format!("{long}/f"));
+        let base = SecurityConfig::default();
+        let strip =
+            crate::StripComponents::new(std::num::NonZeroU64::MIN, base.max_path_depth).unwrap();
+        let config = base.with_selection(crate::EntrySelection::default().with_strip(Some(strip)));
+        let both = still_long.as_os_str().len() + shortened.as_os_str().len();
+        let budget = |bytes: usize| OverLongTargets {
+            remaining: u64::try_from(bytes).unwrap(),
+        };
+
+        let mut enough = budget(both);
+        assert!(!enough.keeps(&still_long, &config));
+        assert!(enough.keeps(&shortened, &config));
+
+        let mut spent = budget(both - 1);
+        assert!(!spent.keeps(&still_long, &config));
+        assert!(!spent.keeps(&shortened, &config));
     }
 
     #[test]
@@ -2931,7 +3067,7 @@ mod tests {
 
     // --- Regression tests for #430 follow-up: list() must reject NUL bytes
     // and emptiness in symlink/hardlink targets, matching extract()'s
-    // SafeSymlink/HardlinkTracker checks (#424) ---
+    // SafeSymlink and hardlink target checks (#424) ---
 
     #[test]
     fn test_list_tar_symlink_target_nul_byte_rejected() {

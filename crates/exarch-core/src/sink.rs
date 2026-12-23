@@ -29,7 +29,6 @@ use crate::ArchiveError;
 use crate::DecodeReuse;
 use crate::ExistingFiles;
 use crate::ExtractionOptions;
-use crate::Malformation;
 use crate::QuotaResource;
 use crate::RepeatedPaths;
 use crate::Result;
@@ -73,7 +72,6 @@ use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
 use crate::security::fs_view::name_too_long;
 use crate::security::hardlink::HardlinkPlan;
-use crate::security::hardlink::HardlinkTracker;
 use crate::security::hardlink::hardlink_target_missing;
 use crate::security::permissions::CreateMode;
 use crate::security::permissions::SanitizedMode;
@@ -81,6 +79,8 @@ use crate::security::quota::AdmittedSize;
 use crate::security::quota::EntryCount;
 use crate::security::validator::LinkTargetSource;
 use crate::security::validator::ValidatorCore;
+use crate::selection::Claimant;
+use crate::selection::Collisions;
 use crate::selection::EntryShape;
 use crate::types::CheckedLinkTarget;
 use crate::types::SafePath;
@@ -622,6 +622,9 @@ pub(crate) struct SinkTarget<'a, S: EntrySink> {
     /// entry names over an implied parent is delivered once, whatever the
     /// entry order.
     announced: HashSet<PathBuf>,
+    /// The links and targets of the admitted hardlinks, claimed once every
+    /// entry was seen.
+    pending_links: Vec<(PathBuf, Option<PathBuf>)>,
     copy_buffer: CopyBuffer,
 }
 
@@ -634,7 +637,8 @@ impl<'a, S: EntrySink> SinkTarget<'a, S> {
             model,
             NodeBudget::from_config(config),
             CollisionRecording::Discard,
-        );
+        )
+        .tracking_collisions(Collisions::of(config.allowed.hardlinks, &config.selection));
         Self {
             sink,
             config,
@@ -644,6 +648,7 @@ impl<'a, S: EntrySink> SinkTarget<'a, S> {
             core: ValidatorCore::new(config),
             sizes: HashMap::new(),
             announced: HashSet::new(),
+            pending_links: Vec::new(),
             copy_buffer: CopyBuffer::new(),
         }
     }
@@ -662,6 +667,7 @@ impl<'a, S: EntrySink> SinkTarget<'a, S> {
         common::checked_add_bytes(tally.report.bytes_written, size.get())?;
 
         let rel = path.as_path();
+        self.tree.claim_place(rel, Claimant::Content);
         if let Some(occupant) = self.tree.occupant(rel) {
             let policy = OccupantPolicy::of(tally.options);
             match occupied_action(policy, EntryShape::File, occupant, rel)? {
@@ -906,11 +912,21 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
                     .extracted()
                     .map(|target| (target.as_path(), LinkKind::Hardlink)),
             )?;
+            self.pending_links.push((
+                validated.link.as_path().to_path_buf(),
+                validated
+                    .target
+                    .extracted()
+                    .map(|target| target.as_path().to_path_buf()),
+            ));
         }
         Ok(admission)
     }
 
     fn finish_scan(&mut self) -> Result<()> {
+        for (link, target) in std::mem::take(&mut self.pending_links) {
+            self.tree.claim_hardlink_place(&link, target.as_deref());
+        }
         self.core.finish_selection()
     }
 
@@ -986,6 +1002,7 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
         let link = symlink.link();
         let rel = link.as_path();
         let target = symlink.target_path();
+        self.tree.claim_place(rel, Claimant::Symlink(Some(target)));
         if let Some(occupant) = self.tree.occupant(rel) {
             let policy = OccupantPolicy::of(tally.options);
             let arriving = EntryShape::Link(LinkKind::Symlink);
@@ -1047,25 +1064,10 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
         counted: EntryCount,
         tally: &mut Tally<'_>,
     ) -> Result<()> {
-        let target = self.core.settle_target(link.as_path(), target)?;
+        let target = self
+            .core
+            .settle_in_tree(link.as_path(), target, &self.root, &self.tree)?;
         let config = self.config;
-        let target = &HardlinkTracker::new().validate_hardlink_in(
-            link.as_path(),
-            target.as_path(),
-            &self.root,
-            config,
-            &self.tree,
-        )?;
-
-        let full = self.root.as_path().join(target.as_path());
-        if !self.tree.exists(&full) {
-            return Err(hardlink_target_missing(target.as_path()));
-        }
-        if self.tree.resolves_to_dir(&full) {
-            return Err(ArchiveError::from(Malformation::HardlinkTargetDirectory {
-                target: target.as_path().to_path_buf(),
-            }));
-        }
         let ctx = self.core.context();
         let link = &link.vet_in(&self.root, config, &ctx, &self.tree)?;
         if let Some(occupant) = self.tree.occupant(link.as_path()) {

@@ -32,6 +32,7 @@ mod sink_support;
 
 use std::fmt::Write as _;
 use std::io::Cursor;
+use std::num::NonZeroU64;
 
 use exarch_core::ConfigSetting;
 use exarch_core::DecompressionBudget;
@@ -47,6 +48,7 @@ use exarch_core::ListOptions;
 use exarch_core::ListRequest;
 use exarch_core::SecurityConfig;
 use exarch_core::StoredTargets;
+use exarch_core::StripComponents;
 use exarch_core::SubCode;
 use exarch_core::VerificationIssue;
 use exarch_core::VerificationOptions;
@@ -96,6 +98,7 @@ enum Setup {
     LinksExcludingB,
     LinksIncludingB,
     LinksFlattened,
+    LinksStripped,
 }
 
 impl Setup {
@@ -115,6 +118,11 @@ impl Setup {
             }
             Self::LinksFlattened => {
                 config().with_selection(EntrySelection::default().with_flatten(true))
+            }
+            Self::LinksStripped => {
+                let base = config();
+                let strip = StripComponents::new(NonZeroU64::MIN, base.max_path_depth).ok();
+                base.with_selection(EntrySelection::default().with_strip(strip))
             }
         }
     }
@@ -458,6 +466,63 @@ fn case(format: Format) -> impl Strategy<Value = (Vec<Item>, Setup)> {
             Setup::LinksFlattened,
         ]),
     )
+}
+
+/// Names that land on a few places once one component is stripped, some only
+/// through a symlink and some only where the volume folds case.
+fn stripped_name() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(vec![
+        "x/a", "y/a", "y/A", "x/g", "y/l", "x/d", "x/d/f", "y/d/f", "z/h",
+    ])
+}
+
+/// An entry whose targets, taken under a strip of one component, name the
+/// places of [`stripped_name`].
+fn stripped_item() -> impl Strategy<Value = Item> {
+    let symlink_target = prop::sample::select(vec![".", "a", "g", "d", "l/a", "h"]);
+    let hardlink_target =
+        prop::sample::select(vec!["x/a", "y/a", "y/A", "x/g", "y/d/f", "y/l/a", "z/h"]);
+    prop_oneof![
+        3 => stripped_name().prop_map(|n| Item::File(n.to_owned())),
+        1 => stripped_name().prop_map(|n| Item::Dir(n.to_owned())),
+        3 => (stripped_name(), symlink_target)
+            .prop_map(|(n, t)| Item::Sym(n.to_owned(), t.to_owned())),
+        4 => (stripped_name(), hardlink_target)
+            .prop_map(|(n, t)| Item::Hard(n.to_owned(), t.to_owned())),
+    ]
+}
+
+/// Every order of `items`.
+fn permutations(items: &[Item]) -> Vec<Vec<Item>> {
+    if items.len() <= 1 {
+        return vec![items.to_vec()];
+    }
+    (0..items.len())
+        .flat_map(|first| {
+            let mut rest = items.to_vec();
+            let head = rest.remove(first);
+            permutations(&rest).into_iter().map(move |mut tail| {
+                tail.insert(0, head.clone());
+                tail
+            })
+        })
+        .collect()
+}
+
+/// Why the refusal of extraction under a strip is not one `verify` reports, or
+/// `verify` calls ambiguous what extraction accepts.
+fn stripped_disagreement(items: &[Item]) -> Option<String> {
+    let v = verdicts(Format::Tar, items, Setup::LinksStripped);
+    let agrees = match &v.extract {
+        Some(extract) => v.verify.contains(extract),
+        None => !v.detail.contains("which several entries map to"),
+    };
+    (!agrees).then(|| {
+        format!(
+            "{items:?}: verify={:?} extract={:?} ({})",
+            v.verify, v.extract, v.detail
+        )
+    })
 }
 
 fn property() -> Config {
@@ -817,6 +882,20 @@ fn verify_refuses_a_link_without_a_target_as_extraction_does() {
             assert_eq!(extract.sub_code, Some("LINK_TARGET"), "{setup:?}");
             assert!(!v.passes, "{setup:?}: {}", v.detail);
             assert_eq!(v.verify, std::slice::from_ref(extract), "{setup:?}");
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(Config { cases: 96, ..property() })]
+
+    #[test]
+    fn extraction_refusals_under_a_strip_are_among_verifys_in_every_order(
+        items in prop::collection::vec(stripped_item(), 2..=4)
+    ) {
+        for order in permutations(&items) {
+            let why = stripped_disagreement(&order);
+            prop_assert!(why.is_none(), "{}", why.unwrap_or_default());
         }
     }
 }

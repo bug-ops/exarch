@@ -61,6 +61,7 @@ use crate::formats::pinned_dir::PinnedRoot;
 use crate::formats::pinned_dir::TempFileGuard;
 use crate::formats::pinned_dir::TempLeaf;
 use crate::formats::pinned_dir::VettedDir;
+use crate::formats::run_record::Maker;
 use crate::formats::short_name;
 use crate::formats::source_fault::ReadFaults;
 use crate::formats::tar::sparse_expand::SparseExpand;
@@ -445,6 +446,7 @@ pub(crate) fn extract_file_with_permit<C: CopyStep, P: ParentCheck>(
         root,
     )?
     else {
+        mark_skipped_over(root, &parent, leaf, safe_path.as_path())?;
         return record_duplicate_skip(report, safe_path.as_path())
             .map(|()| FileOutcome::KeptExisting);
     };
@@ -454,13 +456,43 @@ pub(crate) fn extract_file_with_permit<C: CopyStep, P: ParentCheck>(
     let guard = written_at.guard(&parent, leaf);
     let bytes_written = source.copy_and_finish(output_file, faults, copy)?;
     let replaced = matches!(written_at, WrittenAt::Temp(..));
+    // Asked before the replacement gives the name a new identity.
+    let collided = replaced
+        && root
+            .created()
+            .created_here(&parent, leaf, safe_path.as_path());
     commit_output(&parent, written_at, leaf, safe_path.as_path())?;
     if replaced {
         root.created().note(&parent, leaf, safe_path.as_path());
     }
+    if collided {
+        root.created()
+            .mark_collision(&parent, leaf, safe_path.as_path())?;
+    }
     guard.persist();
 
     record_file_written(report, progress, bytes_written).map(|()| FileOutcome::Written)
+}
+
+/// Marks the occupant an entry was skipped over as a place two entries
+/// collided on, unless the record says the run did not make it. A directory
+/// never collides. Returns whether it marked.
+pub(crate) fn mark_skipped_over(
+    root: &PinnedRoot,
+    dir: &VettedDir,
+    leaf: Leaf<'_>,
+    rel: &Path,
+) -> Result<bool> {
+    let record = root.created();
+    let marked = record.tracks_collisions()
+        && dir
+            .probe(leaf)?
+            .is_some_and(|held| held != Occupant::Directory)
+        && record.maker(dir, leaf, rel) != Maker::Foreign;
+    if marked {
+        record.mark_collision(dir, leaf, rel)?;
+    }
+    Ok(marked)
 }
 
 /// Counts one written file and its bytes, and reports the bytes to `progress`
@@ -1175,6 +1207,7 @@ pub(crate) fn create_symlink<P: ParentCheck>(
 
         let (parent, leaf) = dirs.ensure_parent(root, safe_symlink.link())?;
 
+        let mut collided = false;
         if let Some(existing) = parent.probe(leaf)? {
             let link_path = safe_symlink.link().as_path();
             let action = duplicates.on_occupant(
@@ -1184,15 +1217,22 @@ pub(crate) fn create_symlink<P: ParentCheck>(
                 || root.created().maker(&parent, leaf, link_path),
                 OccupiedSite::Host(root),
             )?;
+            // Two symlinks with one target are one entry twice.
+            let unchanged = existing == Occupant::Symlink && parent.read_link(leaf)? == target_path;
             let OccupantAction::Replace(permit) = action else {
+                if !unchanged {
+                    mark_skipped_over(root, &parent, leaf, link_path)?;
+                }
                 return record_duplicate_skip(report, link_path);
             };
+            collided =
+                existing == Occupant::File && root.created().created_here(&parent, leaf, link_path);
             match existing {
                 Occupant::Symlink => {
                     // An unchanged link re-points nothing; a different target
                     // could re-point a path that an earlier link's `..`
                     // resolved through.
-                    if parent.read_link(leaf)? == target_path {
+                    if unchanged {
                         return record_duplicate_skip(report, link_path);
                     }
                     return Err(kept_refusal_at(
@@ -1219,6 +1259,10 @@ pub(crate) fn create_symlink<P: ParentCheck>(
         parent.symlink(target_path, leaf)?;
         root.created()
             .note(&parent, leaf, safe_symlink.link().as_path());
+        if collided {
+            root.created()
+                .mark_collision(&parent, leaf, safe_symlink.link().as_path())?;
+        }
 
         report.symlinks_created = report.symlinks_created.saturating_add(1);
 

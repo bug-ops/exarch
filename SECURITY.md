@@ -91,7 +91,7 @@ let permissive = SecurityConfig::permissive();
 
 1. **TOCTOU Conditions**: Time-of-check-time-of-use race conditions exist in filesystem validation. While mitigated through canonicalization, full elimination requires platform-specific `openat()` usage.
 
-2. **Symlink Resolution**: Circular symlinks are not explicitly detected but won't cause infinite loops during validation.
+2. **Symlink Resolution**: Resolution is bounded, so symlink loops cannot hang validation. A link whose target has to be resolved through a loop, or has a `..` that leaves a file or a missing name, is refused (`LINK_TARGET`); a loop that no other target runs through can be extracted as is.
 
 3. **Platform Differences**: Some security checks are platform-specific (e.g., permission validation on Unix vs Windows).
 

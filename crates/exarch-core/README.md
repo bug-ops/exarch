@@ -98,7 +98,7 @@ exarch-core provides defense-in-depth protection against common archive vulnerab
 > Default configuration blocks symlinks and hardlinks. Enable only when you trust the archive source.
 
 > [!NOTE]
-> `verify`, `list` and `extract` (every mode, and the in-memory sinks) judge links the same way, in the same order, so `verify` and `list` predict what `extract` does. A hardlink target must be a file the extraction itself wrote: a file that already exists in the destination, a directory, a link written later in the archive, or the destination root is refused, as is a target whose carrier was skipped by `ExistingFiles::Skip`. In TAR, entries with malformed PAX records or an oversized GNU sparse map, and ZIP entries with an unsupported Unicode Path extra field, are refused (`ZipHeaderField::UnicodePathVersion` for a Unicode Path version other than 1).
+> `verify`, `list` and `extract` (every mode, and the in-memory sinks) judge links the same way, in the same order, so `verify` and `list` predict what `extract` does. A hardlink target must be a file the extraction itself wrote: a file that already exists in the destination, a directory, a link written later in the archive, or the destination root is refused, as is a target whose carrier was skipped by `ExistingFiles::Skip`. A link target that climbs above the destination is an escape; one whose `..` leaves a file or a missing name cannot be resolved and is a `LINK_TARGET` security violation. When leading components are stripped, a hardlink to a place where several entries land is refused as ambiguous. In TAR, entries with malformed PAX records or an oversized GNU sparse map, and ZIP entries with an unsupported Unicode Path extra field, are refused (`ZipHeaderField::UnicodePathVersion` for a Unicode Path version other than 1).
 
 ## Encrypted Archives
 
@@ -208,7 +208,7 @@ The walk is sorted by file name and ZIP entries carry the source modification ti
 | [`list_archive`](https://docs.rs/exarch-core/latest/exarch_core/fn.list_archive.html) | List archive contents |
 | [`verify_archive`](https://docs.rs/exarch-core/latest/exarch_core/fn.verify_archive.html) | Verify archive security without extracting |
 | [`ExtractRequest`](https://docs.rs/exarch-core/latest/exarch_core/struct.ExtractRequest.html) | Extraction with options and progress |
-| [`ListRequest`](https://docs.rs/exarch-core/latest/exarch_core/struct.ListRequest.html) | Listing with `ListOptions` and progress, from a path or a reader; `for_extraction` keeps what extraction can reuse |
+| [`ListRequest`](https://docs.rs/exarch-core/latest/exarch_core/struct.ListRequest.html) | Listing with `ListOptions` and progress, from a path or a reader; `for_extraction` keeps what extraction can reuse and, when the listing fails, reports the refusal extraction would raise (set `ListOptions::with_existing_files` to the policy the extraction will use) |
 | [`VerifyRequest`](https://docs.rs/exarch-core/latest/exarch_core/struct.VerifyRequest.html) | Verification with `VerificationOptions` (e.g. decoding the payload to check integrity) and progress |
 | [`SinkExtractRequest`](https://docs.rs/exarch-core/latest/exarch_core/struct.SinkExtractRequest.html) | Extraction into an `EntrySink` |
 | [`CreateRequest`](https://docs.rs/exarch-core/latest/exarch_core/struct.CreateRequest.html) | Creation into an `OutputFile`, a writer or memory |

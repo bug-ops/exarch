@@ -145,7 +145,7 @@ cargo test --doc --workspace --all-features --exclude exarch-python --exclude ex
 # Check that every tracked file states the MSRV of Cargo.toml
 .github/scripts/check-msrv-statements.sh
 
-# Security audit
+# Security audit (also rejects the banned `ring` crate)
 cargo deny check
 ```
 
@@ -155,6 +155,13 @@ CI also runs the following, so run them when you touch the matching files:
 # Fuzz crate: formatting and lints
 cargo +nightly fmt --manifest-path fuzz/Cargo.toml -- --check
 cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+
+# CI scripts and the trace checker (after changing .github/scripts or
+# formal/scripts/trace-check.py); CI uses the ruff and mypy versions pinned in
+# crates/exarch-python/uv.lock
+python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+ruff check formal/scripts/trace-check.py .github/scripts
+mypy formal/scripts/trace-check.py .github/scripts/*.py
 
 # Binding dependency audits (after changing pnpm-lock.yaml or uv.lock)
 (cd crates/exarch-node && pnpm audit)
@@ -265,7 +272,7 @@ The digest covers `formal/Exarch/Model/` and `formal/Exarch/Spec/`. Any edit the
 python3 formal/scripts/trace-check.py --formal-dir formal hash   # print the current digest
 ```
 
-CI runs all of the above in `.github/workflows/formal.yml` (the `Formal` workflow); it is not a required check, so run it yourself for changes in these areas.
+CI runs all of the above in `.github/workflows/formal.yml` (the `Formal` workflow); it is not a required check, so run it yourself for changes in these areas. The differential test runs one fixed seed on a pull request, one seed taken from the run id on a push to `main`, and 20 seeds nightly. A failed run lists the failing seeds; reproduce one with `PROPTEST_RNG_SEED=<seed>` and `PROPTEST_CASES=1024`. The workflow's `Script lint` job runs `ruff` and `mypy` over `formal/scripts/trace-check.py` and `.github/scripts`.
 
 ### Linux Sandbox Tests
 
@@ -383,13 +390,34 @@ newer release on purpose, run the command with
 `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`; the `release` and `zip-drift`
 workflows do this deliberately.
 
+Cargo does not apply the cooldown to versions already in a lockfile, so the
+required `Lockfile Cooldown` job checks every crates.io version a pull request
+adds to `Cargo.lock` or `fuzz/Cargo.lock`, Dependabot security updates included.
+It also fails on a lockfile entry from any other registry or a git source. To
+merge a young version on purpose (for example a security fix), add an entry to
+`.github/lockfile-cooldown-exceptions.toml` in the same pull request; all three
+keys are required:
+
+```toml
+[[exception]]
+name = "tokio"
+version = "1.55.0"
+reason = "fixes RUSTSEC-0000-0000"
+```
+
+Remove the entry once the version's cooldown has passed. The script
+(`.github/scripts/check-lockfile-cooldown.py`) compares the pull request merge
+commit with its base, so it runs only in CI.
+
 A version requirement in a manifest must not be newer than the cooldown, or
 `cargo update` and `cargo semver-checks` fail for everyone. The weekly
 `floor-vs-cooldown` job in `.github/workflows/zip-drift.yml` runs
 `cargo update --dry-run` for the workspace and the fuzz crate to catch this.
 
 `cargo deny check` rejects yanked crates in `Cargo.lock` (`deny.toml`); move off
-a yanked version rather than ignoring it.
+a yanked version rather than ignoring it. It also bans `ring`, which has no
+post-quantum support: use `aws-lc-rs`, and configure a dependency that pulls
+`ring` by default to use another provider.
 
 ## Pull Request Process
 

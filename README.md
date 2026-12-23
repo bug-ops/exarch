@@ -154,7 +154,7 @@ exarch provides defense-in-depth protection against common archive vulnerabiliti
 > Enabling symlinks or hardlinks should only be done when you fully trust the archive source.
 
 > [!NOTE]
-> `verify`, `list` and `extract` judge links the same way, in the same order, so `verify` and `list` predict what `extract` does. A hardlink target must be a file the extraction itself wrote: a file that already exists in the destination, a directory, a link written later in the archive, or the destination root is refused, as is a target whose carrier was skipped by `ExistingFiles::Skip`. TAR entries with malformed PAX records or an oversized GNU sparse map, and ZIP entries with an unsupported Unicode Path extra field, are refused.
+> `verify`, `list` and `extract` judge links the same way, in the same order, so `verify` and `list` predict what `extract` does. A hardlink target must be a file the extraction itself wrote: a file that already exists in the destination, a directory, a link written later in the archive, or the destination root is refused, as is a target whose carrier was skipped by `ExistingFiles::Skip`. A link target that climbs above the destination is an escape; one whose `..` leaves a file or a missing name cannot be resolved and is a `LINK_TARGET` security violation. When leading components are stripped, a hardlink to a place where several entries land is refused as ambiguous. TAR entries with malformed PAX records or an oversized GNU sparse map, and ZIP entries with an unsupported Unicode Path extra field, are refused.
 
 ### CLI: Strict Verification
 

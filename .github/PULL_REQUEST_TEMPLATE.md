@@ -49,7 +49,7 @@
 
 **Test commands run:**
 ```bash
-cargo nextest run --workspace
+cargo nextest run --workspace --all-features --exclude exarch-python --exclude exarch-node
 ```
 
 ## Performance Impact

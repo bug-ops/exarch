@@ -9,29 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
-- Core: a link target whose `..` leaves a missing name or a file is `SecurityViolation`/`LINK_TARGET` ("cannot be resolved", HIGH) instead of `SymlinkEscape`/`HardlinkEscape`; a target that climbs above the root stays an escape (#1459).
-- Core: under `--include`/`--exclude` a hardlink target with `..` is resolved instead of refused as `PathTraversal`; for a missing or directory target `verify` now reports HIGH with `Security: OK` instead of CRITICAL with `Security: FAILED`, and the archive is still refused (#1479).
-- Python, Node, CLI: occupied paths carry `role` (`landing` or `parent`), also in `--json` (#1463).
+- Core: a link target whose `..` leaves a missing name or a file is `SecurityViolation`/`LINK_TARGET` ("cannot be resolved", HIGH) instead of `SymlinkEscape`/`HardlinkEscape`; a target that climbs above the root stays an escape (#1459, #1519).
+- Core: under `--include`/`--exclude` a hardlink target with `..` is resolved instead of refused as `PathTraversal`; a missing or directory target is HIGH, not CRITICAL, and still refused (#1479, #1519).
+- Python, Node, CLI: occupied paths carry `role` (`landing` or `parent`), also in `--json` (#1463, #1519).
 
 ### Added
 
-- Core: `Limit::bound` and `From<Option<T>> for Limit<T>` (#1475).
+- Core: `Limit::bound` and `From<Option<T>> for Limit<T>` (#1475, #1519).
 
 ### Changed
 
-- Core: every listed TAR is extracted from the file the list pass opened (#1474).
-- Core: archive creation keeps at most 64 directories open on Unix, so trees deeper than the descriptor limit work; a tree nested past the host path limit can now fail (#1462).
-- Core: the creation walk takes one stat of its root and its comments match walkdir 3 (#1477).
+- Core: every listed TAR is extracted from the file the list pass opened (#1474, #1519).
+- Core: archive creation keeps at most 64 directories open on Unix, so trees deeper than the descriptor limit work; a tree nested past the host path limit can now fail (#1462, #1519).
+- Core: the creation walk takes one stat of its root and its comments match walkdir 3 (#1477, #1519).
 
 ### Fixed
 
-- Core: an over-long link target is "file name too long" in every command, also when it is too deep; a hardlink under a selection is judged on the mapped target in `extract` (#1510).
-- Core: `list` no longer judges the whole manifest for long symlink target components that nothing can reach (#1461).
-- Core: a hardlink to a case or normalization variant of a written file or directory gets the same verdict past the run record and over an existing destination (#1501, #1511).
-- Core: the `verify` issue for a refused over-long link entry names the entry index and path length (#1513).
-- Core, CLI: a 7z whose header ends past the file is reported as truncated or split, with a join hint for `.7z.001` (#1472).
-- Tests: the verify/extract parity properties honour `PROPTEST_CASES` (#1514).
-- Docs: spec 022 FR-020, Lean run model comments and the `exarch-cli` list reference match shipped behavior (#1508, #1512, #1481).
+- Core: an over-long link target is "file name too long" in every command, also when it is too deep; a hardlink under a selection is judged on the mapped target in `extract` (#1510, #1519).
+- Core: `list` no longer judges the whole manifest for long symlink target components that nothing can reach (#1461, #1519).
+- Core: a hardlink to a case or normalization variant of a written file or directory gets the same verdict past the run record and over an existing destination (#1501, #1511, #1519).
+- Core: the `verify` issue for a refused over-long link entry names the entry index and path length (#1513, #1519).
+- Core, CLI: a 7z whose header ends past the file is reported as truncated or split, with a join hint for `.7z.001` (#1472, #1519).
+- Tests: the verify/extract parity properties honour `PROPTEST_CASES` (#1514, #1519).
+- Docs: spec 022 FR-020, Lean run model comments and the `exarch-cli` list reference match shipped behavior (#1508, #1512, #1481, #1519).
 
 ## [0.14.1] - 2026-12-21
 

@@ -14,13 +14,16 @@ use std::path::PathBuf;
 use crate::ArchiveError;
 use crate::DestinationStep;
 use crate::EntrySelection;
+use crate::ExistingFiles;
 use crate::Malformation;
+use crate::OccupiedBy;
 use crate::RepeatedPaths;
 use crate::Result;
 use crate::SecurityConfig;
 use crate::SkipKind;
 use crate::closed_enum::closed_enum;
 use crate::error::Violation;
+use crate::formats::common::check_entry_name_limits;
 use crate::formats::common::is_extension_allowed;
 use crate::formats::common::require_symlink_creation;
 use crate::formats::common::stored_target_too_long;
@@ -29,6 +32,7 @@ use crate::formats::file_identity::identity_of;
 use crate::formats::occupant::OccupiedSite;
 use crate::formats::occupant::is_run_duplicate;
 use crate::formats::occupant::refuse_unless_duplicate;
+use crate::formats::occupant::replaces_symlink;
 use crate::formats::occupant::tree_occupant_refusal;
 use crate::formats::run_record::Maker;
 use crate::inspection::manifest::ArchiveEntry;
@@ -253,7 +257,7 @@ impl<'a> Landing<'a> {
 /// How the destination volume tells two landings apart, which decides which
 /// repeated names extraction skips as duplicates.
 ///
-/// Extraction under [`ExistingFiles::Refuse`](crate::ExistingFiles::Refuse)
+/// Extraction under [`ExistingFiles::Refuse`]
 /// skips an entry that names a path an earlier file or symlink of the same run
 /// created. It recognizes that occupant by file identity where the volume has
 /// one, which is exact on a case-insensitive host: `x` then `X` is one
@@ -540,14 +544,14 @@ impl ArchiveManifest {
     /// applies.
     ///
     /// The answer models extraction under
-    /// [`ExistingFiles::Refuse`](crate::ExistingFiles::Refuse), not the library
-    /// default [`ExistingFiles::Skip`](crate::ExistingFiles::Skip), with the rule
+    /// [`ExistingFiles::Refuse`], not the library
+    /// default [`ExistingFiles::Skip`], with the rule
     /// extraction itself applies: an entry that names a path an earlier file or
     /// symlink of the archive took is [`SkipKind::Duplicate`] (a symlink only
     /// where the host creates symlinks), and a file or link over a directory
     /// the archive made is refused. A symlink entry is refused where the host
     /// cannot create symlinks. Under
-    /// [`ExistingFiles::Overwrite`](crate::ExistingFiles::Overwrite) extraction
+    /// [`ExistingFiles::Overwrite`] extraction
     /// replaces the earlier file instead.
     pub fn dispositions<'a>(
         &'a self,
@@ -669,19 +673,26 @@ impl ArchiveManifest {
             .into_iter()
     }
 
-    /// The first refusal extraction raises at an entry's own position (name,
-    /// selection, policy, link target, landing), whatever the existing-files
-    /// mode; `None` when no entry is refused that way.
+    /// The first refusal a TAR or ZIP extraction raises at an entry's own
+    /// position (name, selection, policy, link target, landing) under the
+    /// `existing` files policy; `None` when no entry is refused that way.
     ///
     /// The entries may be a prefix of the archive, so a listing that stopped
-    /// early can still say what extraction would refuse first. The answer is
-    /// `None` from the first entry that lands on an occupant of this archive
-    /// (a directory over a directory excepted), since the existing-files mode
-    /// decides what happens there, and from an unread symlink target, which
-    /// extraction must read first. Refusals of the second hardlink pass and
-    /// quota refusals are never returned. The destination's own content is
-    /// unknown, and nothing is read or written.
-    pub(crate) fn first_pass_refusal(&self, config: &SecurityConfig) -> Option<ArchiveError> {
+    /// early can still say what extraction would refuse first; `unlisted` is
+    /// the entry it stopped inside, judged after them by what extraction checks
+    /// before quota and link target. The answer is `None` from the first entry
+    /// whose effect on an earlier one is unknown (a replacement, under
+    /// [`ExistingFiles::Overwrite`] or with `existing` unknown), and from a
+    /// symlink whose target the listing did not read, which extraction must
+    /// read first. Refusals of the second hardlink pass and quota refusals are
+    /// never returned. The destination's own content is unknown, and nothing
+    /// is read or written.
+    pub(crate) fn first_pass_refusal(
+        &self,
+        config: &SecurityConfig,
+        existing: Option<ExistingFiles>,
+        unlisted: Option<&UnlistedEntry>,
+    ) -> Option<ArchiveError> {
         let root = VirtualRoot::new();
         let selection = self.selection();
         let mut tree = listing_tree(&root, config, selection);
@@ -704,12 +715,19 @@ impl ArchiveManifest {
                 Ok(safe) => safe,
                 Err(error) => return Some(error),
             };
-            let merged_directory = entry.kind.shape() == EntryShape::Directory;
-            if tree
-                .occupant(safe.as_path())
-                .is_some_and(|held| !(merged_directory && held == Occupant::Directory))
-            {
-                return None;
+            if let Some(held) = tree.node_at(safe.as_path()) {
+                match repeat_over(&entry.kind, held, existing, config) {
+                    Repeat::Judged => {}
+                    Repeat::Skipped => continue,
+                    // A file the extension filter drops is never written.
+                    Repeat::KeptSymlink
+                        if matches!(entry.kind, ManifestEntryKind::File { .. })
+                            && !is_extension_allowed(safe.as_path(), config) => {}
+                    Repeat::KeptSymlink => {
+                        return Some(replaces_symlink(safe.as_path(), OccupiedBy::Archive));
+                    }
+                    Repeat::Unknown => return None,
+                }
             }
             match land(entry, &safe, config, &root, &mut tree, &mut state) {
                 Ok(_) => {}
@@ -717,7 +735,7 @@ impl ArchiveManifest {
                 Err(error) => return Some(error),
             }
         }
-        None
+        judge_unlisted(unlisted?, selection, config, &root, &tree).err()
     }
 
     /// Everything extraction would create, entries and the directories it
@@ -792,6 +810,96 @@ impl ArchiveManifest {
             });
         }
         out.into_iter()
+    }
+}
+
+/// An entry a listing stopped inside, which never reached the manifest.
+#[derive(Debug)]
+pub(crate) struct UnlistedEntry {
+    path: PathBuf,
+    shape: EntryShape,
+}
+
+impl UnlistedEntry {
+    pub(crate) const fn new(path: PathBuf, shape: EntryShape) -> Self {
+        Self { path, shape }
+    }
+}
+
+/// The name and link policy checks extraction makes on `entry` before it
+/// charges its quota or reads its target.
+fn judge_unlisted(
+    entry: &UnlistedEntry,
+    selection: &EntrySelection,
+    config: &SecurityConfig,
+    root: &VirtualRoot,
+    tree: &VirtualTree,
+) -> Result<()> {
+    let Gated::Admit(unvetted) = screen(&entry.path, entry.shape, selection, config, root, tree)?
+    else {
+        return Ok(());
+    };
+    check_entry_name_limits(
+        PathModel::Host,
+        unvetted.as_path(),
+        entry.shape == EntryShape::File,
+        config,
+    )?;
+    match entry.shape {
+        EntryShape::Link(LinkKind::Symlink) => require_symlinks_allowed(config),
+        EntryShape::Link(LinkKind::Hardlink) => require_hardlinks_allowed(config),
+        EntryShape::Directory | EntryShape::File => Ok(()),
+    }
+}
+
+/// What the first pass can say about an entry that lands on a path an earlier
+/// entry holds.
+enum Repeat {
+    /// The tree stays as it is, or extraction refuses: [`land`] judges it.
+    Judged,
+    /// Extraction leaves the occupant and goes on.
+    Skipped,
+    /// Extraction refuses to replace a symlink, which the tree would replace.
+    KeptSymlink,
+    /// Extraction replaces the occupant, or may: the tree does not model that.
+    Unknown,
+}
+
+fn repeat_over(
+    arriving: &ManifestEntryKind,
+    held: &Node,
+    existing: Option<ExistingFiles>,
+    config: &SecurityConfig,
+) -> Repeat {
+    let unchanged = match (arriving, held) {
+        (ManifestEntryKind::Directory, Node::Dir)
+        | (ManifestEntryKind::File { .. }, Node::File) => true,
+        (ManifestEntryKind::Symlink { target }, Node::Symlink(kept)) => {
+            target.path() == Some(kept.as_path())
+        }
+        _ => false,
+    };
+    if unchanged || config.repeated_paths == RepeatedPaths::Refuse {
+        return Repeat::Judged;
+    }
+    let directory = arriving.shape() == EntryShape::Directory;
+    let held = held.occupant();
+    match existing {
+        // Skip leaves a directory in place of a file or link too, where `land`
+        // would refuse it.
+        Some(ExistingFiles::Skip) if held == Occupant::Directory && !directory => Repeat::Skipped,
+        Some(ExistingFiles::Skip | ExistingFiles::Refuse) => Repeat::Judged,
+        Some(ExistingFiles::Overwrite) if held == Occupant::Symlink && !directory => {
+            Repeat::KeptSymlink
+        }
+        // Overwrite replaces only a file, by a symlink.
+        Some(ExistingFiles::Overwrite)
+            if !(held == Occupant::File
+                && matches!(arriving, ManifestEntryKind::Symlink { .. })) =>
+        {
+            Repeat::Judged
+        }
+        Some(ExistingFiles::Overwrite) | None => Repeat::Unknown,
     }
 }
 
@@ -880,7 +988,8 @@ fn first_pass<'a>(
     root: &VirtualRoot,
     tree: &VirtualTree,
 ) -> Result<FirstPass<'a>> {
-    let unvetted = match screen(entry, selection, config, root, tree)? {
+    let shape = entry.kind.shape();
+    let unvetted = match screen(&entry.path, shape, selection, config, root, tree)? {
         Gated::Admit(unvetted) => unvetted,
         Gated::Skip(kind) => return Ok(FirstPass::Skip(kind)),
     };
@@ -901,18 +1010,19 @@ enum Judged {
 /// The validation extraction does at an entry's own position before it vets
 /// the landing: the name against the selection.
 fn screen<'a>(
-    entry: &'a ArchiveEntry,
+    path: &'a Path,
+    shape: EntryShape,
     selection: &EntrySelection,
     config: &SecurityConfig,
     root: &VirtualRoot,
     tree: &VirtualTree,
 ) -> Result<Gated<Unvetted<'a, Resolved>>> {
-    let original = SafePath::<Resolved>::original_name(&entry.path, config, PathModel::Host)?;
+    let original = SafePath::<Resolved>::original_name(path, config, PathModel::Host)?;
     let run = SelectionRun {
         selection,
         hits: None,
     };
-    route_validated(run, original, entry.kind.shape(), root, config, tree)
+    route_validated(run, original, shape, root, config, tree)
 }
 
 /// The target a hardlink entry records, once the policy admits hardlinks.
@@ -1671,25 +1781,56 @@ mod tests {
     fn first_pass_refusal_is_the_first_refusal_before_any_occupied_path() {
         let refused = manifest_of(&[("a", file()), ("../evil", file())]);
         assert_matches!(
-            refused.first_pass_refusal(&config()),
+            refused.first_pass_refusal(&config(), None, None),
             Some(ArchiveError::PathTraversal { .. })
         );
 
         let blocked = manifest_of(&[("a", file()), ("a/x", file())]);
-        assert!(blocked.first_pass_refusal(&config()).is_some());
+        assert!(blocked.first_pass_refusal(&config(), None, None).is_some());
 
         let merged = manifest_of(&[
             ("d", ManifestEntryKind::Directory),
             ("d", ManifestEntryKind::Directory),
             ("../evil", file()),
         ]);
-        assert!(merged.first_pass_refusal(&config()).is_some());
+        assert!(merged.first_pass_refusal(&config(), None, None).is_some());
 
         let repeated = manifest_of(&[("a", file()), ("a", file()), ("../evil", file())]);
-        assert!(repeated.first_pass_refusal(&config()).is_none());
+        assert_matches!(
+            repeated.first_pass_refusal(&config(), None, None),
+            Some(ArchiveError::PathTraversal { .. })
+        );
+
+        let replaced = manifest_of(&[
+            ("d", ManifestEntryKind::Directory),
+            ("d", file()),
+            ("../evil", file()),
+        ]);
+        let under = |existing| replaced.first_pass_refusal(&config(), existing, None);
+        assert_matches!(
+            under(Some(ExistingFiles::Skip)),
+            Some(ArchiveError::PathTraversal { .. })
+        );
+        assert_matches!(
+            under(Some(ExistingFiles::Refuse)),
+            Some(ArchiveError::DestinationOccupied { .. })
+        );
+        assert_matches!(
+            under(Some(ExistingFiles::Overwrite)),
+            Some(ArchiveError::DestinationOccupied { .. })
+        );
+        assert_matches!(under(None), None);
+
+        let unlisted = UnlistedEntry::new(".git/x".into(), EntryShape::File);
+        assert_matches!(
+            manifest_of(&[("a", file())]).first_pass_refusal(&config(), None, Some(&unlisted)),
+            Some(ArchiveError::SecurityViolation {
+                kind: Violation::BannedComponent { .. }
+            })
+        );
 
         let clean = manifest_of(&[("a", file()), ("b", file())]);
-        assert!(clean.first_pass_refusal(&config()).is_none());
+        assert!(clean.first_pass_refusal(&config(), None, None).is_none());
     }
 
     #[cfg(unix)]

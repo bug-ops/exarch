@@ -14,6 +14,7 @@ use std::time::SystemTime;
 use crate::ArchiveError;
 use crate::EntryEncryption;
 use crate::EntryTotal;
+use crate::ExistingFiles;
 use crate::ListOptions;
 use crate::Malformation;
 use crate::NoopProgress;
@@ -49,6 +50,7 @@ use crate::formats::sevenz::SevenZKind;
 use crate::formats::sevenz::StoredLinkTarget;
 use crate::formats::sevenz::deliver_undecoded_links;
 use crate::formats::sevenz::file_permissions;
+use crate::formats::sevenz::first_sevenz_refusal;
 use crate::formats::sevenz::is_decode_announced;
 use crate::formats::sevenz::open_sevenz_header;
 use crate::formats::sevenz::sevenz_entry_compression;
@@ -77,6 +79,7 @@ use crate::formats::zip::read_zip_symlink_target_checked;
 use crate::formats::zip::resolve_zip_entry_path;
 use crate::formats::zip::sealed_entry_needs_decryption;
 use crate::formats::zip::zip_entry_kind;
+use crate::formats::zip::zip_entry_shape;
 use crate::formats::zip::zip_node_kind;
 use crate::formats::zip_tail::DescriptorTail;
 use crate::inspection::integrity::Charge;
@@ -84,6 +87,7 @@ use crate::inspection::integrity::DecodeOutcome;
 use crate::inspection::integrity::IntegrityPass;
 use crate::inspection::integrity::Slot;
 use crate::inspection::integrity::TarTrailer;
+use crate::inspection::landing::UnlistedEntry;
 use crate::inspection::manifest::ArchiveEntry;
 use crate::inspection::manifest::ArchiveManifest;
 use crate::inspection::manifest::EntryCompression;
@@ -107,6 +111,7 @@ use crate::security::quota::QuotaTracker;
 use crate::security::validator::EntryPath;
 use crate::security::validator::NodeKind;
 use crate::security::validator::require_non_empty_name;
+use crate::selection::EntryShape;
 use crate::selection::TargetMapping;
 use crate::types::safe_path::has_null_bytes;
 use crate::types::safe_symlink::require_symlinks_allowed;
@@ -248,7 +253,16 @@ pub(crate) enum PassPurpose {
     /// The listing that precedes an extraction. It lists an encrypted entry the
     /// selection does not certainly extract from its header, the payload
     /// unread, and reports a failure as extraction would.
-    Extraction,
+    Extraction {
+        /// What that extraction does with an occupied path, if known.
+        existing_files: Option<ExistingFiles>,
+    },
+}
+
+impl PassPurpose {
+    const fn is_extraction(self) -> bool {
+        matches!(self, Self::Extraction { .. })
+    }
 }
 
 impl<'a, 'c> ListPass<'a, 'c> {
@@ -286,9 +300,10 @@ impl<'a, 'c> ListPass<'a, 'c> {
         self
     }
 
-    /// Makes this the listing that precedes an extraction.
-    pub(crate) const fn before_extraction(mut self) -> Self {
-        self.purpose = PassPurpose::Extraction;
+    /// Makes this the listing that precedes an extraction under
+    /// `existing_files`.
+    pub(crate) const fn before_extraction(mut self, existing_files: Option<ExistingFiles>) -> Self {
+        self.purpose = PassPurpose::Extraction { existing_files };
         self
     }
 
@@ -371,24 +386,55 @@ fn finish_listing(
     Ok(())
 }
 
+/// What the scan of a listing fills.
+struct Scan {
+    manifest: ArchiveManifest,
+    /// The entry the scan stopped inside, which never reached the manifest.
+    unlisted: Option<UnlistedEntry>,
+}
+
+impl Scan {
+    /// Keeps the entry a failed step stopped inside, which only the listing
+    /// before an extraction judges.
+    fn stopped_inside(
+        &mut self,
+        purpose: PassPurpose,
+        entry: impl FnOnce() -> Option<UnlistedEntry>,
+    ) {
+        if purpose.is_extraction() {
+            self.unlisted = entry();
+        }
+    }
+}
+
 /// Runs the `scan` of a TAR or ZIP listing, then [`finish_listing`].
 ///
 /// The listing before an extraction stops at the first entry it cannot list,
-/// which can come after an entry extraction refuses. Its failure is then
-/// reported as that first refusal among the entries scanned so far, if any.
+/// which can be, or can come after, an entry extraction refuses. Its failure is
+/// then reported as that first refusal among the entries scanned so far and the
+/// one the scan stopped inside, if any.
 fn scan_listing<'a, 'c>(
     format: ArchiveType,
     config: &SecurityConfig,
     listing: &mut ListPass<'a, 'c>,
-    scan: impl FnOnce(&mut ArchiveManifest, &mut ListPass<'a, 'c>) -> Result<()>,
+    scan: impl FnOnce(&mut Scan, &mut ListPass<'a, 'c>) -> Result<()>,
 ) -> Result<ArchiveManifest> {
-    let mut manifest = ArchiveManifest::with_selection(format, config.selection.clone());
-    let scanned = scan(&mut manifest, listing)
-        .and_then(|()| finish_listing(&manifest, config, listing.mode()));
-    match scanned {
+    let mut scanned = Scan {
+        manifest: ArchiveManifest::with_selection(format, config.selection.clone()),
+        unlisted: None,
+    };
+    let outcome = scan(&mut scanned, listing)
+        .and_then(|()| finish_listing(&scanned.manifest, config, listing.mode()));
+    let Scan { manifest, unlisted } = scanned;
+    match outcome {
         Ok(()) => Ok(manifest),
-        Err(error) if listing.purpose == PassPurpose::Extraction && !error.is_cancelled() => {
-            Err(manifest.first_pass_refusal(config).unwrap_or(error))
+        Err(error)
+            if let PassPurpose::Extraction { existing_files } = listing.purpose
+                && !error.is_cancelled() =>
+        {
+            Err(manifest
+                .first_pass_refusal(config, existing_files, unlisted.as_ref())
+                .unwrap_or(error))
         }
         Err(error) => Err(error),
     }
@@ -553,8 +599,8 @@ fn list_tar_entries<R: std::io::Read>(
     listing: &mut ListPass<'_, '_>,
     trailer: TarTrailer,
 ) -> Result<ArchiveManifest> {
-    scan_listing(format, config, listing, |manifest, listing| {
-        scan_tar_entries(archive, budget, source, config, listing, manifest, trailer)
+    scan_listing(format, config, listing, |scan, listing| {
+        scan_tar_entries(archive, budget, source, config, listing, scan, trailer)
     })
 }
 
@@ -565,7 +611,7 @@ fn scan_tar_entries<R: std::io::Read>(
     source: &TapSource,
     config: &SecurityConfig,
     listing: &mut ListPass<'_, '_>,
-    manifest: &mut ArchiveManifest,
+    scan: &mut Scan,
     trailer: TarTrailer,
 ) -> Result<()> {
     let list_mode = listing.mode();
@@ -583,7 +629,7 @@ fn scan_tar_entries<R: std::io::Read>(
         let mut entry =
             entry_result?.check(config.max_tar_metadata_bytes.get(), config.tar_sparse)?;
 
-        entry.settle(|entry| -> Result<()> {
+        let settled = entry.settle(|entry| -> Result<()> {
             // Skip TAR metadata entries (PAX headers, GNU long names/links)
             if entry.is_skippable_metadata() {
                 return Ok(());
@@ -591,14 +637,7 @@ fn scan_tar_entries<R: std::io::Read>(
 
             let size = entry.size();
 
-            let path = entry
-                .path()
-                .map_err(|e| {
-                    ArchiveError::from(Malformation::EntryPathUnreadable {
-                        detail: e.to_string().into(),
-                    })
-                })?
-                .into_owned();
+            let path = tar_entry_path(entry)?;
 
             // Route through the same QuotaTracker used by extraction: per-file
             // size, file count, and total size (with checked arithmetic) are
@@ -647,7 +686,15 @@ fn scan_tar_entries<R: std::io::Read>(
             require_non_empty_name(&path)?;
             let tar_type = effective_entry_type(entry)?;
             let kind = NodeKind::directory_if(tar_type == tar::EntryType::Directory);
-            if !admit_path(&path, kind, link, is_file, config, manifest, listing)? {
+            if !admit_path(
+                &path,
+                kind,
+                link,
+                is_file,
+                config,
+                &mut scan.manifest,
+                listing,
+            )? {
                 return Ok(());
             }
             let target = tar_link_target(tar_link, &path, config, list_mode, &mut over_long)?;
@@ -679,9 +726,10 @@ fn scan_tar_entries<R: std::io::Read>(
             }
             in_flight.complete();
 
-            manifest.add_entry(archive_entry)?;
+            scan.manifest.add_entry(archive_entry)?;
             Ok(())
-        })?;
+        });
+        settled.inspect_err(|_| scan.stopped_inside(listing.purpose, || tar_unlisted(&entry)))?;
     }
 
     entries.finish()?;
@@ -694,6 +742,31 @@ fn scan_tar_entries<R: std::io::Read>(
     }
 
     Ok(())
+}
+
+fn tar_entry_path<R: Read>(entry: &tar::Entry<'_, R>) -> Result<PathBuf> {
+    let path = entry.path().map_err(|e| {
+        ArchiveError::from(Malformation::EntryPathUnreadable {
+            detail: e.to_string().into(),
+        })
+    })?;
+    Ok(path.into_owned())
+}
+
+/// The TAR entry a scan stopped inside; `None` where extraction refuses it
+/// before it judges its name: an unsupported or ambiguous type, a link without
+/// a readable linkname, or an unreadable path.
+fn tar_unlisted<R: Read>(entry: &tar::Entry<'_, R>) -> Option<UnlistedEntry> {
+    let shape = match tar_node(effective_entry_type(entry).ok()?).ok()? {
+        TarNode::File => EntryShape::File,
+        TarNode::Directory => EntryShape::Directory,
+        TarNode::Symlink => EntryShape::Link(LinkKind::Symlink),
+        TarNode::Hardlink => EntryShape::Link(LinkKind::Hardlink),
+    };
+    if matches!(shape, EntryShape::Link(_)) {
+        entry.link_name().ok()??;
+    }
+    Some(UnlistedEntry::new(entry.path().ok()?.into_owned(), shape))
 }
 
 fn tar_link_kind(entry_type: tar::EntryType) -> Option<LinkKind> {
@@ -896,9 +969,37 @@ pub(crate) fn list_zip_reader<R: Read + Seek>(
     config: &SecurityConfig,
     listing: &mut ListPass<'_, '_>,
 ) -> Result<ArchiveManifest> {
-    scan_listing(ArchiveType::Zip, config, listing, |manifest, listing| {
-        scan_zip_entries(archive, config, listing, manifest)
+    scan_listing(ArchiveType::Zip, config, listing, |scan, listing| {
+        let mut stopped_at = None;
+        let scanned = scan_zip_entries(
+            archive,
+            config,
+            listing,
+            &mut scan.manifest,
+            &mut stopped_at,
+        );
+        scanned.inspect_err(|_| {
+            scan.stopped_inside(listing.purpose, || {
+                zip_unlisted(archive.reader_mut(), stopped_at?, config)
+            });
+        })
     })
+}
+
+/// The ZIP entry at `index`, which a scan stopped inside.
+fn zip_unlisted<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    index: usize,
+    config: &SecurityConfig,
+) -> Option<UnlistedEntry> {
+    let entry = archive.by_index_raw(index).ok()?;
+    let path = resolve_zip_entry_path(&entry.name().ok()?, config).ok()?;
+    // A root name stored as an empty file is a no-op to extraction.
+    if zip_node_kind(&path, &entry).ok()? == NodeKind::Directory && !entry.is_dir() {
+        return None;
+    }
+    let shape = zip_entry_shape(zip_entry_kind(entry.is_dir(), entry.unix_mode()));
+    Some(UnlistedEntry::new(path, shape))
 }
 
 /// The scan behind [`list_zip_reader`], filling `manifest` entry by entry.
@@ -911,6 +1012,7 @@ fn scan_zip_entries<R: Read + Seek>(
     config: &SecurityConfig,
     listing: &mut ListPass<'_, '_>,
     manifest: &mut ArchiveManifest,
+    stopped_at: &mut Option<usize>,
 ) -> Result<()> {
     let list_mode = listing.mode();
     let mut quota = QuotaTracker::new();
@@ -921,6 +1023,7 @@ fn scan_zip_entries<R: Read + Seek>(
     listing.progress.set_total(archive.len());
 
     for i in 0..archive.len() {
+        *stopped_at = None;
         let listed_failure = |e: &::zip::result::ZipError| {
             encryption_refusal(e, &credentials).unwrap_or_else(|| {
                 ArchiveError::from(Malformation::ZipListedEntryUnreadable {
@@ -935,8 +1038,7 @@ fn scan_zip_entries<R: Read + Seek>(
             let raw = archive.by_index_raw(i).map_err(|e| listed_failure(&e))?;
             raw.encrypted()
                 && (!credentials.is_supplied()
-                    || (purpose == PassPurpose::Extraction
-                        && !sealed_entry_needs_decryption(&raw, config)))
+                    || (purpose.is_extraction() && !sealed_entry_needs_decryption(&raw, config)))
         };
         let mut entry = if sealed {
             archive.by_index_raw(i)
@@ -967,6 +1069,7 @@ fn scan_zip_entries<R: Read + Seek>(
         let kind = zip_node_kind(&path, &entry)?;
         let entry_type = convert_zip_entry_type(&entry, kind);
         let is_file = entry_type == ManifestEntryType::File;
+        *stopped_at = Some(i);
         reserve_entry(
             &mut quota,
             entry.size(),
@@ -1120,6 +1223,34 @@ pub(crate) fn list_sevenz_parsed<R: Read + Seek>(
     listing: &mut ListPass<'_, '_>,
 ) -> Result<ArchiveManifest> {
     let source_len = source.seek(SeekFrom::End(0))?;
+    let mut refused_link = None;
+    let listed = scan_sevenz(
+        header,
+        &mut source,
+        source_len,
+        config,
+        listing,
+        &mut refused_link,
+    );
+    match listed {
+        Err(error) if listing.purpose.is_extraction() && !error.is_cancelled() => {
+            Err(first_sevenz_refusal(header, source_len, config, refused_link).unwrap_or(error))
+        }
+        listed => listed,
+    }
+}
+
+/// The listing behind [`list_sevenz_parsed`]: the file table, then the link
+/// targets and the integrity pass the mode asks for. `refused_link` is set to
+/// the link whose target the listing refused.
+fn scan_sevenz<R: Read + Seek>(
+    header: &SevenZHeader,
+    source: &mut R,
+    source_len: u64,
+    config: &SecurityConfig,
+    listing: &mut ListPass<'_, '_>,
+    refused_link: &mut Option<FileIndex>,
+) -> Result<ArchiveManifest> {
     let ListedSevenZ {
         mut manifest,
         slots,
@@ -1133,9 +1264,13 @@ pub(crate) fn list_sevenz_parsed<R: Read + Seek>(
         ..
     } = listing;
     let targets = SevenZTargets::of(pass_mode, config.allowed.symlinks.is_allowed());
-    let settle_header_targets = |manifest: &mut ArchiveManifest| {
+    let mut record = |manifest: &mut ArchiveManifest, index, outcome| {
+        record_link_target(manifest, &links, config, list_mode, index, outcome)
+            .inspect_err(|_| *refused_link = Some(index))
+    };
+    let mut settle_header_targets = |manifest: &mut ArchiveManifest| {
         deliver_undecoded_links(header, links.indices(), &mut |index, outcome| {
-            record_link_target(manifest, &links, config, list_mode, index, outcome)
+            record(manifest, index, outcome)
         })
         .map(drop)
     };
@@ -1143,19 +1278,17 @@ pub(crate) fn list_sevenz_parsed<R: Read + Seek>(
     match targets {
         SevenZTargets::Leave(pass) => {
             if let Some(pass) = pass {
-                verify_sevenz_blocks(header, &mut source, pass, progress, &slots, None)?;
+                verify_sevenz_blocks(header, source, pass, progress, &slots, None)?;
             }
         }
         SevenZTargets::Free => settle_header_targets(&mut manifest)?,
         SevenZTargets::Walk => walk_sevenz_links(
             header,
-            &mut source,
+            source,
             &compression,
             config,
             &links,
-            &mut |index, outcome| {
-                record_link_target(&mut manifest, &links, config, list_mode, index, outcome)
-            },
+            &mut |index, outcome| record(&mut manifest, index, outcome),
         )?,
         SevenZTargets::Capture(pass) => {
             settle_header_targets(&mut manifest)?;
@@ -1163,7 +1296,7 @@ pub(crate) fn list_sevenz_parsed<R: Read + Seek>(
                 links: &links,
                 set: &mut |position, target| manifest.set_link_target(position, target),
             };
-            verify_sevenz_blocks(header, &mut source, pass, progress, &slots, Some(capture))?;
+            verify_sevenz_blocks(header, source, pass, progress, &slots, Some(capture))?;
         }
     }
     finish_listing(&manifest, config, list_mode)?;

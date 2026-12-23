@@ -488,9 +488,10 @@ def symlinkLandings (cfg : Config) (pre : List Slot) (es : List Entry) : List Pa
 def throughSymlink (links : List Path) (q : Path) : Bool :=
   (q :: properPrefixes q).any (links.contains ·)
 
-/-- Whether a hardlink landing on `q` names its target apart from `q` but through a symlink entry:
-it may then sit on its own target, which `colliders` cannot tell, so link resolution is needed. -/
-def linksThroughSymlink (cfg : Config) (es : List Entry) (q : Path) : Bool :=
+/-- Whether a hardlink landing on `q` names its target apart from `q` but through a symlink, an
+archive entry or a slot of `pre`: it may then sit on its own target, which `colliders` cannot
+tell, so link resolution is needed. -/
+def linksThroughSymlink (cfg : Config) (pre : List Slot) (es : List Entry) (q : Path) : Bool :=
   es.any (fun e =>
     !hasDotDot e.name && selected cfg (normComps e.name) &&
     landing cfg.rewrite e.kind (normComps e.name) == some q &&
@@ -498,7 +499,7 @@ def linksThroughSymlink (cfg : Config) (es : List Entry) (q : Path) : Bool :=
       | .hardlink t =>
         selected cfg (normComps t) &&
           (match landing cfg.rewrite e.kind (normComps t) with
-            | some p => p != q && throughSymlink (symlinkLandings cfg [] es) p
+            | some p => p != q && throughSymlink (symlinkLandings cfg pre es) p
             | none => false)
       | .file _ | .dir | .symlink _ => false))
 
@@ -515,7 +516,7 @@ def link (cfg : Config) (es : List Entry) (s : St) (h : Pending) :
       | none => notExtracted
       | some q =>
         if colliders cfg es q > 1 && cfg.rewrite.isStrip then
-          if linksThroughSymlink cfg es q then fail (.unmodeled .linkInPath)
+          if linksThroughSymlink cfg s.tree es q then fail (.unmodeled .linkInPath)
           else fail (.refused .hardlinkTargetAmbiguous)
         else match lookup s.tree q with
           | some ⟨_, .file c, true⟩ =>

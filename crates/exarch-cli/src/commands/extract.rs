@@ -9,7 +9,6 @@ use crate::commands::Outcome;
 use crate::commands::security_config;
 use crate::error::ConflictAdvice;
 use crate::error::Unreplaced;
-use crate::error::convert_error;
 use crate::error::convert_error_with_advice;
 use crate::interrupt;
 use crate::interrupt::InterruptGuard;
@@ -156,16 +155,19 @@ fn list_for_extract(
     config: &SecurityConfig,
     reuse: DecodeReuse,
     password: Option<Arc<Password>>,
+    mode: WriteMode,
     watcher: &mut dyn ProgressCallback,
 ) -> Result<ListedArchive> {
-    let options = ListOptions::default().with_stored_targets(StoredTargets::Skip);
+    let options = ListOptions::default()
+        .with_stored_targets(StoredTargets::Skip)
+        .with_existing_files(mode.effective_existing_files());
     let request = ListRequest::new(config)
         .with_options(options)
         .with_progress(watcher)
         .with_password(password);
-    request
-        .for_extraction(archive, reuse)
-        .map_err(|err| convert_error(Operation::Extract, err, archive))
+    request.for_extraction(archive, reuse).map_err(|err| {
+        convert_error_with_advice(Operation::Extract, err, archive, &mode.write_advice())
+    })
 }
 
 /// Whether `archive` is a TAR stream, the only family whose list pass costs a
@@ -233,6 +235,15 @@ impl WriteMode {
             Self::Safe => ExistingFiles::Refuse,
             Self::Force | Self::AtomicReplace => ExistingFiles::Overwrite,
             Self::Atomic => ExistingFiles::Skip,
+        }
+    }
+
+    /// The policy core applies where it writes: a staged extraction into a
+    /// new directory refuses where it was asked to skip.
+    const fn effective_existing_files(self) -> ExistingFiles {
+        match self {
+            Self::Atomic => ExistingFiles::Refuse,
+            Self::Safe | Self::Force | Self::AtomicReplace => self.existing_files(),
         }
     }
 
@@ -473,7 +484,14 @@ fn plan_extraction(
         });
     }
 
-    let listed = list_for_extract(&args.archive, config, reuse, password, &mut guard.watcher())?;
+    let listed = list_for_extract(
+        &args.archive,
+        config,
+        reuse,
+        password,
+        mode,
+        &mut guard.watcher(),
+    )?;
     mode.check_destination(&listed, output_dir, &args.archive)?;
     Ok(ExtractPlan::Listed {
         listed: Box::new(listed),

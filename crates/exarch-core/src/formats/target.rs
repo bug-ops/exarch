@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::path::PathBuf;
 
 use super::zip_reuse::Retained;
 
@@ -48,6 +49,7 @@ use crate::security::validator::Gated;
 use crate::security::validator::LinkTargetSource;
 use crate::security::validator::ValidatorCore;
 use crate::selection::Collisions;
+use crate::selection::DiskLinks;
 use crate::selection::EntryShape;
 use crate::selection::OpenedKind;
 use crate::selection::ambiguous_target;
@@ -612,7 +614,11 @@ impl ExtractTarget for HostTarget<'_> {
         counted: EntryCount,
         tally: &mut Tally<'_>,
     ) -> Result<()> {
-        let target = self.core.settle_target(link.as_path(), target)?;
+        let target = self.core.settle_target(
+            link.as_path(),
+            target,
+            &DiskLinks::Standing(&|path| self.standing_path(link.as_path(), path).ok()),
+        )?;
         let (opened_target, trail) = self.open_checked_target(link.as_path(), target)?;
         let OpenedTarget {
             file: target_file,
@@ -922,6 +928,21 @@ impl HostTarget<'_> {
         })
     }
 
+    /// Where `path`, named by the hardlink `link`, leads on disk right now,
+    /// relative to the destination.
+    fn standing_path(&self, link: &Path, path: &Path) -> Result<PathBuf> {
+        let dest = self.root.dest();
+        let resolved = PinnedHostFs::new(&self.root, self.dirs)
+            .resolve_link_target(link, path, LinkBase::Destination, dest)
+            .map_err(|refusal| refusal.into_link_error(link, path, LinkKind::Hardlink))?;
+        resolved
+            .strip_prefix(dest.as_path())
+            .map(Path::to_path_buf)
+            .map_err(|_| ArchiveError::HardlinkEscape {
+                path: link.to_path_buf(),
+            })
+    }
+
     /// Opens a hardlink target through its resolved, symlink-free location:
     /// a symlink created earlier in this extraction, or a path with `..`. The
     /// landing returned is that resolved location.
@@ -931,18 +952,7 @@ impl HostTarget<'_> {
         target: &HardlinkTarget,
     ) -> Result<(File, Cow<'t, Path>)> {
         let missing = || hardlink_target_missing(target.as_path());
-        let escape = || ArchiveError::HardlinkEscape {
-            path: link.to_path_buf(),
-        };
-        let dest = self.root.dest();
-        let resolved = PinnedHostFs::new(&self.root, self.dirs)
-            .resolve_link_target(link, target.as_path(), LinkBase::Destination, dest)
-            .map_err(|refusal| {
-                refusal.into_link_error(link, target.as_path(), LinkKind::Hardlink)
-            })?;
-        let inside = resolved
-            .strip_prefix(dest.as_path())
-            .map_err(|_| escape())?;
+        let inside = self.standing_path(link, target.as_path())?;
         // A link to the destination itself names a directory.
         if inside.is_empty() {
             return Err(Malformation::HardlinkTargetDirectory {
@@ -952,10 +962,10 @@ impl HostTarget<'_> {
         }
         let (dir, leaf) = self
             .dirs
-            .open_resolved_parent(&self.root, inside)
+            .open_resolved_parent(&self.root, &inside)
             .map_err(|e| absence_as(e, missing))?;
         match dir.open_read(leaf) {
-            Ok(file) => Ok((file, Cow::Owned(inside.to_path_buf()))),
+            Ok(file) => Ok((file, Cow::Owned(inside))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(missing()),
             Err(e) => Err(ArchiveError::Io(e)),
         }

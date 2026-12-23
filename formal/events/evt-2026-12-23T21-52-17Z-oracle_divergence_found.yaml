@@ -1,0 +1,14 @@
+event: oracle_divergence_found
+id: evt-2026-12-23T21-52-17Z-oracle_divergence_found
+created: "2026-12-23T21:52:17Z"
+package: Exarch
+commit: ff10e2560b25226aac2532edc5d1f552bd75cf16
+dirty: true
+produced_by: tester
+requirements: ["030/FR-002"]
+op: run
+input: "{\"rewrite\":\"strip 1\",\"existing\":\"skip\",\"pre\":[[\"s\",\"symlink .\"]],\"entries\":[\"file p/x\",\"hardlink p/h->p/x\",\"hardlink p/x->p/s/x\"]}"
+code_output: "{\"ok\":\"x and h written\"}"
+model_output: "{\"refused\":\"HardlinkTargetAmbiguous\"}"
+verdict: model
+statements_sha256: "9ad5a07a00e81d478e40cba923e00cd4614ebe021cb8bcb19ebc2b04e59e963e"

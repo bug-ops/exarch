@@ -22,6 +22,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::ops::Bound;
@@ -788,6 +789,34 @@ pub(crate) fn ambiguous_target(link: &Path, target: &Path) -> ArchiveError {
     .into()
 }
 
+/// The symlinks standing where a run writes, which its claims do not all hold.
+pub(crate) enum DiskLinks<'a> {
+    /// The run has no destination.
+    Unknown,
+    /// Where a path relative to the destination leads on disk; `None` when it
+    /// cannot be followed.
+    Standing(&'a dyn Fn(&Path) -> Option<PathBuf>),
+}
+
+/// Whether a hardlink at `landing` to `target` reads its own place, where
+/// `follow` says where a path leads.
+fn sits_on_target(
+    landing: &Path,
+    target: &Path,
+    follow: impl Fn(&Path) -> Option<PathBuf>,
+) -> bool {
+    // A path with the symlinks above its last name followed.
+    let place = |path: &Path| match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.is_empty() => {
+            follow(parent).map(|parent| parent.join(name))
+        }
+        _ => Some(path.to_path_buf()),
+    };
+    place(landing).is_some_and(|landed| {
+        place(target).as_ref() == Some(&landed) || follow(target).as_ref() == Some(&landed)
+    })
+}
+
 /// The landings of the regular files the run admitted and wrote, and of the
 /// directories it admitted.
 ///
@@ -809,8 +838,9 @@ pub(crate) fn ambiguous_target(link: &Path, target: &Path) -> ArchiveError {
 /// says. Collisions are recorded only under a rewriting selection: without one
 /// a repeated name is a duplicate, handled by the existing-files policy.
 /// These claims compare landings as spelled, except that a hardlink's own
-/// target is followed through the symlinks the entries name; names that only
-/// the destination treats as one are found by the caller.
+/// target is followed through the symlinks the entries name and those
+/// standing in the destination ([`DiskLinks`]); names that only the
+/// destination treats as one are found by the caller.
 ///
 /// Where the host folds names, a target spelled in another case or
 /// normalization than its entry is found through a second index keyed by the
@@ -829,7 +859,8 @@ pub(crate) struct LandingClaims {
     /// The claims on every landing, kept while collisions are tracked.
     claimants: RefCell<HashMap<PathBuf, PlaceClaims>>,
     /// Hardlinks and targets spelled apart, not yet in `claimants`: whether one
-    /// sits on its own target is known once every symlink is claimed.
+    /// sits on its own target is known once every symlink is claimed and
+    /// written.
     pending_links: RefCell<Vec<(PathBuf, PathBuf)>>,
     /// The landings of the admitted link entries, which `landed` does not
     /// hold. An ordered set, so a directory is implied when the first key
@@ -967,25 +998,41 @@ impl LandingClaims {
         }
     }
 
-    /// Counts the pending hardlinks that do not sit on their own target.
-    fn count_pending_links(&self) {
+    /// Counts the pending hardlinks that do not sit on their own target,
+    /// through the symlinks the entries name or through those on `disk`.
+    fn count_pending_links(&self, disk: &DiskLinks<'_>) {
         let mut colliding = self.pending_links.take();
         // All judged before any is counted, so their order does not matter.
         colliding.retain(|(landing, target)| {
-            let place = self.place_of(landing);
-            place != self.place_of(target) && place != self.followed(target)
+            !sits_on_target(landing, target, |path| Some(self.followed(path)))
         });
+        if let DiskLinks::Standing(follow) = disk {
+            self.drop_standing_self_links(&mut colliding, follow);
+        }
         for (landing, _) in colliding {
             self.count(&landing, Claimant::Content);
         }
     }
 
-    /// `path` with the symlinks above its last name followed.
-    fn place_of(&self, path: &Path) -> PathBuf {
-        match (path.parent(), path.file_name()) {
-            (Some(parent), Some(name)) => self.followed(parent).join(name),
-            _ => path.to_path_buf(),
-        }
+    /// Drops the `pending` links that sit on their own target through `follow`.
+    /// Only a contested landing is asked about: a lone content claim collides
+    /// with nothing, and each question walks the destination.
+    fn drop_standing_self_links(
+        &self,
+        pending: &mut Vec<(PathBuf, PathBuf)>,
+        follow: impl Fn(&Path) -> Option<PathBuf>,
+    ) {
+        let mut seen = HashSet::new();
+        let shared: HashSet<PathBuf> = pending
+            .iter()
+            .filter(|(landing, _)| !seen.insert(landing.as_path()))
+            .map(|(landing, _)| landing.clone())
+            .collect();
+        let claims = self.claimants.borrow();
+        pending.retain(|(landing, target)| {
+            let contested = claims.contains_key(landing) || shared.contains(landing);
+            !(contested && sits_on_target(landing, target, &follow))
+        });
     }
 
     /// `path` with every symlink the entries name followed, as far as
@@ -1119,13 +1166,18 @@ impl LandingClaims {
     }
 
     /// Fails when several entries map to `target`, the landing a hardlink
-    /// refers to.
+    /// refers to. `disk` judges the hardlinks still pending on the first call.
     ///
     /// # Errors
     ///
     /// Returns [`Violation::HardlinkTargetAmbiguous`].
-    pub(crate) fn require_unambiguous(&self, link: &Path, target: &Path) -> Result<()> {
-        self.count_pending_links();
+    pub(crate) fn require_unambiguous(
+        &self,
+        link: &Path,
+        target: &Path,
+        disk: &DiskLinks<'_>,
+    ) -> Result<()> {
+        self.count_pending_links(disk);
         let claims = self.claimants.borrow();
         if claims.get(landing_key(target)) == Some(&PlaceClaims::Collided) {
             return Err(ambiguous_target(link, target));
@@ -1594,6 +1646,53 @@ mod tests {
         claims.claim_link(Path::new("L/s"));
         for directory in ["x", "d", "l"] {
             require_folded(&claims, directory, OpenedKind::Directory, "none").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_link_reading_its_place_through_a_standing_symlink_is_not_counted() {
+        let strip = StripComponents::new(non_zero!(1), non_zero!(32)).unwrap();
+        let selection = EntrySelection::default().with_strip(Some(strip));
+        let through_s = |path: &Path| Some(path.strip_prefix("s").unwrap_or(path).to_path_buf());
+        for (disk, collides) in [
+            (DiskLinks::Unknown, true),
+            (DiskLinks::Standing(&through_s), false),
+        ] {
+            let claims = LandingClaims::new(Admit::Allow, &selection);
+            claims.claim(Path::new("x"));
+            claims.claim_hardlink(Path::new("x"), Some(Path::new("s/x")));
+
+            let judged = claims.require_unambiguous(Path::new("h"), Path::new("x"), &disk);
+
+            assert_eq!(judged.is_err(), collides);
+        }
+    }
+
+    #[test]
+    fn standing_links_are_asked_only_about_a_contested_landing() {
+        let strip = StripComponents::new(non_zero!(1), non_zero!(32)).unwrap();
+        let selection = EntrySelection::default().with_strip(Some(strip));
+        let asked = Cell::new(0);
+        let through_s = |path: &Path| {
+            asked.set(asked.get() + 1);
+            Some(path.strip_prefix("s").unwrap_or(path).to_path_buf())
+        };
+        for (self_links, disk_is_asked) in [(1, false), (2, true)] {
+            let claims = LandingClaims::new(Admit::Allow, &selection);
+            for _ in 0..self_links {
+                claims.claim_hardlink(Path::new("x"), Some(Path::new("s/x")));
+            }
+            asked.set(0);
+
+            claims
+                .require_unambiguous(
+                    Path::new("h"),
+                    Path::new("x"),
+                    &DiskLinks::Standing(&through_s),
+                )
+                .unwrap();
+
+            assert_eq!(asked.get() > 0, disk_is_asked, "{self_links}");
         }
     }
 

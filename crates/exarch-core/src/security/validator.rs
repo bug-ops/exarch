@@ -42,6 +42,7 @@ use crate::security::quota::EntryCount;
 use crate::security::quota::QuotaPermit;
 use crate::security::quota::QuotaTracker;
 use crate::selection::Decision;
+use crate::selection::DiskLinks;
 use crate::selection::EntryShape;
 use crate::selection::IncludeHits;
 use crate::selection::LandingClaims;
@@ -330,6 +331,7 @@ impl<'a> ValidatorCore<'a> {
     /// selection kept it and no two entries map to it.
     ///
     /// Called when the link is materialized, after every entry was seen.
+    /// `disk` follows the symlinks standing in the destination.
     ///
     /// # Errors
     ///
@@ -340,9 +342,11 @@ impl<'a> ValidatorCore<'a> {
         &self,
         link: &Path,
         plan: &'t HardlinkPlan,
+        disk: &DiskLinks<'_>,
     ) -> Result<&'t HardlinkTarget> {
         let target = plan.require_extracted()?;
-        self.claims.require_unambiguous(link, target.as_path())?;
+        self.claims
+            .require_unambiguous(link, target.as_path(), disk)?;
         Ok(target)
     }
 

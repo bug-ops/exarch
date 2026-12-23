@@ -176,6 +176,22 @@ struct CachedEntry {
     compression: EntryCompression,
 }
 
+/// The cached metadata of every file of `header`.
+fn cached_entries(header: &SevenZHeader, source_len: u64) -> Result<Vec<CachedEntry>> {
+    let compression = sevenz_entry_compression(header, source_len)?;
+    Ok(header
+        .files()
+        .iter()
+        .zip(compression)
+        .map(|(e, compression)| CachedEntry {
+            name: e.name.clone(),
+            size: e.size,
+            class: SevenZClass::of(e),
+            compression,
+        })
+        .collect())
+}
+
 /// 7z archive handler with security validation.
 ///
 /// Supports:
@@ -245,18 +261,7 @@ impl<R: Read + Seek> SevenZArchive<R> {
             open_sevenz_header(&mut source, HeaderLimit::from_config(config), credentials)?;
 
         let source_len = source.seek(SeekFrom::End(0)).map_err(ArchiveError::Io)?;
-        let compression = sevenz_entry_compression(&header, source_len)?;
-        let entries: Vec<CachedEntry> = header
-            .files()
-            .iter()
-            .zip(compression)
-            .map(|(e, compression)| CachedEntry {
-                name: e.name.clone(),
-                size: e.size,
-                class: SevenZClass::of(e),
-                compression,
-            })
-            .collect();
+        let entries = cached_entries(&header, source_len)?;
 
         source.rewind().map_err(ArchiveError::Io)?;
 
@@ -464,6 +469,7 @@ pub(crate) use admit::sevenz_refusals;
 pub(crate) use classify::SevenZClass;
 pub(crate) use classify::SevenZKind;
 pub(crate) use classify::file_permissions;
+pub(crate) use extract::first_sevenz_refusal;
 pub(crate) use header::FileIndex;
 pub(crate) use header::HeaderLimit;
 pub(crate) use header::SevenZHeader;

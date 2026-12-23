@@ -22,6 +22,7 @@ use crate::security::fs_view::ModelRoot;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
 use crate::security::fs_view::relative_below;
+use crate::selection::DiskLinks;
 use crate::selection::EntrySelection;
 use crate::selection::LandingClaims;
 use crate::selection::TargetMapping;
@@ -448,7 +449,7 @@ pub(crate) fn settle_on_tree<'p>(
     tree: &VirtualTree,
 ) -> Result<&'p HardlinkTarget> {
     let target = plan.require_extracted()?;
-    claims.require_unambiguous(link.entry, target.as_path())?;
+    claims.require_unambiguous(link.entry, target.as_path(), &DiskLinks::Unknown)?;
     check_target_in(link.landing, target.as_path(), root, config, tree)?;
     require_target_present(target.as_path(), root, tree)?;
     if tree.crosses_collision(target.as_path()) {

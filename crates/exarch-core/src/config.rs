@@ -2519,6 +2519,16 @@ closed_enum! {
 pub struct ListOptions {
     /// Whether to read the link targets a format keeps in entry data.
     pub stored_targets: StoredTargets,
+
+    /// What the extraction this listing precedes does with an occupied path,
+    /// `None` when it is not known.
+    ///
+    /// Only [`ListRequest::for_extraction`](crate::ListRequest::for_extraction)
+    /// reads it: a listing that fails reports the first refusal extraction
+    /// raises, and past an entry that repeats a path only the policy tells what
+    /// that is. A staged [`Staging::Atomic`] extraction applies
+    /// [`ExistingFiles::Refuse`] where it was given [`ExistingFiles::Skip`].
+    pub existing_files: Option<ExistingFiles>,
 }
 
 impl ListOptions {
@@ -2526,6 +2536,24 @@ impl ListOptions {
     #[must_use]
     pub fn with_stored_targets(mut self, stored_targets: StoredTargets) -> Self {
         self.stored_targets = stored_targets;
+        self
+    }
+
+    /// Sets what the extraction this listing precedes does with an occupied
+    /// path; see [`ListOptions::existing_files`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use exarch_core::ExistingFiles;
+    /// use exarch_core::ListOptions;
+    ///
+    /// let options = ListOptions::default().with_existing_files(ExistingFiles::Refuse);
+    /// assert_eq!(options.existing_files, Some(ExistingFiles::Refuse));
+    /// ```
+    #[must_use]
+    pub const fn with_existing_files(mut self, existing_files: ExistingFiles) -> Self {
+        self.existing_files = Some(existing_files);
         self
     }
 }

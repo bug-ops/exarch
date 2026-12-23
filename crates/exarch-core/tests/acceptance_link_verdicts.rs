@@ -201,10 +201,7 @@ fn link_target_climbing_above_the_root_stays_an_escape() {
     let symlinks: [(&str, &[E]); 3] = [
         ("missing then above", &[E::S("l", "m/../../x")]),
         ("file then above", &[E::F("f"), E::S("l", "f/../../x")]),
-        (
-            "through .",
-            &[E::D("d/"), E::S("d", "."), E::S("a", "d/..")],
-        ),
+        ("through .", &[E::S("d", "."), E::S("a", "d/..")]),
     ];
     for (label, entries) in symlinks {
         let views = run(Format::Tar, &tar_of(entries), &config());

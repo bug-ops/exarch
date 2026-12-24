@@ -633,6 +633,10 @@ everything.
 - A hardlink whose target the selection leaves out, and any symlink or hardlink
   under `flatten`, are refused with `SECURITY_VIOLATION`
   (`subCode` `'LINK_TARGET'` and `'LINK_POLICY'`).
+- A `..` in a hardlink target is resolved under include/exclude patterns (the
+  result must be a selected entry) and refused as `PATH_TRAVERSAL` under
+  `stripComponents`. A hardlink to a place where several stripped entries land is
+  refused as ambiguous (`SECURITY_VIOLATION`, `subCode` `'LINK_TARGET'`).
 - `'atomic_replace'` staging with a non-default selection is refused
   (`INVALID_CONFIGURATION`, `setting` `'entry_selection'`).
 - `listArchive*` still lists every entry and adds `dispositions`: one object per

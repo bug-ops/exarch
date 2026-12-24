@@ -166,6 +166,8 @@ exarch extract --atomic --force archive.tar.gz /var/www/current
 | `--strip-components` | — | Drop the first N path components of every entry; shorter entries are skipped (also accepted by `list` and `verify`) |
 | `--flatten` | false | Land every file directly in the destination under its final name; directories are skipped and links are refused. Conflicts with `--strip-components` (also accepted by `list` and `verify`) |
 
+With `--allow-hardlinks`, a selection also affects hardlink targets. Under `--include`/`--exclude`, a `..` in the target is resolved and the result must be a selected entry. Under `--strip-components`, a target with `..` is refused as `PathTraversal`, and a hardlink to a place where several file or link entries land is refused as ambiguous (`LINK_TARGET`).
+
 > [!CAUTION]
 > Only use `--allow-symlinks` and `--allow-hardlinks` with archives from trusted sources. These options can be exploited by malicious archives.
 

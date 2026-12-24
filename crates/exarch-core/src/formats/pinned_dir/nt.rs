@@ -483,9 +483,9 @@ pub(super) fn list_names(dir: BorrowedHandle<'_>) -> io::Result<Vec<Vec<u16>>> {
                 buffer.as_mut_ptr().cast(),
                 length_u32(BUFFER_BYTES)?,
                 FileFullDirectoryInformation,
-                false,
+                0,
                 null(),
-                restart,
+                u8::from(restart),
             )
         };
         if status == STATUS_NO_MORE_FILES {

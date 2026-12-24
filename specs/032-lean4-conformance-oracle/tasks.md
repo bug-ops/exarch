@@ -16,7 +16,7 @@ related:
 
 > [!info] References
 > **Spec**: [[spec]]. **Plan**: [[plan]]. **Issue**: [#1442](https://github.com/bug-ops/exarch/issues/1442).
-> Rollout steps 1-2 are delivered by branch `feat/1442-lean4-conformance-oracle`; steps 3-5 are tracked by [#1494](https://github.com/bug-ops/exarch/issues/1494).
+> Rollout steps 1-2 are delivered by branch `feat/1442-lean4-conformance-oracle`; steps 3-4 were delivered under #1494; step 5 is tracked by [#1509](https://github.com/bug-ops/exarch/issues/1509).
 
 ## Progress
 
@@ -31,7 +31,7 @@ related:
 - [x] T009: Spec delta, `Formal` tags and `### FR-NNN` headings (step 3, #1494)
 - [x] T010: L1 statements, witnesses, proof stubs, `trace.yaml` and gate scripts (step 4, #1494)
 - [x] T011: Human approval and the gate in CI (step 4, #1494)
-- [ ] T012: Make the job required (step 5, #1494)
+- [ ] T012: Make the job required (step 5, #1509)
 
 ```mermaid
 graph TD
@@ -91,7 +91,7 @@ graph TD
 - [x] Lean from a sha256-verified tarball, extracted directory cached on the digest; no `lean-action`, no elan
 - [x] `PROPTEST_CASES=1024`; fixed seed on `pull_request`, `github.run_id` on push to `main`
 - [ ] The job has run on GitHub Actions and the warm-cache time is measured against NFR-PERF-001 (not verified locally)
-- [ ] Hardening ([#1496](https://github.com/bug-ops/exarch/issues/1496))
+- [x] Hardening ([#1496](https://github.com/bug-ops/exarch/issues/1496))
 **Dependencies**: T003
 **Files**: `.github/workflows/formal.yml`
 **Complexity**: medium

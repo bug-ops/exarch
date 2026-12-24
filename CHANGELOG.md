@@ -7,43 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-24
+
+Entries without a prefix are `exarch-core`.
+
 ### Breaking
 
-- Core: a link target whose `..` leaves a missing name or a file is `SecurityViolation`/`LINK_TARGET` ("cannot be resolved", HIGH) instead of `SymlinkEscape`/`HardlinkEscape`; a target that climbs above the root stays an escape (#1459, #1519).
-- Core: under `--include`/`--exclude` a hardlink target with `..` is resolved instead of refused as `PathTraversal`; a missing or directory target is HIGH, not CRITICAL, and still refused (#1479, #1519).
-- Python, Node, CLI: occupied paths carry `role` (`landing` or `parent`), also in `--json` (#1463, #1519).
-- Core: under `--strip-components`/`--flatten` with hardlinks allowed, a hardlink to a place where two entries collided (files, hardlinks, symlinks, also through a symlink) is refused as ambiguous (#1517, #1534).
-- Core: the `testing` feature exports `validate_hardlink` instead of `HardlinkTracker` (#1524, #1534).
+- A link target whose `..` leaves a missing name or a file is `LINK_TARGET` "cannot be resolved" (HIGH), not an escape; climbing above the root stays an escape (#1519).
+- Under `--include`/`--exclude` a hardlink target with `..` is resolved, not refused as `PathTraversal`; a missing or directory target is refused as HIGH, not CRITICAL (#1519).
+- Under `--strip-components` a hardlink to a place where two entries collided is refused as ambiguous (#1534, #1538).
+- The `testing` feature exports `validate_hardlink` instead of `HardlinkTracker` (#1534).
+- Python, Node, CLI (`--json`): occupied paths carry `role` (`landing` or `parent`) (#1519).
 
 ### Added
 
-- Core: `ListOptions::existing_files` and `with_existing_files` (#1532, #1538).
-- Core: `Limit::bound` and `From<Option<T>> for Limit<T>` (#1475, #1519).
+- `ListOptions::existing_files`/`with_existing_files`, `Limit::bound` and `From<Option<T>> for Limit<T>` (#1519, #1538).
 
 ### Changed
 
-- Core: every listed TAR is extracted from the file the list pass opened (#1474, #1519).
-- Core: archive creation keeps at most 64 directories open on Unix, so trees deeper than the descriptor limit work; a tree nested past the host path limit can now fail (#1462, #1519).
-- Core: the creation walk takes one stat of its root and its comments match walkdir 3 (#1477, #1519).
-- Core: GNU sparse entries are read directly from the input, so extraction is linear in the slot count (#1482, #1534).
-- CI: `ring` is banned, lockfile additions younger than the cooldown fail, and the Lean oracle runs nightly on several seeds (#1526, #1521, #1530, #1534).
+- Listed TARs are extracted from the file the list pass opened (#1519).
+- Creation keeps at most 64 directories open on Unix, so trees deeper than the descriptor limit work; a tree past the host path limit can now fail (#1519).
+- GNU sparse extraction is linear in the slot count, and hardlink extraction is no longer quadratic in target depth (#1534).
+- CI bans `ring`, enforces a dependency cooldown and runs the Lean oracle nightly (#1534).
+- Dependencies: `windows-sys` 0.101 and lockfile updates (#1539).
 
 ### Fixed
 
-- Core: extraction no longer refuses a hardlink as ambiguous under `--strip-components` after a self-link spelled through a symlink already in the destination (#1533, #1538).
-- Core, CLI: `extract` and `ListRequest::for_extraction` report the first refused entry instead of the listing's later I/O or quota error, including for 7z (#1532, #1538).
-- Core: an over-long link target is "file name too long" in every command, also when it is too deep; a hardlink under a selection is judged on the mapped target in `extract` (#1510, #1519).
-- Core: `list` no longer judges the whole manifest for long symlink target components that nothing can reach (#1461, #1519).
-- Core: a hardlink to a case or normalization variant of a written file or directory gets the same verdict past the run record and over an existing destination (#1501, #1511, #1519).
-- Core: the `verify` issue for a refused over-long link entry names the entry index and path length (#1513, #1519).
-- Core, CLI: a 7z whose header ends past the file is reported as truncated or split, with a join hint for `.7z.001` (#1472, #1519).
-- Tests: the verify/extract parity properties honour `PROPTEST_CASES` (#1514, #1519).
-- Docs: spec 022 FR-020, Lean run model comments and the `exarch-cli` list reference match shipped behavior (#1508, #1512, #1481, #1519).
-- Core: `extract`, `list`, `verify` and the sink give one verdict for a hardlink target behind a symlink loop, on the destination root or named as a directory (#1523, #1527, #1534).
-- Core: hardlink extraction no longer probes every target parent, which was quadratic in target depth (#1529, #1534).
-- Core: `list` and `verify` judge an over-long TAR hardlink target as the selection maps it (#1518, #1534).
-- Core: a zstd stream that starts with a skippable frame is detected without an extension (#1522, #1534).
-- CLI: for TAR and ZIP, `extract` reports an earlier entry's refusal instead of a later listing error, unless an entry before it lands on an occupied path (#1528, #1534).
+- `extract` (library and CLI, 7z included) reports the first refused entry instead of a later listing error (#1534, #1538).
+- `extract`, `list`, `verify` and the sink agree on hardlink targets behind a symlink loop, on the destination root or named as a directory (#1534).
+- Case or normalization variants of a written path get one hardlink verdict (#1519).
+- Over-long link targets are "file name too long" in every command, judged on the mapped target under a selection; `verify` names the entry (#1519, #1534).
+- `list` no longer refuses over-long symlink target components that nothing can reach (#1519).
+- A zstd stream starting with a skippable frame is detected without an extension (#1534).
+- A 7z whose header ends past the file is reported as truncated or split, with a join hint for `.7z.001` (#1519).
 
 ## [0.14.1] - 2026-12-21
 
@@ -2561,7 +2557,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 64KB reusable copy buffers
 - LRU cache for symlink target resolution
 
-[Unreleased]: https://github.com/bug-ops/exarch/compare/v0.14.1...HEAD
+[Unreleased]: https://github.com/bug-ops/exarch/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/bug-ops/exarch/compare/v0.14.1...v0.15.0
 [0.14.1]: https://github.com/bug-ops/exarch/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/bug-ops/exarch/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/bug-ops/exarch/compare/v0.12.0...v0.13.0

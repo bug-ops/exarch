@@ -16,7 +16,7 @@ related:
 # Feature: Lean 4 executable models as a conformance oracle
 
 > [!info] Tracking
-> Rollout steps 1-2 implemented (pattern, select and run operations, differential test, CI job); steps 3-5 pending, tracked by [#1494](https://github.com/bug-ops/exarch/issues/1494). Tracked by [#1442](https://github.com/bug-ops/exarch/issues/1442). See [[tasks]].
+> Rollout steps 1-4 implemented (pattern, select and run operations, differential test, CI job, `Formal` tags, approved L1 statements and the gate); step 5 (required check) pending, tracked by [#1509](https://github.com/bug-ops/exarch/issues/1509). Tracked by [#1442](https://github.com/bug-ops/exarch/issues/1442). See [[tasks]].
 
 ## 1. Overview
 
@@ -322,7 +322,7 @@ Facts recorded from the implementing branch (#1494); requirement text above is u
 
 - Three L1 statements are traced in `formal/trace.yaml` (`023/FR-013`, `023/FR-021`, `030/FR-002`), with `sorry` proof stubs. The maintainer approved all three for the final digest (`formal/events/` holds the `formal_candidates_marked`, `formal_statements_proposed` and `statements_approved` events). The gate runs in `.github/workflows/formal.yml` and switches to strict mode by itself once an approval event exists.
 - 022 FR-020 is not traced; its contradiction with the model and the CLI was settled by #1508 (spec text changed, see FR-011).
-- Step 5 (T012) is open: making `Lean oracle` a required check is a repository settings action.
+- Step 5 (T012) is open: making `Lean oracle` a required check is a repository settings action, tracked by #1509.
 
 **Approved deviations**
 

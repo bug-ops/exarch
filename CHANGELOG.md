@@ -29,7 +29,7 @@ Entries without a prefix are `exarch-core`.
 - Creation keeps at most 64 directories open on Unix, so trees deeper than the descriptor limit work; a tree past the host path limit can now fail (#1519).
 - GNU sparse extraction is linear in the slot count, and hardlink extraction is no longer quadratic in target depth (#1534).
 - CI bans `ring`, enforces a dependency cooldown and runs the Lean oracle nightly (#1534).
-- Dependencies: `windows-sys` 0.101 and lockfile updates (PRNUM).
+- Dependencies: `windows-sys` 0.101 and lockfile updates (#1539).
 
 ### Fixed
 

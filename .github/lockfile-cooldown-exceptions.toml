@@ -7,3 +7,23 @@
 # name = "tokio"
 # version = "1.55.0"
 # reason = "fixes RUSTSEC-0000-0000"
+
+[[exception]]
+name = "zip"
+version = "9.10.1"
+reason = "taken into 0.15.0 on the maintainer decision; cooldown ends 2026-12-29"
+
+[[exception]]
+name = "thiserror"
+version = "2.0.24"
+reason = "taken into 0.15.0 on the maintainer decision; cooldown ends 2026-12-30"
+
+[[exception]]
+name = "thiserror-impl"
+version = "2.0.24"
+reason = "taken into 0.15.0 on the maintainer decision; cooldown ends 2026-12-30"
+
+[[exception]]
+name = "rtoolbox"
+version = "0.0.7"
+reason = "taken into 0.15.0 on the maintainer decision; cooldown ends 2026-12-29"

@@ -927,7 +927,9 @@ mod tests {
 
         assert!(decoded.block_password(blocks[0]).is_ok());
         for _ in 0..2 {
-            let refused = decoded.block_password(blocks[1]).unwrap_err();
+            let Err(refused) = decoded.block_password(blocks[1]) else {
+                panic!("a second derivation for the same block must be refused");
+            };
             let sevenz_rust2::Error::Io(error, _) = refused else {
                 panic!("expected an I/O error carrying the marker, got {refused:?}");
             };
@@ -1212,6 +1214,27 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
+    /// The writer refuses the raw-key power, so the header's AES property is
+    /// patched afterwards.
+    #[cfg(feature = "encryption")]
+    fn with_raw_key_header(mut bytes: Vec<u8>) -> Vec<u8> {
+        const AES_METHOD_ID: [u8; 4] = [0x06, 0xF1, 0x07, 0x01];
+        let offset = u64::from_le_bytes(*bytes[12..20].as_array().unwrap());
+        let start = SIGNATURE_HEADER_LEN + usize::try_from(offset).unwrap();
+        let coder = start
+            + bytes[start..]
+                .windows(AES_METHOD_ID.len())
+                .position(|window| window == AES_METHOD_ID)
+                .unwrap();
+        // Method ID, property size, then the byte holding the power.
+        bytes[coder + AES_METHOD_ID.len() + 1] |= 0x3F;
+        let next_crc = crc32(&bytes[start..]);
+        bytes[28..32].copy_from_slice(&next_crc.to_le_bytes());
+        let start_crc = crc32(&bytes[12..32]);
+        bytes[8..12].copy_from_slice(&start_crc.to_le_bytes());
+        bytes
+    }
+
     /// Serves one archive until the second seek to the end, which is where the
     /// prefetch starts, and another one after it.
     #[cfg(feature = "encryption")]
@@ -1257,7 +1280,7 @@ mod tests {
         )));
         let mut source = ChangingSource {
             first: Cursor::new(encrypted_header_archive(8)),
-            later: Cursor::new(encrypted_header_archive(0x3F)),
+            later: Cursor::new(with_raw_key_header(encrypted_header_archive(8))),
             end_seeks: 0,
         };
 

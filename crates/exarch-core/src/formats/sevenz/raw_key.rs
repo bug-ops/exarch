@@ -220,8 +220,7 @@ enum PairFailure {
 
 /// One distinct key (power, salt) of the archive, derived on first use.
 ///
-/// No `Debug`: the derived key lives here as a raw `Password`, which the
-/// library does not zeroize.
+/// No `Debug`: the derived key lives here as a raw `Password`.
 struct PairKey {
     params: DerivableParams,
     key: OnceLock<Result<Password, PairFailure>>,
@@ -255,9 +254,8 @@ enum BlockKey {
 /// Built once per header. Nothing here is derived at build time, so a
 /// selective extract pays only for the pairs of the blocks it decodes. A block
 /// that cannot be handed over is left as parsed and fails alone when decoded:
-/// it never affects the other blocks. The derived raw passwords are
-/// `sevenz_rust2::Password` values, which the library does not zeroize, so they
-/// live until the header is dropped.
+/// it never affects the other blocks. The derived raw passwords live until the
+/// header is dropped, where `sevenz-rust2` overwrites them.
 pub(crate) struct DecodeArchive {
     archive: Archive,
     pairs: HashMap<AesParams, Arc<PairKey>>,

@@ -149,11 +149,7 @@ impl FileInput {
         }
         // Only a missing `seekable` means a plain stream; an exception from it
         // (KeyboardInterrupt included) propagates.
-        let seekable = if obj.hasattr("seekable")? {
-            obj.call_method0("seekable")?.is_truthy()?
-        } else {
-            false
-        };
+        let seekable = obj.hasattr("seekable")? && obj.call_method0("seekable")?.is_truthy()?;
         let handle = PyHandle {
             obj: obj.clone().unbind(),
             failure: FailureSlot::default(),

@@ -7,9 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- `exarch-rs` requires Node.js 22 or later.
+- `list` and `verify` refuse an archive whose hardlink copies exceed the total size quota, as `extract` does.
+- `create` with a ZIP-family extension such as `.jar` or `.whl` fails with `InvalidConfiguration` instead of `InvalidArchive`.
+- `exarch-cli`: `--password-fd` on Linux reads the inherited descriptor from its current offset and moves it (open it again for each run), and fails on an empty nonblocking pipe.
+- A destination that is a file is `InvalidConfiguration` from `extract --sandbox` and `DestDir::new_or_create`, as without `--sandbox`.
+- With absolute paths allowed, an absolute hardlink target is relocated into the destination with or without a selection.
+
 ### Added
 
 - `Extension` and `PathComponentName` implement `FromStr` (#1540).
+- Python `CreationConfig.with_strip_prefix` and Node `CreationConfig.withStripPrefix`.
+- musl artifacts for the CLI and npm, Windows arm64 artifacts, and free-threaded Python wheels.
+- Build provenance for the CLI release archives.
+
+### Changed
+
+- Linux glibc artifacts need only glibc 2.28.
+- `exarch-cli`: `--sandbox` denies UDP on Landlock ABI 10.
+- CI and release use pinned pnpm 12, and the publish cooldown check covers `pnpm-lock.yaml` and `uv.lock`.
+- Dependabot updates `sevenz-rust2` and `lzma-rust2` together and proposes `windows-sys` updates again.
+
+### Fixed
+
+- `install.sh` installs the musl binary on musl and old glibc hosts and runs it before replacing an install.
+- `extract` reports a ZIP compression-ratio refusal ahead of a later listing error.
+- 7z extraction reports a file in place of a destination directory as `DestinationOccupied` before writing.
+- Extraction under a restrictive umask gives owner access to the parent directories it creates and to a destination it writes in place, and names the umask when it still fails.
+- `exarch-cli`: `--sandbox` reports the Landlock ABI of the running kernel.
 
 ### Changed
 

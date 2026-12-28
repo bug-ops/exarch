@@ -6,9 +6,9 @@
 //! Each fixture ships a committed `.stderr` snapshot that trybuild compares
 //! exactly (line/column plus rustc's help text), so this suite also pins
 //! *which* sealing mechanism rejects each attempt, not just that compilation
-//! failed. A future rustc wording change may require re-blessing the
-//! snapshots (delete the stale `.stderr` and re-run to regenerate under
-//! `wip/`, then move it back).
+//! failed. The snapshots follow the current stable toolchain: a rustc wording
+//! change requires re-blessing them (`TRYBUILD=overwrite`), and an older
+//! toolchain, the MSRV included, may then report a mismatch.
 
 #[test]
 fn ui() {

@@ -85,6 +85,16 @@ def test_explicit_format_overrides_the_extension(tmp_path, source):
     assert zipfile.is_zipfile(out)
 
 
+def test_zip_based_extension_is_a_configuration_error(tmp_path, source):
+    out = tmp_path / "bundle.jar"
+
+    with pytest.raises(exarch.InvalidConfigurationError, match=r"use \.zip") as info:
+        exarch.create_archive(out, [source])
+
+    assert info.value.setting == "creation_format"
+    assert not out.exists()
+
+
 def test_unknown_format_is_a_value_error(tmp_path, source):
     with pytest.raises(exarch.InvalidConfigurationError, match="not one of the allowed values"):
         exarch.create_archive(tmp_path / "o.tar", [source], format="rar")

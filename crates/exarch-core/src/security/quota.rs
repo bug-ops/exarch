@@ -1,7 +1,10 @@
 //! Extraction quota tracking and validation.
 
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
+use std::path::Path;
+use std::path::PathBuf;
 
 use crate::ArchiveError;
 use crate::Limit;
@@ -94,6 +97,28 @@ impl AdmittedSize {
 #[must_use]
 pub struct EntryCount(PhantomData<()>);
 
+/// The sizes of the files a run has landed, by resolved path: the bytes a
+/// hardlink to one of them copies.
+#[derive(Debug, Default)]
+pub(crate) struct LandedSizes(HashMap<PathBuf, u64>);
+
+impl LandedSizes {
+    /// Records the file written at `landing`, over any recorded before.
+    pub(crate) fn insert(&mut self, landing: PathBuf, size: u64) {
+        self.0.insert(landing, size);
+    }
+
+    /// Records the file at `landing` unless one is recorded there, as a run
+    /// that skips a repeated name keeps the first.
+    pub(crate) fn keep_first(&mut self, landing: &Path, size: u64) {
+        self.0.entry(landing.to_path_buf()).or_insert(size);
+    }
+
+    pub(crate) fn get(&self, landing: &Path) -> Option<u64> {
+        self.0.get(landing).copied()
+    }
+}
+
 /// Tracks resource usage during extraction.
 #[derive(Debug, Default)]
 #[cfg_attr(
@@ -181,12 +206,36 @@ impl QuotaTracker {
         config: &SecurityConfig,
     ) -> Result<QuotaPermit> {
         drop(count);
-
-        check_file_size(size, config.max_file_size)?;
-        self.add_bytes(size)?;
-        self.check_total_size(config)?;
+        self.charge_copy(size, config)?;
 
         Ok(QuotaPermit::new(size))
+    }
+
+    /// Charges the `size` bytes of the copy a counted entry makes, for a run
+    /// that writes nothing and so needs no permit.
+    ///
+    /// # Errors
+    ///
+    /// As [`charge`](Self::charge).
+    pub(crate) fn charge_copy(&mut self, size: u64, config: &SecurityConfig) -> Result<()> {
+        check_file_size(size, config.max_file_size)?;
+        self.add_bytes(size)?;
+        self.check_total_size(config)
+    }
+
+    /// Whether `copies` of at most `largest` bytes each are sure to fit the
+    /// total size limit.
+    pub(crate) fn admits_copies(
+        &self,
+        copies: usize,
+        largest: u64,
+        config: &SecurityConfig,
+    ) -> bool {
+        u64::try_from(copies)
+            .ok()
+            .and_then(|copies| copies.checked_mul(largest))
+            .and_then(|bytes| bytes.checked_add(self.bytes_written))
+            .is_some_and(|total| config.max_total_size.admits(total))
     }
 
     /// Reserves quota capacity without enforcing the per-file size limit.

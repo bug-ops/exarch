@@ -15,7 +15,7 @@
 | `--tar-sparse <refuse\|expand>` | refuse | TAR only. Under `expand` a sparse entry is verified without generating its holes: only the archived bytes are read, and a truncated or corrupt payload fails the run. See [formats.md](formats.md). |
 | `--repeated-paths <keep-first\|refuse>` | keep-first | Under `refuse` a repeated landing is a `HIGH` `Security Policy` issue (`sub_code` `REPEATED_PATH`, `relaxable_by` `repeated_paths`), also for a ZIP name repeat under both `--zip-consistency` policies (there it replaces the `Duplicate Entry` finding). |
 | `--sandbox`, `--password-file` / `--password-fd` / `--password-prompt` | as `extract` | See [extract.md](extract.md). |
-| `--parallel-decode-memory`, `--max-files`, `--max-total-size`, `--max-file-size`, `--max-compression-ratio`, `--allow-solid-archives` | as `list` | File count and total size fail with `QuotaExceeded` past the cap. |
+| `--parallel-decode-memory`, `--max-files`, `--max-total-size`, `--max-file-size`, `--max-compression-ratio`, `--allow-solid-archives` | as `list` | File count and total size fail with `QuotaExceeded` past the cap. With `--allow-hardlinks`, a hardlink whose copy of its target passes `--max-total-size` is instead a `HIGH` `Quota Exceeded` issue on that link (exit `1`), as `extract` refuses it. |
 
 `verify` has no `--max-path-depth`, `--banned-component`, `--allow-absolute-paths`, or `--allow-world-writable`; those are evaluated by `extract` alone.
 

@@ -5,6 +5,7 @@ use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 
 use exarch_core::ArchiveError as CoreError;
+use exarch_core::BoundaryPath;
 use exarch_core::CompressionLevel;
 use exarch_core::ConfigProblem;
 use exarch_core::ConfigSetting;
@@ -44,6 +45,7 @@ use crate::mirror::mirror_into_core;
 use crate::report::MAX_SAFE_INTEGER;
 use crate::report::saturating_i64;
 use crate::report::saturating_u32;
+use crate::utils::boundary_path;
 
 /// Parses a JavaScript byte count: a negative, fractional, non-finite or
 /// out-of-range value and zero are refusals naming `setting`.
@@ -1445,6 +1447,28 @@ impl CreationConfig {
         Ok(self)
     }
 
+    /// Sets the prefix stripped from entry names, or `null` to strip nothing.
+    ///
+    /// The prefix is compared by whole path components with the name of each
+    /// entry below its source directory; a name that does not start with it is
+    /// kept as it is.
+    ///
+    /// # Errors
+    ///
+    /// Throws `SECURITY_VIOLATION` for a path with a null byte or one over 4096
+    /// bytes. A creation throws `INVALID_CONFIGURATION` (`setting` is
+    /// `strip_prefix`) when the prefix is the whole name of a file.
+    #[napi(js_name = "withStripPrefix")]
+    pub fn with_strip_prefix(&mut self, env: Env, prefix: Either<String, Null>) -> Result<&Self> {
+        let prefix = match prefix {
+            Either::A(prefix) => Some(prefix),
+            Either::B(_) => None,
+        };
+        self.try_set_strip_prefix(prefix.as_deref())
+            .map_err(|err| err.into_js_error(env))?;
+        Ok(self)
+    }
+
     /// Adds an exclude pattern.
     ///
     /// Files matching this pattern will be skipped. Patterns are globs: `*` and
@@ -1535,9 +1559,27 @@ impl CreationConfig {
             .map(ToString::to_string)
             .collect()
     }
+
+    /// The prefix stripped from entry names, or `null`.
+    #[napi(getter)]
+    pub fn get_strip_prefix(&self) -> Option<String> {
+        self.inner
+            .strip_prefix
+            .as_deref()
+            .map(|prefix| prefix.to_string_lossy().into_owned())
+    }
 }
 
 impl CreationConfig {
+    /// Env-free core of `withStripPrefix`; `None` strips nothing.
+    fn try_set_strip_prefix(&mut self, prefix: Option<&str>) -> std::result::Result<(), CoreError> {
+        self.inner.strip_prefix = prefix
+            .map(boundary_path)
+            .transpose()?
+            .map(BoundaryPath::into_path_buf);
+        Ok(())
+    }
+
     /// Env-free core of `addExcludePattern`.
     fn try_add_exclude_pattern(&mut self, pattern: &str) -> std::result::Result<(), CoreError> {
         let pattern = exarch_core::EntryPattern::try_from(pattern)?;
@@ -1994,6 +2036,7 @@ impl VerificationOptions {
 )]
 mod tests {
     use exarch_core::MAX_CONFIG_ENTRY_LENGTH;
+    use exarch_core::MAX_PATH_LENGTH;
     use std::assert_matches;
 
     use super::*;
@@ -2787,6 +2830,18 @@ mod tests {
         config.try_set_max_file_size(None).unwrap();
         assert_eq!(config.get_max_file_size(), None);
         assert_eq!(config.as_core().max_file_size, Limit::Unbounded);
+    }
+
+    #[test]
+    fn test_creation_config_strip_prefix_is_checked_and_cleared() {
+        let mut config = CreationConfig::new();
+        config.try_set_strip_prefix(Some("base")).unwrap();
+        for refused in ["a\0b".to_owned(), "x".repeat(MAX_PATH_LENGTH + 1)] {
+            assert!(config.try_set_strip_prefix(Some(&refused)).is_err());
+        }
+        assert_eq!(config.get_strip_prefix().as_deref(), Some("base"));
+        config.try_set_strip_prefix(None).unwrap();
+        assert_eq!(config.as_core().strip_prefix, None);
     }
 
     #[test]

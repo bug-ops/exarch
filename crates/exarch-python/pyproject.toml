@@ -27,6 +27,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Free Threading :: 2 - Beta",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
     "Topic :: Security",
@@ -45,7 +46,14 @@ Issues = "https://github.com/bug-ops/exarch/issues"
 # Wheel build tool: uv.lock is the source for the release workflow and CI.
 # `[build-system].requires` above must carry the same exact version; the
 # `check-maturin-pin` CI step fails when they drift.
-release = ["maturin==1.16.0"]
+build = ["maturin==1.16.0"]
+# Linux release builds: zig links the artifacts against the glibc baseline and
+# builds the musl ones. cargo-zigbuild publishes no Windows wheel.
+release = [
+    { include-group = "build" },
+    "cargo-zigbuild==0.25.1; sys_platform == 'linux'",
+    "ziglang==0.17.1; sys_platform == 'linux'",
+]
 # Bundled into musllinux wheels inside the build container only (release.yml).
 release-musl = ["patchelf==0.19.3.0"]
 # CI dependency vulnerability scanner (binding-security job in ci.yml); kept in
@@ -57,7 +65,7 @@ dev = [
     "Pygments>=2.20.0",
     "mypy>=2.0",
     "ruff==0.17.8",
-    { include-group = "release" },
+    { include-group = "build" },
 ]
 
 [tool.maturin]

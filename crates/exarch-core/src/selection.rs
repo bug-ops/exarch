@@ -46,6 +46,7 @@ use crate::security::fs_view::PathModel;
 use crate::security::hardlink::NotExtractedTarget;
 use crate::security::hardlink::hardlink_target_missing;
 use crate::security::validator::NodeKind;
+use crate::types::safe_symlink::has_root_or_prefix;
 
 pub(crate) use landing_name::LandingName;
 
@@ -475,7 +476,9 @@ impl EntrySelection {
         target: &Path,
         absolute: Admit,
     ) -> Result<TargetMapping<'_>> {
-        if self.is_default() {
+        // An admitted root is dropped below, whether or not there is a
+        // selection.
+        if self.is_default() && !(absolute.is_allowed() && has_root_or_prefix(target)) {
             return Ok(TargetMapping::Unchanged);
         }
         let mut root = PathBuf::new();
@@ -1475,6 +1478,23 @@ mod tests {
             selection.map_link_target(Path::new("/top/orig"), Admit::Refuse).unwrap(),
             TargetMapping::Mapped(path) if path == Path::new("/orig")
         );
+    }
+
+    #[test]
+    fn the_default_selection_drops_only_an_admitted_root() {
+        let selection = EntrySelection::default();
+        assert_matches!(
+            selection.map_link_target(Path::new("/top/orig"), Admit::Allow).unwrap(),
+            TargetMapping::Mapped(path) if path == Path::new("top/orig")
+        );
+        for (target, absolute) in [("/top/orig", Admit::Refuse), ("top/orig", Admit::Allow)] {
+            assert_matches!(
+                selection
+                    .map_link_target(Path::new(target), absolute)
+                    .unwrap(),
+                TargetMapping::Unchanged
+            );
+        }
     }
 
     #[test]

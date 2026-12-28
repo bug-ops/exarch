@@ -457,6 +457,9 @@ impl From<sevenz_rust2::Error> for ArchiveError {
 mod link_walk_tests;
 
 #[cfg(test)]
+mod occupied_parent_tests;
+
+#[cfg(test)]
 mod parallel_tests;
 
 #[cfg(test)]

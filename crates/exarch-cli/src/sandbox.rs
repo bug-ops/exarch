@@ -37,8 +37,10 @@
 //! turns into a failure. The status is [`SandboxStatus::Enforced`] only when
 //! the kernel handles every filesystem right of ABI v3, Linux 6.2 (create,
 //! write, remove, rename, link, read-file, execute, truncate); network rights
-//! (v4) and newer rights are handled when present and never required; chmod,
-//! chown, xattr and utimens are not covered by Landlock at all.
+//! (TCP from v4, UDP from v10) and newer rights are handled when present and
+//! never required; chmod, chown, xattr and utimens are not covered by Landlock
+//! at all. The reported ABI is the one the kernel answers, capped at the newest
+//! one the `landlock` crate knows.
 
 #![cfg_attr(
     not(target_os = "linux"),
@@ -586,11 +588,11 @@ mod platform {
     use landlock::Access;
     use landlock::AccessFs;
     use landlock::AccessNet;
-    use landlock::CompatLevel;
-    use landlock::Compatible;
+    use landlock::LandlockStatus;
     use landlock::PathBeneath;
     use landlock::PathFd;
     use landlock::PathFdError;
+    use landlock::RestrictSelf;
     use landlock::RestrictSelfAttr;
     use landlock::RestrictionStatus;
     use landlock::Ruleset;
@@ -618,17 +620,6 @@ mod platform {
     /// it reports [`SandboxStatus::Partial`]. Newer rights are handled when the
     /// kernel has them and are never required.
     const ENFORCED_FROM: ABI = ABI::V3;
-    const NEWEST_FIRST: [ABI; 9] = [
-        ABI::V9,
-        ABI::V8,
-        ABI::V7,
-        ABI::V6,
-        ABI::V5,
-        ABI::V4,
-        ABI::V3,
-        ABI::V2,
-        ABI::V1,
-    ];
 
     enum Failure {
         Ruleset(RulesetError),
@@ -670,24 +661,27 @@ mod platform {
         SandboxStatus::Unavailable { reason }
     }
 
-    /// The newest ABI the running kernel handles completely, found without
-    /// restricting anything: a hard-requirement ruleset refuses a right the
-    /// kernel lacks, and building it makes no syscall that has an effect.
-    fn kernel_abi() -> Option<ABI> {
-        NEWEST_FIRST.into_iter().find(|&abi| {
-            Ruleset::default()
-                .set_compatibility(CompatLevel::HardRequirement)
-                .handle_access(AccessFs::from_all(abi))
-                .is_ok()
-        })
+    /// What the kernel allows, asked without restricting anything: applying no
+    /// flag and leaving `no_new_privs` alone makes no restrict call, and
+    /// reports the ABI the kernel answered the version query with.
+    pub(super) fn plan() -> Plan {
+        match RestrictSelf::default().no_new_privs(false).apply() {
+            Ok(probe) => plan_for(probe.landlock),
+            Err(error) => Plan::Skip(Failure::from(error).unavailable()),
+        }
     }
 
-    /// What the kernel allows, found without restricting anything.
-    pub(super) fn plan() -> Plan {
-        match kernel_abi() {
-            None => Plan::Skip(Unavailable::Disabled),
-            Some(abi) if abi < FLOOR => Plan::Skip(Unavailable::AbiTooOld),
-            Some(abi) => Plan::Restrict(abi),
+    /// The plan for a kernel in `status`. Its `effective_abi` is the kernel's
+    /// ABI, capped at the newest one the `landlock` crate knows.
+    fn plan_for(status: LandlockStatus) -> Plan {
+        match status {
+            LandlockStatus::NotEnabled | LandlockStatus::NotImplemented => {
+                Plan::Skip(Unavailable::Disabled)
+            }
+            LandlockStatus::Available { effective_abi, .. } if effective_abi < FLOOR => {
+                Plan::Skip(Unavailable::AbiTooOld)
+            }
+            LandlockStatus::Available { effective_abi, .. } => Plan::Restrict(effective_abi),
         }
     }
 
@@ -811,6 +805,58 @@ mod platform {
             AccessFs::ResolveUnix => AccessRight::ResolveUnix,
             _ => return None,
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::assert_matches;
+
+        use super::*;
+
+        const fn available(effective_abi: ABI) -> LandlockStatus {
+            LandlockStatus::Available {
+                effective_abi,
+                kernel_abi: None,
+            }
+        }
+
+        #[test]
+        fn a_kernel_without_landlock_or_below_the_floor_is_skipped() {
+            for status in [LandlockStatus::NotEnabled, LandlockStatus::NotImplemented] {
+                assert_matches!(plan_for(status), Plan::Skip(Unavailable::Disabled));
+            }
+            assert_matches!(
+                plan_for(available(ABI::V1)),
+                Plan::Skip(Unavailable::AbiTooOld)
+            );
+        }
+
+        #[test]
+        fn each_kernel_abi_is_restricted_and_reported_as_itself() {
+            for abi in [
+                ABI::V2,
+                ABI::V3,
+                ABI::V4,
+                ABI::V5,
+                ABI::V6,
+                ABI::V7,
+                ABI::V8,
+                ABI::V9,
+                ABI::V10,
+            ] {
+                let Plan::Restrict(planned) = plan_for(available(abi)) else {
+                    panic!("{abi:?} is restricted");
+                };
+                assert_eq!(planned, abi);
+                let reported = match predicted(planned) {
+                    SandboxStatus::Enforced { abi, .. } | SandboxStatus::Partial { abi, .. } => abi,
+                    SandboxStatus::Unavailable { reason } => panic!("{abi:?}: {reason}"),
+                };
+                assert_eq!(i32::from(reported.0.get()), abi as i32);
+            }
+            assert_matches!(predicted(ABI::V2), SandboxStatus::Partial { .. });
+            assert_matches!(predicted(ABI::V3), SandboxStatus::Enforced { .. });
+        }
     }
 }
 

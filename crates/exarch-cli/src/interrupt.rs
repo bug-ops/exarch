@@ -515,8 +515,8 @@ fn handle_stop(window: &Window, interrupt: &Interrupt, stop: Stop, exit: impl Fn
 }
 
 /// Whether the process inherited `signal` as ignored, read with a `sigaction`
-/// query that installs nothing. This is the CLI's only `unsafe`: neither std
-/// nor `signal-hook` can read a disposition.
+/// query that installs nothing. Neither std nor `signal-hook` can read a
+/// disposition, hence the `unsafe`.
 #[cfg(unix)]
 #[expect(unsafe_code, reason = "queries a signal disposition through libc")]
 fn ignored_on_entry(signal: std::ffi::c_int) -> bool {

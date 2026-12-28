@@ -151,14 +151,25 @@ fn inferred_creation_is_rejected_for_zip_family() {
         let output = dest.path().join(format!("out.{ext}"));
         let result = create_archive(&output, &[] as &[&str], &config);
         match result {
-            Err(ArchiveError::InvalidArchive(msg)) => {
+            Err(
+                err @ ArchiveError::InvalidConfiguration {
+                    setting: exarch_core::ConfigSetting::CreationFormat,
+                    ..
+                },
+            ) => {
+                let message = err.to_string();
                 assert!(
-                    msg.to_string().contains(ext),
-                    ".{ext} error should mention the extension (got: {msg})",
+                    message.contains(&format!(".{ext} ")),
+                    ".{ext} error should mention the extension (got: {message})",
+                );
+                assert!(
+                    !message.contains("OutputFile") && !message.contains("corrupt"),
+                    "{message}"
                 );
             }
             other => panic!(".{ext} should be rejected, got {other:?}"),
         }
+        assert!(!output.exists(), ".{ext} must not create a file");
     }
 }
 

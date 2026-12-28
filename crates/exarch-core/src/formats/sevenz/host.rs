@@ -4,6 +4,7 @@
 //! existing regular file through a temp file and a rename, so a decode failure
 //! cannot leave a truncated file where the original stood.
 
+use std::io::ErrorKind;
 use std::io::Read;
 use std::path::Path;
 
@@ -15,6 +16,8 @@ use super::write::lstat_dest;
 use super::write::refuse_undecoded_target_in;
 use super::write::write_file_direct;
 use super::write::write_file_with_permit;
+use crate::ArchiveError;
+use crate::ExistingFiles;
 use crate::OccupiedBy;
 use crate::Result;
 use crate::SecurityConfig;
@@ -53,6 +56,7 @@ use crate::security::validator::Gated;
 use crate::security::validator::LinkTargetSource;
 use crate::security::validator::ValidatorCore;
 use crate::selection::EntryShape;
+use crate::selection::LandingName;
 use crate::types::SafePath;
 use crate::types::SafeSymlink;
 use crate::types::safe_path::Unvetted;
@@ -329,13 +333,41 @@ struct HostPrePass<'a> {
     root: &'a PinnedRoot,
     config: &'a SecurityConfig,
     options: SinkOptions,
+    /// A symlink entry passed: under overwrite it may replace a file that a
+    /// later directory entry finds in its place.
+    symlink_seen: bool,
 }
 
-#[cfg(windows)]
 impl HostPrePass<'_> {
+    /// Only a file is final; an earlier entry may yet complete a refused link.
+    fn refuse_file_parent(&self, landing: &SafePath) -> Result<()> {
+        match DirWalker::new(self.config).vet_unwritten(self.root, &LandingName::of(landing)) {
+            Err(refusal @ ArchiveError::DestinationOccupied { .. }) => Err(refusal),
+            _ => Ok(()),
+        }
+    }
+
+    /// The symlink half of [`common::check_directory_occupant`].
+    fn refuse_symlink_at_directory(&self, rel: &Path) -> Result<()> {
+        if common::landing_is_free_or_directory(self.root, rel) {
+            return Ok(());
+        }
+        let dirs = DirWalker::new(self.config);
+        let held_by_symlink = dirs
+            .open_parent(self.root, rel)
+            .is_ok_and(|(parent, leaf)| matches!(parent.probe(leaf), Ok(Some(Occupant::Symlink))));
+        if held_by_symlink {
+            common::refuse_unadmitted_symlink_landing(self.root, dirs, rel, || {
+                OccupiedBy::Existing
+            })?;
+        }
+        Ok(())
+    }
+
     /// Refuses, before anything is written, a path that names an existing
     /// directory or file by an alternate 8.3 spelling. Any other failure of the
     /// walk is left to the write phase, which reports it.
+    #[cfg(windows)]
     fn refuse_alternate_spellings(&self, rel: &Path) -> Result<()> {
         if !short_name::has_shaped_component(rel) {
             return Ok(());
@@ -366,31 +398,45 @@ impl PrePass for HostPrePass<'_> {
         let rel = landing.as_path();
         #[cfg(windows)]
         self.refuse_alternate_spellings(rel)?;
-        if common::landing_is_free_or_directory(self.root, rel) {
-            return Ok(());
-        }
         let dirs = DirWalker::new(self.config);
-        let held_by_symlink = dirs
-            .open_parent(self.root, rel)
-            .is_ok_and(|(parent, leaf)| matches!(parent.probe(leaf), Ok(Some(Occupant::Symlink))));
-        if held_by_symlink {
-            common::refuse_unadmitted_symlink_landing(self.root, dirs, rel, || {
-                OccupiedBy::Existing
-            })?;
+        if self.options.existing_files == ExistingFiles::Overwrite && self.symlink_seen {
+            self.refuse_symlink_at_directory(rel)?;
+        } else {
+            common::check_directory_occupant(
+                self.root,
+                dirs,
+                rel,
+                OccupantPolicy::of(self.options),
+                |_| OccupiedBy::Existing,
+            )?;
         }
-        Ok(())
+        self.refuse_file_parent(landing)
     }
 
     fn symlink(&mut self, link: &SafePath, file: &sevenz_rust2::ArchiveEntry) -> Result<()> {
         common::require_symlink_creation()?;
-        refuse_undecoded_target_in(link, file, self.root.dest(), self.config, &HostFs)
+        refuse_undecoded_target_in(link, file, self.root.dest(), self.config, &HostFs)?;
+        self.symlink_seen = true;
+        Ok(())
     }
 
     fn file(&mut self, safe_path: &SafePath) -> Result<FilePlan> {
         #[cfg(windows)]
         self.refuse_alternate_spellings(safe_path.as_path())?;
         let dest_path = self.root.dest().join(safe_path);
-        let occupancy = DestOccupancy::probe_path(&dest_path)?;
+        let probed = DestOccupancy::probe_path(&dest_path);
+        match &probed {
+            // A file parent reads as a vacant name on Windows.
+            Ok(occupancy) if !occupancy.is_occupied() => self.refuse_file_parent(safe_path)?,
+            // The write cannot get past this either, so every verdict of the
+            // walk stands.
+            Err(error) if error.kind() == ErrorKind::NotADirectory => {
+                DirWalker::new(self.config)
+                    .vet_unwritten(self.root, &LandingName::of(safe_path))?;
+            }
+            _ => {}
+        }
+        let occupancy = probed?;
         if occupancy.is_occupied() {
             let action = OccupantPolicy::of(self.options).on_occupant(
                 EntryShape::File,
@@ -436,6 +482,7 @@ impl SevenZTarget for SevenZHostTarget<'_> {
             root: self.inner.root(),
             config,
             options,
+            symlink_seen: false,
         };
         run(&mut pre)
     }

@@ -4,6 +4,7 @@ use crate::cli::BannedComponentsArg;
 use crate::cli::DecodeReuseArg;
 use crate::cli::ExtractArgs;
 use crate::cli::ListToken;
+use crate::commands::CommandError;
 use crate::commands::CommandResult;
 use crate::commands::Outcome;
 use crate::commands::security_config;
@@ -512,24 +513,21 @@ fn destination_for_sandbox(
     mode: WriteMode,
     output_dir: &Path,
     archive: &Path,
-) -> Result<Option<Box<StagingReservation>>> {
+) -> Result<Option<Box<StagingReservation>>, CommandError> {
     if !cfg!(target_os = "linux") || !matches!(preflight, Some(ExtractPreflight::Destination(_))) {
         return Ok(None);
     }
+    let advised = |err: ArchiveError| {
+        convert_error_with_advice(Operation::Extract, err, archive, &mode.write_advice())
+    };
     if route == ExtractRoute::Stream(Requested::InPlace) {
-        let reservation = StagingReservation::reserve(output_dir).map_err(|err| {
-            convert_error_with_advice(
-                Operation::Extract,
-                as_unstaged(err),
-                archive,
-                &mode.write_advice(),
-            )
-        })?;
+        let reservation =
+            StagingReservation::reserve(output_dir).map_err(|err| advised(as_unstaged(err)))?;
         return Ok(Some(Box::new(reservation)));
     }
     // The grant needs a directory to attach to; core creates it with the same
     // call for an unsandboxed in-place run.
-    DestDir::new_or_create(output_dir)?;
+    DestDir::new_or_create(output_dir).map_err(advised)?;
     Ok(None)
 }
 

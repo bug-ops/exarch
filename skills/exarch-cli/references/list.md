@@ -8,7 +8,7 @@
 |---|---|---|
 | `-l, --long` | off | Per-entry type, size, mode, timestamps, link targets. Sizes count regular files only (links and directories show `0`). |
 | `-H, --human-readable` | off | Text mode only; requires `--long` (`-H` alone is exit `2`). `--json` always emits raw bytes. |
-| `--max-files` / `--max-total-size` / `--max-file-size` | 10000 / 500 MiB / 50 MiB | Hard limits; `QuotaExceeded` past them, never truncation. Entries that `extract --allowed-extensions` skips still count toward `--max-files`, but not toward size limits. |
+| `--max-files` / `--max-total-size` / `--max-file-size` | 10000 / 500 MiB / 50 MiB | Hard limits; `QuotaExceeded` past them, never truncation. Entries that `extract --allowed-extensions` skips still count toward `--max-files`, but not toward size limits. With `--allow-hardlinks`, each hardlink `extract` would create in an empty destination also counts the size of its target toward `--max-total-size`, as `extract` copies it. |
 | `--max-compression-ratio` | 100 | As `extract`. |
 | `--allow-solid-archives` | off | List solid 7z (higher memory). |
 | `--allow-symlinks` / `--allow-hardlinks` | off | As `extract`: they set the link dispositions of the [selection preview](#selection-preview), so a link shows `[refused]` unless `extract` with the same flags would place it. `--allow-symlinks` implies `--read-link-targets`. |

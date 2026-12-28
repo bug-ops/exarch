@@ -248,7 +248,12 @@ describe('createArchive output handling', () => {
 
   it('format overrides the extension, so a ZIP-based name is written as a plain ZIP', () => {
     const outputPath = path.join(tempDir, 'bundle.apk');
-    assert.throws(() => createArchiveSync(outputPath, [sourceDir]));
+    assert.throws(() => createArchiveSync(outputPath, [sourceDir]), {
+      code: 'INVALID_CONFIGURATION',
+      setting: 'creation_format',
+      message: /use \.zip/,
+    });
+    assert.strictEqual(fs.existsSync(outputPath), false);
     createArchiveSync(outputPath, [sourceDir], null, { format: 'Zip' });
     assert.strictEqual(listArchiveSync(outputPath).format, 'Zip');
   });

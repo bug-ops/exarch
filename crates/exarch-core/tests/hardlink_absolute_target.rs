@@ -1,6 +1,6 @@
-//! Under a selection, an absolute hardlink target is relocated, selected and
-//! stripped like an entry name where absolute paths are allowed, and keeps its
-//! root, so the validator refuses it, where they are not.
+//! An absolute hardlink target is relocated, selected and stripped like an
+//! entry name where absolute paths are allowed, with a selection or without
+//! one, and keeps its root, so the validator refuses it, where they are not.
 
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
@@ -11,12 +11,15 @@ mod sink_support;
 use std::assert_matches;
 
 use exarch_core::ArchiveError;
+use exarch_core::Disposition;
 use exarch_core::ExtractRequest;
+use exarch_core::Malformation;
 use exarch_core::PathRewrite;
 use exarch_core::SecurityConfig;
 use exarch_core::StripComponents;
 use exarch_core::VerificationStatus;
 use exarch_core::Violation;
+use exarch_core::list_archive;
 use exarch_core::verify_archive;
 use tempfile::TempDir;
 
@@ -134,5 +137,68 @@ fn verify_judges_an_absolute_target_as_extract_does() {
         let report = verify_archive(&archive, &config(allow)).unwrap();
 
         assert_eq!(report.status(), status, "allow_absolute_paths = {allow}");
+    }
+}
+
+/// A configuration that allows hardlinks and absolute paths, without a
+/// selection or with one that leaves every entry as it was.
+fn whole_archive_configs() -> [SecurityConfig; 2] {
+    let none = SecurityConfig::default()
+        .with_allow_hardlinks(true)
+        .with_allow_absolute_paths(true);
+    let no_op = none.clone().try_add_exclude("nomatch").unwrap();
+    [none, no_op]
+}
+
+fn hardlink_to(target: &str) -> (TempDir, std::path::PathBuf) {
+    let work = TempDir::new().unwrap();
+    let archive = work.path().join("a.tar");
+    let bytes = sink_support::tar_archive(&[
+        sink_support::tar_file("t", b"x\n"),
+        sink_support::tar_hardlink("h", target),
+    ]);
+    std::fs::write(&archive, bytes).unwrap();
+    (work, archive)
+}
+
+#[test]
+fn a_selection_that_matches_nothing_does_not_change_the_verdict_on_an_absolute_target() {
+    for config in whole_archive_configs() {
+        let (work, archive) = hardlink_to("/t");
+        let out = work.path().join("out");
+
+        ExtractRequest::new(&config)
+            .extract(&archive, &out)
+            .unwrap();
+
+        assert_eq!(std::fs::read(out.join("h")).unwrap(), b"x\n");
+        let manifest = list_archive(&archive, &config).unwrap();
+        assert!(
+            manifest
+                .dispositions(&config)
+                .all(|(_, disposition)| matches!(disposition, Disposition::Extract(_)))
+        );
+        let report = verify_archive(&archive, &config).unwrap();
+        assert_eq!(report.status(), VerificationStatus::Pass);
+    }
+}
+
+#[test]
+fn an_absolute_target_outside_the_destination_resolves_inside_it_and_is_missing() {
+    for config in whole_archive_configs() {
+        let (work, archive) = hardlink_to("/elsewhere/outside.txt");
+        let out = work.path().join("out");
+
+        let error = ExtractRequest::new(&config)
+            .extract(&archive, &out)
+            .unwrap_err();
+
+        assert_matches!(
+            root(&error),
+            ArchiveError::InvalidArchive(Malformation::HardlinkTargetAbsent { .. })
+        );
+        assert!(!out.join("h").exists());
+        let report = verify_archive(&archive, &config).unwrap();
+        assert_eq!(report.status(), VerificationStatus::Fail);
     }
 }

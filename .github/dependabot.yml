@@ -11,20 +11,20 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 10
-    ignore:
-      # #854: a lone direct bump leaves two windows-sys versions and fails
-      # cargo-deny `multiple-versions`; move it together with the transitive users.
-      - dependency-name: "windows-sys"
-        versions: [">=0.62"]
     labels:
       - "dependencies"
       - "rust"
     commit-message:
       prefix: "chore"
       include: "scope"
-    # Group minor and patch updates; the wildcard also moves lzma-rust2 and
-    # sevenz-rust2 together, avoiding the duplicate graph of #830.
     groups:
+      # A 0.x minor bump is outside `minor-and-patch`, and either crate alone
+      # fails cargo-deny `multiple-versions` (#830, #1586). The first matching
+      # group wins, so this one stays first.
+      sevenz:
+        patterns:
+          - "sevenz-rust2"
+          - "lzma-rust2"
       minor-and-patch:
         patterns:
           - "*"
@@ -46,11 +46,6 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 10
-    ignore:
-      # #854: also needed here, because fuzz updates rewrite the root manifest
-      # through the exarch-core path dependency (#1416).
-      - dependency-name: "windows-sys"
-        versions: [">=0.62"]
     labels:
       - "dependencies"
       - "rust"
@@ -58,6 +53,11 @@ updates:
       prefix: "chore"
       include: "scope"
     groups:
+      # Same pair as in the root entry.
+      sevenz:
+        patterns:
+          - "sevenz-rust2"
+          - "lzma-rust2"
       minor-and-patch:
         patterns:
           - "*"

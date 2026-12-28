@@ -822,6 +822,9 @@ fn problem_hint(problem: &ConfigProblem) -> Option<&'static str> {
             "Choose a destination that is a real directory, or one that does not exist yet."
         }
         ConfigProblem::ReplacesProtectedPath { .. } => "Choose a different destination directory.",
+        ConfigProblem::RequiresExtraStructure { .. } => {
+            "Give the output a .zip name, or build the package with the tool made for its format."
+        }
         ConfigProblem::Zero
         | ConfigProblem::Negative
         | ConfigProblem::NotFinite
@@ -1576,6 +1579,7 @@ mod tests {
             ConfigProblem::NotCreatable {
                 format: ExtractOnlyFormat::SevenZ,
             },
+            ConfigProblem::RequiresExtraStructure { extension: "jar" },
             ConfigProblem::TooLong { max: 1, got: 2 },
             ConfigProblem::ContainsNul,
             ConfigProblem::PatternRefused {

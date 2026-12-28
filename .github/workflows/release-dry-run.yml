@@ -1,0 +1,97 @@
+name: Release Dry Run
+
+# Builds the release artifacts on pull requests that change how they are built,
+# so that a broken target shows up before a tag. Nothing is published, and no
+# job here is a required check.
+on:
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/workflows/release-build.yml'
+      - '.github/workflows/release-dry-run.yml'
+      - '.github/scripts/release-*.sh'
+      - '.github/scripts/check-glibc-floor.sh'
+      - '.github/scripts/check-pnpm-pinned.sh'
+      # The files that pin the build tools and the npm package gate
+      - 'crates/exarch-python/pyproject.toml'
+      - 'crates/exarch-python/uv.lock'
+      - 'crates/exarch-python/Cargo.toml'
+      - 'crates/exarch-node/package.json'
+      - 'crates/exarch-node/pnpm-lock.yaml'
+      - 'crates/exarch-node/scripts/check-package.mjs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  version:
+    name: Read the version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - id: version
+        run: echo "version=$(grep -m 1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')" >> "$GITHUB_OUTPUT"
+
+  python:
+    needs: version
+    uses: ./.github/workflows/release-build.yml
+    with:
+      component: python
+      version: ${{ needs.version.outputs.version }}
+
+  cli:
+    needs: version
+    uses: ./.github/workflows/release-build.yml
+    with:
+      component: cli
+      version: ${{ needs.version.outputs.version }}
+
+  node:
+    needs: version
+    uses: ./.github/workflows/release-build.yml
+    with:
+      component: node
+      version: ${{ needs.version.outputs.version }}
+
+  npm-package:
+    name: Pack the npm package
+    needs: node
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          package-manager-cache: false
+          node-version: '24'
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: crates/exarch-node/package.json
+
+      - name: Check that pnpm did not update itself
+        run: .github/scripts/check-pnpm-pinned.sh
+
+      - name: Download all bindings
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: bindings
+          pattern: bindings-*
+
+      - name: Pack and check the npm package
+        run: .github/scripts/release-pack-npm.sh bindings

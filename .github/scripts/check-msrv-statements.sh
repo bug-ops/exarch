@@ -14,8 +14,6 @@ PATTERNS=(
   "^msrv = \"${VERSION}\""
   "Install Rust ${VERSION}"
   "toolchain: \"${VERSION}\""
-  "rustup toolchain install ${VERSION}"
-  "rustup override set ${VERSION}"
   "Rust version: ${VERSION}"
 )
 

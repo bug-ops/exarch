@@ -17,7 +17,6 @@ pub(crate) use memory::SinkReuse;
 pub(crate) use memory::SinkUsage;
 pub use memory::extract_reader_to_memory;
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io;
 use std::io::Read;
@@ -77,6 +76,7 @@ use crate::security::permissions::CreateMode;
 use crate::security::permissions::SanitizedMode;
 use crate::security::quota::AdmittedSize;
 use crate::security::quota::EntryCount;
+use crate::security::quota::LandedSizes;
 use crate::security::validator::LinkTargetSource;
 use crate::security::validator::ValidatorCore;
 use crate::selection::Claimant;
@@ -617,7 +617,7 @@ pub(crate) struct SinkTarget<'a, S: EntrySink> {
     tree: VirtualTree,
     core: ValidatorCore<'a>,
     /// Bytes of every file or materialized hardlink, by resolved path.
-    sizes: HashMap<PathBuf, u64>,
+    sizes: LandedSizes,
     /// Resolved paths of the directories already delivered, so one a later
     /// entry names over an implied parent is delivered once, whatever the
     /// entry order.
@@ -646,7 +646,7 @@ impl<'a, S: EntrySink> SinkTarget<'a, S> {
             model,
             tree,
             core: ValidatorCore::new(config),
-            sizes: HashMap::new(),
+            sizes: LandedSizes::default(),
             announced: HashSet::new(),
             pending_links: Vec::new(),
             copy_buffer: CopyBuffer::new(),
@@ -733,22 +733,27 @@ impl<'a, S: EntrySink> SinkTarget<'a, S> {
     pub(crate) const fn model(&self) -> PathModel {
         self.model
     }
+}
 
-    /// Where a hardlink target ends up once every symlink on it is followed.
-    fn resolved_target(&self, link: &Path, target: &Path) -> Result<PathBuf> {
-        let canonical = self
-            .tree
-            .canonicalize(&self.root.as_path().join(target), &self.root)
-            .map_err(ArchiveError::Io)?;
-        match canonical {
-            Containment::Within(path) => path
-                .strip_prefix(self.root.as_path())
-                .map(Path::to_path_buf)
-                .map_err(|_| hardlink_target_missing(target)),
-            Containment::Escapes => Err(ArchiveError::HardlinkEscape {
-                path: link.to_path_buf(),
-            }),
-        }
+/// Where the target of the hardlink `link` ends up once every symlink on it is
+/// followed.
+pub(crate) fn resolved_link_target(
+    link: &Path,
+    target: &Path,
+    root: &VirtualRoot,
+    tree: &VirtualTree,
+) -> Result<PathBuf> {
+    let canonical = tree
+        .canonicalize(&root.as_path().join(target), root)
+        .map_err(ArchiveError::Io)?;
+    match canonical {
+        Containment::Within(path) => path
+            .strip_prefix(root.as_path())
+            .map(Path::to_path_buf)
+            .map_err(|_| hardlink_target_missing(target)),
+        Containment::Escapes => Err(ArchiveError::HardlinkEscape {
+            path: link.to_path_buf(),
+        }),
     }
 }
 
@@ -1085,11 +1090,11 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
             };
         }
 
-        let resolved_target = self.resolved_target(link.as_path(), target.as_path())?;
+        let resolved_target =
+            resolved_link_target(link.as_path(), target.as_path(), &self.root, &self.tree)?;
         let size = self
             .sizes
             .get(&resolved_target)
-            .copied()
             .ok_or_else(|| hardlink_target_missing(target.as_path()))?;
         self.core.charge_hardlink(counted, size).map(drop)?;
 

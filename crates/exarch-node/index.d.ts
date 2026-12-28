@@ -706,6 +706,20 @@ export declare class CreationConfig {
    */
   withMaxFileSize(size: number | null): this
   /**
+   * Sets the prefix stripped from entry names, or `null` to strip nothing.
+   *
+   * The prefix is compared by whole path components with the name of each
+   * entry below its source directory; a name that does not start with it is
+   * kept as it is.
+   *
+   * # Errors
+   *
+   * Throws `SECURITY_VIOLATION` for a path with a null byte or one over 4096
+   * bytes. A creation throws `INVALID_CONFIGURATION` (`setting` is
+   * `strip_prefix`) when the prefix is the whole name of a file.
+   */
+  withStripPrefix(prefix: string | null): this
+  /**
    * Adds an exclude pattern.
    *
    * Files matching this pattern will be skipped. Patterns are globs: `*` and
@@ -754,6 +768,8 @@ export declare class CreationConfig {
   get maxFileSize(): number | null
   /** List of exclude patterns. */
   get excludePatterns(): Array<string>
+  /** The prefix stripped from entry names, or `null`. */
+  get stripPrefix(): string | null
 }
 
 /**

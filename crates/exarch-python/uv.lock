@@ -98,6 +98,19 @@ filecache = [
 ]
 
 [[package]]
+name = "cargo-zigbuild"
+version = "0.25.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "ziglang" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e0/e6/80e41f3d0ed7ac8c87c189ae84e4d60d14fe1576beef177b8210b14ca229/cargo_zigbuild-0.25.1-py3-none-manylinux1_i686.manylinux_2_5_i686.whl", hash = "sha256:cb8bd454c0f4a063c0e6c3e22958653f6ee225399cc3c3bbe86e527882791762", size = 1706552, upload-time = "2026-12-19T00:50:24.446Z" },
+    { url = "https://files.pythonhosted.org/packages/42/67/e710130e2dee4b73f6016585025eb41aa6076cd68cd20a5bc6ea3ce97a92/cargo_zigbuild-0.25.1-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:629980ec64a07528b21e0493efe88780fe7faec40a473e25fcbfcff65261b76d", size = 1671448, upload-time = "2026-12-19T00:50:25.722Z" },
+    { url = "https://files.pythonhosted.org/packages/07/4d/00e5bcebc3f36cc6ead6ecfd0e2fc0cbf229ee05e7675f9d5e57cdfff6ae/cargo_zigbuild-0.25.1-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:1d6647f41e8557538f15504031eb1029ca61b7e6d892dcadb01bb03a15a3abd2", size = 1546545, upload-time = "2026-12-19T00:50:31.735Z" },
+]
+
+[[package]]
 name = "certifi"
 version = "2026.11.20"
 source = { registry = "https://pypi.org/simple" }
@@ -419,6 +432,9 @@ version = "0.15.0"
 source = { editable = "." }
 
 [package.dev-dependencies]
+build = [
+    { name = "maturin" },
+]
 ci-audit = [
     { name = "pip-audit" },
 ]
@@ -431,7 +447,9 @@ dev = [
     { name = "ruff" },
 ]
 release = [
+    { name = "cargo-zigbuild", marker = "sys_platform == 'linux'" },
     { name = "maturin" },
+    { name = "ziglang", marker = "sys_platform == 'linux'" },
 ]
 release-musl = [
     { name = "patchelf" },
@@ -440,6 +458,7 @@ release-musl = [
 [package.metadata]
 
 [package.metadata.requires-dev]
+build = [{ name = "maturin", specifier = "==1.16.0" }]
 ci-audit = [{ name = "pip-audit", specifier = "==2.10.1" }]
 dev = [
     { name = "maturin", specifier = "==1.16.0" },
@@ -449,7 +468,11 @@ dev = [
     { name = "pytest-cov", specifier = ">=7.0" },
     { name = "ruff", specifier = "==0.17.8" },
 ]
-release = [{ name = "maturin", specifier = "==1.16.0" }]
+release = [
+    { name = "cargo-zigbuild", marker = "sys_platform == 'linux'", specifier = "==0.25.1" },
+    { name = "maturin", specifier = "==1.16.0" },
+    { name = "ziglang", marker = "sys_platform == 'linux'", specifier = "==0.17.1" },
+]
 release-musl = [{ name = "patchelf", specifier = "==0.19.3.0" }]
 
 [[package]]
@@ -1144,4 +1167,18 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/d4/a4/bbf89623456fed491a6620fb1983795ae40d3bdd29baa3816895f4047240/urllib3-2.8.1.tar.gz", hash = "sha256:e7d3300530d62cdca7358781619e2d9ec169098e948ec0a2c5bef45b652f6b95", size = 538743, upload-time = "2026-12-15T06:58:42.355Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2a/6c/4df62db7d535c9b55abf7dfc92f86f15234eb82f7f45ce9ffc2be9f70743/urllib3-2.8.1-py3-none-any.whl", hash = "sha256:12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435", size = 137362, upload-time = "2026-12-15T06:58:41.065Z" },
+]
+
+[[package]]
+name = "ziglang"
+version = "0.17.1"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/cb/db/1f9ae88f9399801f49e2ca297998a9e8602c23c724616e5d770b4f808b8e/ziglang-0.17.1-py3-none-manylinux_2_12_i686.manylinux2010_i686.musllinux_1_1_i686.whl", hash = "sha256:d0549d5db63961ad9ed83ef628a45e3309542410dbcb6010116f4f2a3274d966", size = 104647428, upload-time = "2026-11-05T12:12:13.784Z" },
+    { url = "https://files.pythonhosted.org/packages/59/e3/2a34676370a11c36b7cd04ffb2439c1089c0530cf4b01408c77cf7f8d9c3/ziglang-0.17.1-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl", hash = "sha256:ea6cc5d87b033cf0aedfbc8f9549a908cae6c50ac31f1698188fa48a74524b54", size = 101083562, upload-time = "2026-11-05T12:12:21.302Z" },
+    { url = "https://files.pythonhosted.org/packages/91/72/bb7c4f098ba3e535fa2ebefd9f26327ba63fb0672562959255cb5dd37aff/ziglang-0.17.1-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64.whl", hash = "sha256:b7c5f02fccd40f89b999ee16a1f5ddced56e6182370f8affe494bcf8a28cf07e", size = 98063064, upload-time = "2026-11-05T12:12:28.786Z" },
+    { url = "https://files.pythonhosted.org/packages/7c/c8/c7c2cc2da982743373a87ea115b9a5c8509396766fe1e29e49cbc19fd6b1/ziglang-0.17.1-py3-none-manylinux_2_17_armv7l.manylinux2014_armv7l.musllinux_1_1_armv7l.whl", hash = "sha256:7ec229ead4a08f3bc537ed33fa8c0f811739b81a0d05afbea89db30afb4df1cc", size = 99097266, upload-time = "2026-11-05T12:12:43.789Z" },
+    { url = "https://files.pythonhosted.org/packages/04/af/b1fdcbe505ebbdc49dcc0ccd119d09d224694bdfdf112abd09a1b7d2b703/ziglang-0.17.1-py3-none-manylinux_2_17_ppc64le.manylinux2014_ppc64le.musllinux_1_1_ppc64le.whl", hash = "sha256:d3bf27478d4593f2df7daf5c59b616a543b8f9e2cc9235bef84d8e54862a4334", size = 107462392, upload-time = "2026-11-05T12:12:54.4Z" },
+    { url = "https://files.pythonhosted.org/packages/de/da/c3e542f85d324cf7b785bbbd5c0c7b955d0e3fb6e78a0b1a33a0590b611f/ziglang-0.17.1-py3-none-manylinux_2_17_s390x.manylinux2014_s390x.musllinux_1_1_s390x.whl", hash = "sha256:87f24e5cdca55f5d47c1e20570eebb61a53957fafe4c35c69740e13affe407ba", size = 107081281, upload-time = "2026-11-05T12:13:04.825Z" },
+    { url = "https://files.pythonhosted.org/packages/ed/47/03065971cc3300b6b470bda327e4871f4751cdc593c36b12d6bf367b2749/ziglang-0.17.1-py3-none-manylinux_2_31_riscv64.musllinux_1_1_riscv64.whl", hash = "sha256:d65ae4223b0c351cb3b4596262b8d9773acc9ca94ef8ea9b5fe3ddfa07dd204f", size = 101457615, upload-time = "2026-11-05T12:13:14.73Z" },
 ]

@@ -3,7 +3,10 @@
  */
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
-const { CreationConfig } = require('../index.js');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { CreationConfig, createArchiveSync, listArchiveSync } = require('../index.js');
 
 describe('CreationConfig', () => {
   describe('constructor', () => {
@@ -238,6 +241,62 @@ describe('CreationConfig', () => {
       assert.throws(() => new CreationConfig().withCompressionLevel(NaN), {
         message: /got a non-finite number/,
       });
+    });
+  });
+
+  describe('stripPrefix', () => {
+    it('is null by default and round-trips through the builder', () => {
+      const config = new CreationConfig();
+      assert.strictEqual(config.stripPrefix, null);
+      assert.strictEqual(config.withStripPrefix('base/dir'), config);
+      assert.strictEqual(config.stripPrefix, 'base/dir');
+      config.withStripPrefix(null);
+      assert.strictEqual(config.stripPrefix, null);
+    });
+
+    it('applies the boundary checks and keeps the previous prefix', () => {
+      const config = new CreationConfig().withStripPrefix('base');
+      for (const refused of ['a\0b', 'x'.repeat(4097)]) {
+        assert.throws(() => config.withStripPrefix(refused), { code: 'SECURITY_VIOLATION' });
+      }
+      assert.strictEqual(config.stripPrefix, 'base');
+    });
+
+    it('strips the prefix from entry names at creation', () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'exarch-strip-'));
+      try {
+        const source = path.join(root, 'src');
+        fs.mkdirSync(path.join(source, 'nested', 'deep'), { recursive: true });
+        fs.writeFileSync(path.join(source, 'nested', 'deep', 'a.txt'), 'alpha');
+        const output = path.join(root, 'out.tar');
+
+        createArchiveSync(output, [source], new CreationConfig().withStripPrefix('nested'));
+
+        const names = listArchiveSync(output).entries.map((entry) => entry.path);
+        assert.deepStrictEqual(names.map((name) => name.replace(/\/$/, '')).sort(), [
+          'deep',
+          'deep/a.txt',
+        ]);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('refuses a prefix that is the whole name of a file', () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'exarch-strip-'));
+      try {
+        const source = path.join(root, 'src');
+        fs.mkdirSync(source);
+        fs.writeFileSync(path.join(source, 'a.txt'), 'alpha');
+        const config = new CreationConfig().withStripPrefix('a.txt');
+
+        assert.throws(() => createArchiveSync(path.join(root, 'out.tar'), [source], config), {
+          code: 'INVALID_CONFIGURATION',
+          setting: 'strip_prefix',
+        });
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
     });
   });
 });

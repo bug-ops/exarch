@@ -16,6 +16,7 @@
 
 mod acl;
 mod adopt;
+mod create_path;
 mod dir;
 mod hold;
 #[cfg(unix)]
@@ -54,6 +55,7 @@ use crate::formats::pinned_dir::VettedDir;
 use crate::report::Narrowed;
 use crate::security::fs_view::Occupant;
 use adopt::Adoption;
+pub(crate) use create_path::CreatedDirs;
 use dir::Seed;
 use dir::StagingDir;
 use dir::StagingSite;
@@ -347,13 +349,27 @@ pub(crate) fn extract_staged(
         });
     }
     match options.staging {
-        Staging::InPlace => extract(output_dir.into(), options, progress),
+        Staging::InPlace => extract(output_dir.into(), options, progress)
+            .map_err(|error| explaining_umask_in_place(output_dir, error)),
         Staging::Atomic => extract_atomic(output_dir, options, progress, extract),
         Staging::AtomicReplace => match replace::resolve(output_dir, archive)? {
             Some(target) => replace::run(target, options, progress, extract),
             None => extract_atomic(output_dir, options, progress, extract),
         },
     }
+}
+
+/// The umask explanation for an extraction straight into `output_dir`; the
+/// error stays as it is when the destination cannot be opened.
+#[cfg(unix)]
+fn explaining_umask_in_place(output_dir: &Path, error: ArchiveError) -> ArchiveError {
+    dir::explaining_umask(|| VettedDir::open_path(&output_dir.canonicalize()?), error)
+}
+
+/// Platforms without Unix modes have no umask to explain.
+#[cfg(not(unix))]
+const fn explaining_umask_in_place(_output_dir: &Path, error: ArchiveError) -> ArchiveError {
+    error
 }
 
 /// The options a staging directory is extracted under.
@@ -381,10 +397,6 @@ impl AtomicDestination {
     /// symlinked `output_dir` is renamed onto its target and the staging
     /// directory is on the target's filesystem. For a destination that is
     /// absent the parent is created and canonicalized.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "creates the parent of a destination that is only opened after the rename"
-    )]
     fn resolve(output_dir: &Path) -> Result<Self> {
         let refuse = |problem| ArchiveError::InvalidConfiguration {
             setting: ConfigSetting::OutputPath,
@@ -418,7 +430,7 @@ impl AtomicDestination {
             }
             let name = LeafBuf::of(output_dir).ok_or_else(|| refuse(ConfigProblem::NoParent))?;
             let parent = parent_or_cwd(output_dir);
-            std::fs::create_dir_all(parent).map_err(|e| {
+            CreatedDirs::create(parent).map_err(|e| {
                 ArchiveError::destination_not_accessible(
                     output_dir,
                     DestinationStep::Create,

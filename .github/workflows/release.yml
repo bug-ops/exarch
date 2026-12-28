@@ -101,247 +101,50 @@ jobs:
 
   # Build Python wheels for multiple platforms
   build-python-wheels:
-    name: Build Python Wheels (${{ matrix.platform.name }})
+    name: Build Python Wheels
     needs: validate
-    runs-on: ${{ matrix.platform.os }}
-    timeout-minutes: 45
+    uses: ./.github/workflows/release-build.yml
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          # Linux x86_64
-          - name: linux-x86_64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-
-          # Linux aarch64
-          - name: linux-aarch64
-            os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-
-          # Linux x86_64 (musl)
-          - name: linux-musl-x86_64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            musl-image: ghcr.io/rust-cross/rust-musl-cross:x86_64-musl@sha256:3f1010eb48311dfde5d51f011163451940af34bd317355c4a8652ce6b4b61051
-
-          # Linux aarch64 (musl)
-          - name: linux-musl-aarch64
-            os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-            musl-image: ghcr.io/rust-cross/rust-musl-cross:aarch64-musl@sha256:02e790506c5f15a533bc05b3af8719b16a8a2314480f6f0fdc0166432035d9b4
-
-          # macOS x86_64
-          - name: macos-x86_64
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-
-          # macOS aarch64 (Apple Silicon)
-          - name: macos-aarch64
-            os: macos-latest
-            target: aarch64-apple-darwin
-
-          # Windows x86_64
-          - name: windows-x86_64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-          targets: ${{ matrix.platform.target }}
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: '3.11'
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: 0.13.7
-
-      - name: Install maturin
-        shell: bash
-        working-directory: crates/exarch-python
-        run: |
-          uv export --locked --no-emit-project --only-group release -o "$RUNNER_TEMP/python-release-requirements.txt"
-          uv pip install --system --require-hashes --no-build -r "$RUNNER_TEMP/python-release-requirements.txt"
-
-      - name: Setup cross-compilation (Linux aarch64)
-        if: matrix.platform.name == 'linux-aarch64'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-
-      # The image digest is the multi-arch index digest of the tag, resolved with
-      # `docker buildx imagetools inspect`. Dependabot does not update it; bump by hand.
-      - name: Build wheels (musl)
-        if: matrix.platform.musl-image
-        shell: bash
-        working-directory: crates/exarch-python
-        env:
-          IMAGE: ${{ matrix.platform.musl-image }}
-          TARGET: ${{ matrix.platform.target }}
-        run: |
-          MATURIN_BIN="$(readlink -f "$(command -v maturin)")"
-          file "$MATURIN_BIN" | tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
-          MUSL_REQUIREMENTS="$RUNNER_TEMP/python-release-musl-requirements.txt"
-          uv export --locked --no-emit-project --only-group release-musl -o "$MUSL_REQUIREMENTS"
-          docker run --rm \
-            -e TARGET -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e WORKSPACE="$GITHUB_WORKSPACE" \
-            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
-            -v "$MATURIN_BIN:/usr/local/bin/maturin:ro" \
-            -v "$MUSL_REQUIREMENTS:/tmp/release-musl-requirements.txt:ro" \
-            -w "$GITHUB_WORKSPACE/crates/exarch-python" \
-            "$IMAGE" bash -euo pipefail -c '
-              fix_owner() {
-                chown -R "$HOST_UID:$HOST_GID" "$WORKSPACE/target" "$WORKSPACE/crates/exarch-python/wheels" \
-                  || echo "warning: chown of build outputs failed" >&2
-              }
-              trap fix_owner EXIT
-              rm -rf "$RUSTUP_HOME/toolchains"
-              rustup toolchain install 1.100 --profile minimal
-              rustup override set 1.100
-              rustup target add "$TARGET"
-              python3 -m pip install --user --require-hashes --only-binary :all: -r /tmp/release-musl-requirements.txt
-              export PATH="$PATH:$HOME/.local/bin"
-              maturin build --release --strip --out wheels -i python3.11 --target "$TARGET" --compatibility musllinux_1_2
-            '
-
-      - name: Build wheels
-        if: ${{ !matrix.platform.musl-image }}
-        working-directory: crates/exarch-python
-        shell: bash
-        env:
-          TARGET: ${{ matrix.platform.target }}
-        run: maturin build --release --target "$TARGET" --strip --out wheels -i python3.11
-
-      - name: Upload wheels
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: wheels-${{ matrix.platform.name }}
-          path: crates/exarch-python/wheels/*.whl
-          retention-days: 7
+    with:
+      component: python
+      version: ${{ needs.validate.outputs.version }}
 
   # Build exarch-cli binaries for multiple platforms
   build-cli-binaries:
-    name: Build CLI Binary (${{ matrix.platform.name }})
+    name: Build CLI Binaries
     needs: validate
-    runs-on: ${{ matrix.platform.os }}
-    timeout-minutes: 45
+    uses: ./.github/workflows/release-build.yml
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          # Linux x86_64
-          - name: linux-x86_64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: tar.gz
+    with:
+      component: cli
+      version: ${{ needs.validate.outputs.version }}
 
-          # Linux aarch64
-          - name: linux-aarch64
-            os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-            archive: tar.gz
-
-          # macOS x86_64
-          - name: macos-x86_64
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-            archive: tar.gz
-
-          # macOS aarch64 (Apple Silicon)
-          - name: macos-aarch64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            archive: tar.gz
-
-          # Windows x86_64
-          - name: windows-x86_64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
-
+  # Provenance of the CLI archives. A job of its own: the build jobs run
+  # dependency build scripts and must not be able to request a signing identity.
+  attest-cli:
+    name: Attest CLI Archives
+    needs: build-cli-binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write  # Sigstore signing identity
+      attestations: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Download CLI binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          persist-credentials: false
+          path: dist
+          pattern: cli-*
+          merge-multiple: true
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          toolchain: stable
-          targets: ${{ matrix.platform.target }}
-
-      - name: Setup cross-compilation (Linux aarch64)
-        if: matrix.platform.name == 'linux-aarch64'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-
-      - name: Build exarch-cli
-        shell: bash
-        env:
-          TARGET: ${{ matrix.platform.target }}
-        run: cargo build -p exarch-cli --release --target "$TARGET"
-
-      - name: Package archive (Unix)
-        if: matrix.platform.archive == 'tar.gz'
-        env:
-          VERSION: ${{ needs.validate.outputs.version }}
-          TARGET: ${{ matrix.platform.target }}
-        run: |
-          NAME="exarch-${VERSION}-${TARGET}"
-          STAGE="$(mktemp -d)/${NAME}"
-          mkdir -p "$STAGE"
-          cp "target/${TARGET}/release/exarch" "$STAGE/"
-          cp LICENSE-MIT LICENSE-APACHE README.md "$STAGE/"
-          tar -C "$(dirname "$STAGE")" -czf "${NAME}.tar.gz" "${NAME}"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
-          else
-            shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
-          fi
-
-      - name: Package archive (Windows)
-        if: matrix.platform.archive == 'zip'
-        shell: pwsh
-        env:
-          VERSION: ${{ needs.validate.outputs.version }}
-          TARGET: ${{ matrix.platform.target }}
-        run: |
-          $Name = "exarch-$Env:VERSION-$Env:TARGET"
-          $Stage = Join-Path $Env:RUNNER_TEMP $Name
-          New-Item -ItemType Directory -Path $Stage | Out-Null
-          Copy-Item "target/$Env:TARGET/release/exarch.exe" -Destination $Stage
-          Copy-Item LICENSE-MIT, LICENSE-APACHE, README.md -Destination $Stage
-          Compress-Archive -Path $Stage -DestinationPath "$Name.zip"
-          (Get-FileHash "$Name.zip" -Algorithm SHA256).Hash.ToLower() + "  $Name.zip" | Out-File -Encoding ascii "$Name.zip.sha256"
-
-      - name: Upload CLI archive
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: cli-${{ matrix.platform.name }}
-          path: |
-            exarch-*.tar.gz
-            exarch-*.tar.gz.sha256
-            exarch-*.zip
-            exarch-*.zip.sha256
-          retention-days: 7
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
 
   # Publish Python wheels to PyPI using Trusted Publishing (OIDC)
   # Setup: https://docs.pypi.org/trusted-publishers/adding-a-publisher/
@@ -375,88 +178,14 @@ jobs:
 
   # Build Node.js native addons for multiple platforms
   build-node-bindings:
-    name: Build Node.js Bindings (${{ matrix.platform.name }})
+    name: Build Node.js Bindings
     needs: validate
-    runs-on: ${{ matrix.platform.os }}
-    timeout-minutes: 45
+    uses: ./.github/workflows/release-build.yml
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          # Linux x86_64
-          - name: linux-x86_64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-
-          # Linux aarch64
-          - name: linux-aarch64
-            os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-
-          # macOS x86_64
-          - name: macos-x86_64
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-
-          # macOS aarch64 (Apple Silicon)
-          - name: macos-aarch64
-            os: macos-latest
-            target: aarch64-apple-darwin
-
-          # Windows x86_64
-          - name: windows-x86_64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-          targets: ${{ matrix.platform.target }}
-
-      - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          package-manager-cache: false
-          node-version: '22'
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: 10
-
-      - name: Setup cross-compilation (Linux aarch64)
-        if: matrix.platform.name == 'linux-aarch64'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-
-      - name: Install dependencies
-        working-directory: crates/exarch-node
-        run: pnpm install --frozen-lockfile
-
-      - name: Build native addon
-        working-directory: crates/exarch-node
-        shell: bash
-        env:
-          TARGET: ${{ matrix.platform.target }}
-        run: pnpm run build --target "$TARGET"
-
-      - name: Upload bindings
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: bindings-${{ matrix.platform.name }}
-          path: |
-            crates/exarch-node/*.node
-            crates/exarch-node/index.d.ts
-          retention-days: 7
+    with:
+      component: node
+      version: ${{ needs.validate.outputs.version }}
 
   # Publish Node.js package to npm using Trusted Publishing (OIDC)
   # Setup: https://docs.npmjs.com/trusted-publishers/
@@ -486,7 +215,10 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 10
+          package_json_file: crates/exarch-node/package.json
+
+      - name: Check that pnpm did not update itself
+        run: .github/scripts/check-pnpm-pinned.sh
 
       - name: Download all bindings
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -494,34 +226,11 @@ jobs:
           path: bindings
           pattern: bindings-*
 
-      - name: Prepare npm package
-        working-directory: crates/exarch-node
-        run: |
-          for platform_dir in ../../bindings/bindings-*; do
-            cp -v "$platform_dir"/*.node .
-          done
-          cp -v ../../bindings/bindings-linux-x86_64/index.d.ts .
-
-          ls -lh *.node index.js index.d.ts
-
-      - name: Install dependencies
-        working-directory: crates/exarch-node
-        run: pnpm install --frozen-lockfile
-
-      - name: Pack the npm package
+      # No dependency is installed in the job that holds the publish identity:
+      # packing and the gate need none.
+      - name: Pack and check the npm package
         id: npm-pack
-        working-directory: crates/exarch-node
-        run: |
-          PACK_DIR="$(mktemp -d)"
-          pnpm pack --pack-destination "$PACK_DIR"
-          TARBALL="$(ls "$PACK_DIR"/*.tgz)"
-          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
-
-      - name: Check the npm package contents
-        working-directory: crates/exarch-node
-        run: node scripts/check-package.mjs "$TARBALL"
-        env:
-          TARBALL: ${{ steps.npm-pack.outputs.tarball }}
+        run: .github/scripts/release-pack-npm.sh bindings
 
       - name: Check whether this version is already on npm
         id: npm-version
@@ -545,7 +254,7 @@ jobs:
   # Create GitHub Release with artifacts
   github-release:
     name: Create GitHub Release
-    needs: [validate, publish-crates, publish-python, publish-node, build-cli-binaries]
+    needs: [validate, publish-crates, publish-python, publish-node, build-cli-binaries, attest-cli]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -625,14 +334,15 @@ jobs:
 
           ## Artifacts
 
-          - Python wheels for Linux (x86_64, aarch64), Linux musl (x86_64, aarch64), macOS (x86_64, aarch64), Windows (x86_64)
-          - Node.js native addons for Linux (x86_64, aarch64), macOS (x86_64, aarch64), Windows (x86_64)
-          - CLI binaries for Linux (x86_64, aarch64), macOS (x86_64, aarch64), Windows (x86_64) as
+          - Python wheels (abi3, cp314t, abi3t) for Linux glibc 2.28+ and musl (x86_64, aarch64), macOS (x86_64, aarch64), Windows (x86_64, aarch64)
+          - Node.js native addons for Linux glibc 2.28+ and musl (x86_64, aarch64), macOS (x86_64, aarch64), Windows (x86_64, aarch64)
+          - CLI binaries for Linux glibc 2.28+ and musl (x86_64, aarch64), macOS (x86_64, aarch64), Windows (x86_64, aarch64) as
             \`exarch-$VERSION-<target>.tar.gz\` / \`.zip\` with \`.sha256\` checksums, plus \`install.sh\`
+          - Verify a CLI archive with \`gh attestation verify <archive> -R bug-ops/exarch\`
           - Published to [crates.io](https://crates.io/crates/exarch-core), [PyPI](https://pypi.org/project/exarch), and [npm](https://www.npmjs.com/package/exarch-rs)
           EOF
 
-      - name: Create Release
+      - name: Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -656,28 +366,12 @@ jobs:
           done
           assets=("${wheels[@]}" "${addons[@]}" "${archives[@]}" "${checksums[@]}" scripts/install.sh)
 
-          title="Release v$VERSION"
-          lookup_err=$(mktemp)
-          status=$(gh api --include "repos/$GH_REPO/releases/tags/$TAG" 2>"$lookup_err" | awk 'NR == 1 { print $2 }') || true
-          case "$status" in
-            200)
-              gh release upload "$TAG" --clobber "${assets[@]}"
-              gh release edit "$TAG" --title "$title" --notes-file changelog.txt
-              ;;
-            404)
-              gh release create "$TAG" --verify-tag --title "$title" --notes-file changelog.txt "${assets[@]}"
-              ;;
-            *)
-              echo "::error::release lookup for $TAG failed (HTTP status: ${status:-none}); not creating or editing"
-              cat "$lookup_err" >&2
-              exit 1
-              ;;
-          esac
+          .github/scripts/release-publish-github.sh "$TAG" "Release v$VERSION" changelog.txt "${assets[@]}"
 
   # Final success check
   release-success:
     name: Release Success
-    needs: [publish-crates, publish-python, publish-node, github-release]
+    needs: [publish-crates, publish-python, publish-node, attest-cli, github-release]
     runs-on: ubuntu-latest
     if: always()
     permissions: {}
@@ -687,12 +381,14 @@ jobs:
           PUBLISH_CRATES_RESULT: ${{ needs.publish-crates.result }}
           PUBLISH_PYTHON_RESULT: ${{ needs.publish-python.result }}
           PUBLISH_NODE_RESULT: ${{ needs.publish-node.result }}
+          ATTEST_CLI_RESULT: ${{ needs.attest-cli.result }}
           GITHUB_RELEASE_RESULT: ${{ needs.github-release.result }}
         run: |
           REQUIRED_JOBS=(
             "$PUBLISH_CRATES_RESULT"
             "$PUBLISH_PYTHON_RESULT"
             "$PUBLISH_NODE_RESULT"
+            "$ATTEST_CLI_RESULT"
             "$GITHUB_RELEASE_RESULT"
           )
 

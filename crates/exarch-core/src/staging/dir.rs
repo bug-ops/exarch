@@ -25,6 +25,8 @@ use super::adopt::Adoption;
 #[cfg(unix)]
 use super::adopt::DirMode;
 #[cfg(unix)]
+use super::adopt::probe_dir_mode;
+#[cfg(unix)]
 use super::io_context;
 use crate::ArchiveError;
 use crate::DestinationStep;
@@ -270,7 +272,7 @@ pub(super) fn list_entries(dir: &impl std::os::fd::AsFd) -> io::Result<Vec<std::
 /// when a freshly created `0700` staging directory cannot be used because
 /// the umask stripped owner bits.
 #[cfg(unix)]
-fn umask_error(mode: DirMode) -> io::Error {
+pub(super) fn umask_error(mode: DirMode) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(
@@ -280,6 +282,38 @@ fn umask_error(mode: DirMode) -> io::Error {
             mode.as_u32()
         ),
     )
+}
+
+/// Names the process umask as the cause of a bare permission refusal when it
+/// leaves the directories the extraction creates without owner access, which
+/// no entry of the archive can then be written into. The umask is read by a
+/// throwaway directory made in the directory `probe_in` opens, and only for
+/// such a refusal.
+///
+/// Any other error, a refusal under a umask that keeps owner access, and one
+/// whose umask cannot be read are returned unchanged.
+#[cfg(unix)]
+pub(super) fn explaining_umask(
+    probe_in: impl FnOnce() -> io::Result<VettedDir>,
+    error: ArchiveError,
+) -> ArchiveError {
+    match error {
+        ArchiveError::PartialExtraction(partial) => {
+            let (cause, report, writes) = partial.into_parts();
+            ArchiveError::PartialExtraction(crate::Partial::new(
+                explaining_umask(probe_in, cause),
+                report,
+                writes,
+            ))
+        }
+        ArchiveError::Io(refusal) if refusal.kind() == io::ErrorKind::PermissionDenied => {
+            match probe_in().and_then(|dir| probe_dir_mode(&dir)) {
+                Ok(mode) if !mode.owner_has_full_access() => ArchiveError::Io(umask_error(mode)),
+                Ok(_) | Err(_) => ArchiveError::Io(refusal),
+            }
+        }
+        other => other,
+    }
 }
 
 /// Checks whether `name` failed to open because the process umask stripped
@@ -920,33 +954,10 @@ impl StagingDir {
         }
     }
 
-    /// Names the process umask as the cause of a bare permission refusal
-    /// when it leaves the directories the extraction creates without owner
-    /// access, which no entry of the archive can then be written into.
-    ///
-    /// Any other error, and a refusal under a umask that keeps owner access,
-    /// is returned unchanged.
+    /// [`explaining_umask`] for a run that extracted into this directory.
     #[cfg(unix)]
     pub(super) fn explaining_umask(&self, error: ArchiveError) -> ArchiveError {
-        match error {
-            ArchiveError::PartialExtraction(partial) => {
-                let (cause, report, writes) = partial.into_parts();
-                ArchiveError::PartialExtraction(crate::Partial::new(
-                    self.explaining_umask(cause),
-                    report,
-                    writes,
-                ))
-            }
-            ArchiveError::Io(refusal) if refusal.kind() == io::ErrorKind::PermissionDenied => {
-                match Self::probe_dir_mode(&self.pin) {
-                    Ok(mode) if !mode.owner_has_full_access() => {
-                        ArchiveError::Io(umask_error(mode))
-                    }
-                    Ok(_) | Err(_) => ArchiveError::Io(refusal),
-                }
-            }
-            other => other,
-        }
+        explaining_umask(|| VettedDir::reopen_at(self.pin.as_file()), error)
     }
 
     /// Platforms without Unix modes have no umask to explain.

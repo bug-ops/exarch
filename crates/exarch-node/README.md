@@ -32,7 +32,8 @@ bun add exarch-rs
 
 ## Requirements
 
-- Node.js >= 20
+- Node.js >= 22
+- A prebuilt addon for Linux (x86_64, aarch64) with glibc 2.28 or later or with musl, macOS (x86_64, aarch64) or Windows (x86_64, aarch64). Other platforms, Amazon Linux 2 (glibc 2.26) among them, are not supported.
 
 ### Runtime support
 
@@ -514,6 +515,12 @@ ancestors of a source directory, so for a source `src` write `build`, not
 `a,b`, a pattern with leading or trailing whitespace, an empty one, `..` or an
 absolute path, throws `INVALID_CONFIGURATION` with `setting: 'exclude_pattern'`
 instead of silently excluding nothing.
+
+### Strip prefix
+
+`CreationConfig.withStripPrefix(prefix)` (getter `stripPrefix`, `null` by default)
+removes a leading path from entry names, compared by whole components with each
+name below its source directory.
 
 ### Create options
 

@@ -7,6 +7,7 @@
 //! module derives the landing from the same validation and projection that
 //! `verify` and the sink use.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -17,10 +18,12 @@ use crate::EntrySelection;
 use crate::ExistingFiles;
 use crate::Malformation;
 use crate::OccupiedBy;
+use crate::QuotaResource;
 use crate::RepeatedPaths;
 use crate::Result;
 use crate::SecurityConfig;
 use crate::SkipKind;
+use crate::Uncompressed;
 use crate::closed_enum::closed_enum;
 use crate::error::Violation;
 use crate::formats::common::check_entry_name_limits;
@@ -39,6 +42,8 @@ use crate::inspection::manifest::ArchiveEntry;
 use crate::inspection::manifest::ArchiveManifest;
 use crate::inspection::manifest::LinkTarget;
 use crate::inspection::manifest::ManifestEntryKind;
+use crate::security::Compressed;
+use crate::security::EntrySize;
 use crate::security::context::ValidationContext;
 use crate::security::fs_view::CollisionRecording;
 use crate::security::fs_view::Conflict;
@@ -60,6 +65,8 @@ use crate::security::hardlink::LinkedTarget;
 use crate::security::hardlink::check_mapped_in;
 use crate::security::hardlink::require_hardlinks_allowed;
 use crate::security::hardlink::settle_on_tree;
+use crate::security::quota::LandedSizes;
+use crate::security::quota::QuotaTracker;
 use crate::security::validator::Gated;
 use crate::security::validator::route_validated;
 use crate::selection::Claimant;
@@ -69,6 +76,7 @@ use crate::selection::LandingClaims;
 use crate::selection::LandingName;
 use crate::selection::SelectionRun;
 use crate::sink::place_error;
+use crate::sink::resolved_link_target;
 use crate::types::SafePath;
 use crate::types::SafeSymlink;
 use crate::types::safe_path::Resolved;
@@ -616,6 +624,48 @@ impl ArchiveManifest {
         config: &SecurityConfig,
         volume: VolumeIdentity,
     ) -> impl Iterator<Item = (&'a ArchiveEntry, Result<Disposition>)> + use<'a> {
+        self.judge_entries(config, volume, None).into_iter()
+    }
+
+    /// Charges `quota`, which holds the listed entries, the bytes an extraction
+    /// into an empty destination copies for each hardlink it creates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArchiveError::QuotaExceeded`] at the first link over a limit.
+    pub(crate) fn charge_hardlinks(
+        &self,
+        config: &SecurityConfig,
+        quota: &mut QuotaTracker,
+    ) -> Result<()> {
+        let mut copies = Vec::new();
+        let judged = self.judge_entries(config, VolumeIdentity::default(), Some(&mut copies));
+        let mut sizes = LandedSizes::default();
+        for (entry, judgement) in &judged {
+            if let (ManifestEntryKind::File { size }, Ok(Disposition::Extract(landing))) =
+                (&entry.kind, judgement)
+            {
+                sizes.keep_first(landing.as_path(), size.0);
+            }
+        }
+        for (link, source) in copies {
+            if let Some(size) = sizes.get(&source) {
+                quota.charge_copy(size, config)?;
+                sizes.keep_first(&link, size);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::judgements`], collecting into `copies` the landing of every
+    /// hardlink extraction creates and of the file it copies, in the order
+    /// extraction creates them.
+    fn judge_entries<'a>(
+        &'a self,
+        config: &SecurityConfig,
+        volume: VolumeIdentity,
+        mut copies: Option<&mut Vec<(PathBuf, PathBuf)>>,
+    ) -> Vec<(&'a ArchiveEntry, Result<Disposition>)> {
         let root = VirtualRoot::new();
         let selection = self.selection();
         let mut tree = listing_tree(&root, config, selection);
@@ -660,27 +710,43 @@ impl ArchiveManifest {
                             entry: &entry.path,
                             landing: unvetted.as_path(),
                         };
-                        settle_on_tree(names, &plan, &state.claims, &root, config, &tree)
-                            .and_then(|_| vet(&unvetted, config, &root, &tree))
-                            .and_then(|safe| {
-                                land(entry, &safe, config, &root, &mut tree, &mut state)
-                            })
+                        let mut source = None;
+                        let judgement =
+                            settle_on_tree(names, &plan, &state.claims, &root, config, &tree)
+                                .and_then(|target| {
+                                    let link = unvetted.as_path();
+                                    source = copies.as_ref().and_then(|_| {
+                                        resolved_link_target(link, target.as_path(), &root, &tree)
+                                            .ok()
+                                    });
+                                    vet(&unvetted, config, &root, &tree)
+                                })
+                                .and_then(|safe| {
+                                    land(entry, &safe, config, &root, &mut tree, &mut state)
+                                });
+                        if let (Ok(Disposition::Extract(landing)), Some(source), Some(copies)) =
+                            (&judgement, source, copies.as_deref_mut())
+                        {
+                            copies.push((landing.as_path().to_path_buf(), source));
+                        }
+                        judgement
                     }
                 };
                 (entry, judgement)
             })
-            .collect::<Vec<_>>()
-            .into_iter()
+            .collect()
     }
 
     /// The first refusal a TAR or ZIP extraction raises at an entry's own
-    /// position (name, selection, policy, link target, landing) under the
-    /// `existing` files policy; `None` when no entry is refused that way.
+    /// position (name, selection, compression ratio, policy, link target,
+    /// landing) under the `existing` files policy; `None` when no entry is
+    /// refused that way.
     ///
     /// The entries may be a prefix of the archive, so a listing that stopped
     /// early can still say what extraction would refuse first; `unlisted` is
-    /// the entry it stopped inside, judged after them by what extraction checks
-    /// before quota and link target. The answer is `None` from the first entry
+    /// the entry it stopped inside and the error it stopped on, judged after
+    /// them by what extraction checks before quota and link target. The answer
+    /// is `None` from the first entry
     /// whose effect on an earlier one is unknown (a replacement, under
     /// [`ExistingFiles::Overwrite`] or with `existing` unknown), and from a
     /// symlink whose target the listing did not read, which extraction must
@@ -691,18 +757,32 @@ impl ArchiveManifest {
         &self,
         config: &SecurityConfig,
         existing: Option<ExistingFiles>,
-        unlisted: Option<&UnlistedEntry>,
+        declared_sizes: &DeclaredSizes,
+        unlisted: Option<(&UnlistedEntry, &ArchiveError)>,
     ) -> Option<ArchiveError> {
         let root = VirtualRoot::new();
         let selection = self.selection();
         let mut tree = listing_tree(&root, config, selection);
         let mut state = JudgeRun::new(config, selection, VolumeIdentity::default());
-        for entry in self.entries() {
-            let unvetted = match first_pass(entry, selection, config, &root, &tree) {
-                Ok(FirstPass::Place(unvetted)) => unvetted,
-                Ok(FirstPass::Skip(_) | FirstPass::Hardlink(..)) => continue,
+        for (index, entry) in self.entries().iter().enumerate() {
+            let size = declared_sizes.declared_size(index, entry);
+            let shape = entry.kind.shape();
+            let unvetted = match screen(&entry.path, shape, selection, config, &root, &tree) {
+                Ok(Gated::Admit(unvetted)) => unvetted,
+                Ok(Gated::Skip(_)) => continue,
                 Err(error) => return Some(error),
             };
+            // Extraction checks a symlink's ratio before its policy and target.
+            if matches!(entry.kind, ManifestEntryKind::Symlink { .. })
+                && let Err(error) = size.check_ratio(config)
+            {
+                return Some(error);
+            }
+            match check_link_target(entry, &unvetted, selection, config, &root, &tree) {
+                Ok(None) => {}
+                Ok(Some(_)) => continue,
+                Err(error) => return Some(error),
+            }
             if matches!(
                 entry.kind,
                 ManifestEntryKind::Symlink {
@@ -715,6 +795,16 @@ impl ArchiveManifest {
                 Ok(safe) => safe,
                 Err(error) => return Some(error),
             };
+            // A directory's ratio, and a file's once its name passed the
+            // extension filter, is checked before the repeat is judged.
+            let ratio_checked = match entry.kind {
+                ManifestEntryKind::Directory => true,
+                ManifestEntryKind::File { .. } => is_extension_allowed(safe.as_path(), config),
+                ManifestEntryKind::Symlink { .. } | ManifestEntryKind::Hardlink { .. } => false,
+            };
+            if ratio_checked && let Err(error) = size.check_ratio(config) {
+                return Some(error);
+            }
             if let Some(held) = tree.node_at(safe.as_path()) {
                 match repeat_over(&entry.kind, held, existing, config) {
                     Repeat::Judged => {}
@@ -735,7 +825,8 @@ impl ArchiveManifest {
                 Err(error) => return Some(error),
             }
         }
-        judge_unlisted(unlisted?, selection, config, &root, &tree).err()
+        let (unlisted, stopped_on) = unlisted?;
+        judge_unlisted(unlisted, stopped_on, selection, config, &root, &tree).err()
     }
 
     /// Everything extraction would create, entries and the directories it
@@ -813,23 +904,48 @@ impl ArchiveManifest {
     }
 }
 
+/// The uncompressed sizes of the listed symlinks and directories, by their
+/// position in the manifest, whose entries carry none.
+#[derive(Debug, Default)]
+pub(crate) struct DeclaredSizes(HashMap<usize, Uncompressed>);
+
+impl DeclaredSizes {
+    pub(crate) fn record(&mut self, position: usize, size: Uncompressed) {
+        self.0.insert(position, size);
+    }
+
+    /// The sizes extraction checks the ratio of the entry at `position` with.
+    fn declared_size(&self, position: usize, entry: &ArchiveEntry) -> EntrySize {
+        let uncompressed = self
+            .0
+            .get(&position)
+            .copied()
+            .unwrap_or_else(|| Uncompressed(entry.size()));
+        let compressed = entry.compression.entry_compressed_size().map(Compressed);
+        EntrySize::new(uncompressed, compressed)
+    }
+}
+
 /// An entry a listing stopped inside, which never reached the manifest.
 #[derive(Debug)]
 pub(crate) struct UnlistedEntry {
     path: PathBuf,
     shape: EntryShape,
+    size: EntrySize,
 }
 
 impl UnlistedEntry {
-    pub(crate) const fn new(path: PathBuf, shape: EntryShape) -> Self {
-        Self { path, shape }
+    pub(crate) const fn new(path: PathBuf, shape: EntryShape, size: EntrySize) -> Self {
+        Self { path, shape, size }
     }
 }
 
-/// The name and link policy checks extraction makes on `entry` before it
-/// charges its quota or reads its target.
+/// The name, compression ratio and link policy checks extraction makes on
+/// `entry` before it charges its quota or reads its target; `stopped_on` is
+/// the error the listing stopped on inside it.
 fn judge_unlisted(
     entry: &UnlistedEntry,
+    stopped_on: &ArchiveError,
     selection: &EntrySelection,
     config: &SecurityConfig,
     root: &VirtualRoot,
@@ -846,8 +962,33 @@ fn judge_unlisted(
         config,
     )?;
     match entry.shape {
-        EntryShape::Link(LinkKind::Symlink) => require_symlinks_allowed(config),
+        EntryShape::Link(LinkKind::Symlink) => {
+            entry.size.check_ratio(config)?;
+            require_symlinks_allowed(config)
+        }
         EntryShape::Link(LinkKind::Hardlink) => require_hardlinks_allowed(config),
+        // Extraction reserves a file's quota before its ratio, so a quota
+        // refusal of the listing stands.
+        EntryShape::File
+            if !matches!(stopped_on, ArchiveError::QuotaExceeded { .. })
+                && is_extension_allowed(unvetted.as_path(), config) =>
+        {
+            vet(&unvetted, config, root, tree)?;
+            entry.size.check_ratio(config)
+        }
+        // Extraction only counts a directory before its ratio, so a size
+        // refusal of the listing does not stand.
+        EntryShape::Directory
+            if !matches!(
+                stopped_on,
+                ArchiveError::QuotaExceeded {
+                    resource: QuotaResource::FileCount { .. }
+                }
+            ) =>
+        {
+            vet(&unvetted, config, root, tree)?;
+            entry.size.check_ratio(config)
+        }
         EntryShape::Directory | EntryShape::File => Ok(()),
     }
 }
@@ -1615,12 +1756,22 @@ mod tests {
         assert_hardlink_agrees(&[(b"a", FILE, ""), (b"d/hl", HARD, "../../a")], false);
     }
 
+    /// An absolute target is refused unless absolute paths are allowed, which
+    /// drops its root (#1550).
+    fn assert_absolute_hardlink_target(entries: &[(&[u8], tar::EntryType, &str)]) {
+        let allowing = config().with_allow_hardlinks(true);
+        let refusing = allowing.clone().with_allow_absolute_paths(false);
+        assert_hardlink_agrees_under(entries, &refusing, false);
+        assert_hardlink_agrees_under(entries, &allowing, true);
+    }
+
     #[test]
-    fn hardlink_with_an_absolute_target_is_refused_alike_at_its_position() {
-        assert_hardlink_agrees(
-            &[(b"a", FILE, ""), (b"d/hl", HARD, "/a"), (b"b", FILE, "")],
-            false,
-        );
+    fn hardlink_with_an_absolute_target_is_judged_alike_at_its_position() {
+        assert_absolute_hardlink_target(&[
+            (b"a", FILE, ""),
+            (b"d/hl", HARD, "/a"),
+            (b"b", FILE, ""),
+        ]);
     }
 
     #[test]
@@ -1639,8 +1790,8 @@ mod tests {
     }
 
     #[test]
-    fn hardlink_with_an_absolute_target_is_refused() {
-        assert_hardlink_agrees(&[(b"a", FILE, ""), (b"hl", HARD, "/a")], false);
+    fn hardlink_with_an_absolute_target_follows_the_absolute_path_policy() {
+        assert_absolute_hardlink_target(&[(b"a", FILE, ""), (b"hl", HARD, "/a")]);
     }
 
     #[test]
@@ -1779,25 +1930,34 @@ mod tests {
 
     #[test]
     fn first_pass_refusal_is_the_first_refusal_before_any_occupied_path() {
+        let sizes = DeclaredSizes::default();
         let refused = manifest_of(&[("a", file()), ("../evil", file())]);
         assert_matches!(
-            refused.first_pass_refusal(&config(), None, None),
+            refused.first_pass_refusal(&config(), None, &sizes, None),
             Some(ArchiveError::PathTraversal { .. })
         );
 
         let blocked = manifest_of(&[("a", file()), ("a/x", file())]);
-        assert!(blocked.first_pass_refusal(&config(), None, None).is_some());
+        assert!(
+            blocked
+                .first_pass_refusal(&config(), None, &sizes, None)
+                .is_some()
+        );
 
         let merged = manifest_of(&[
             ("d", ManifestEntryKind::Directory),
             ("d", ManifestEntryKind::Directory),
             ("../evil", file()),
         ]);
-        assert!(merged.first_pass_refusal(&config(), None, None).is_some());
+        assert!(
+            merged
+                .first_pass_refusal(&config(), None, &sizes, None)
+                .is_some()
+        );
 
         let repeated = manifest_of(&[("a", file()), ("a", file()), ("../evil", file())]);
         assert_matches!(
-            repeated.first_pass_refusal(&config(), None, None),
+            repeated.first_pass_refusal(&config(), None, &sizes, None),
             Some(ArchiveError::PathTraversal { .. })
         );
 
@@ -1806,7 +1966,7 @@ mod tests {
             ("d", file()),
             ("../evil", file()),
         ]);
-        let under = |existing| replaced.first_pass_refusal(&config(), existing, None);
+        let under = |existing| replaced.first_pass_refusal(&config(), existing, &sizes, None);
         assert_matches!(
             under(Some(ExistingFiles::Skip)),
             Some(ArchiveError::PathTraversal { .. })
@@ -1821,16 +1981,27 @@ mod tests {
         );
         assert_matches!(under(None), None);
 
-        let unlisted = UnlistedEntry::new(".git/x".into(), EntryShape::File);
+        let size = EntrySize::new(Uncompressed(1), None);
+        let unlisted = UnlistedEntry::new(".git/x".into(), EntryShape::File, size);
+        let stopped_on = ArchiveError::Cancelled;
         assert_matches!(
-            manifest_of(&[("a", file())]).first_pass_refusal(&config(), None, Some(&unlisted)),
+            manifest_of(&[("a", file())]).first_pass_refusal(
+                &config(),
+                None,
+                &sizes,
+                Some((&unlisted, &stopped_on))
+            ),
             Some(ArchiveError::SecurityViolation {
                 kind: Violation::BannedComponent { .. }
             })
         );
 
         let clean = manifest_of(&[("a", file()), ("b", file())]);
-        assert!(clean.first_pass_refusal(&config(), None, None).is_none());
+        assert!(
+            clean
+                .first_pass_refusal(&config(), None, &sizes, None)
+                .is_none()
+        );
     }
 
     #[cfg(unix)]

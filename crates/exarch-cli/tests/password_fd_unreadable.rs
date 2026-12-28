@@ -1,10 +1,8 @@
 //! `--password-fd` naming a descriptor that is open but write-only reports
 //! that it is not readable, without the "is it inherited and open?" hint
-//! (#1264). The live check is macOS only: Linux reopens `/dev/fd/N` through
-//! `/proc` by the file's own mode, so a write-only descriptor on a readable
-//! file opens there.
+//! (#1264).
 
-#![cfg(target_os = "macos")]
+#![cfg(unix)]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 #![expect(clippy::disallowed_methods, reason = "integration test fixture setup")]
 

@@ -9,8 +9,15 @@
 //! drop. Messages built here never contain them.
 
 use std::fs::File;
+use std::io;
 use std::io::IsTerminal;
 use std::io::Read;
+#[cfg(unix)]
+use std::os::fd::FromRawFd as _;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,7 +39,7 @@ pub enum PasswordSource {
     File(PathBuf),
     /// The first line read from an inherited file descriptor.
     #[cfg(unix)]
-    Fd(std::os::fd::RawFd),
+    Fd(RawFd),
     /// A no-echo prompt on the terminal.
     Prompt,
 }
@@ -72,15 +79,23 @@ fn first_line(bytes: &mut Vec<u8>) {
     }
 }
 
-/// Reads at most [`MAX_SOURCE_BYTES`] from `reader`, refusing more.
-fn read_capped(reader: impl Read, origin: &str) -> Result<Vec<u8>> {
+/// Reads at most [`MAX_SOURCE_BYTES`] from `reader`, refusing more;
+/// `on_failure` words the context of a failed read.
+fn read_capped(
+    reader: impl Read,
+    origin: &str,
+    on_failure: impl FnOnce(&io::Error) -> String,
+) -> Result<Vec<u8>> {
     // Fixed capacity so the buffer never reallocates and leaves a copy of the
     // secret behind.
     let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_SOURCE_BYTES + 1));
     reader
         .take(MAX_SOURCE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .with_context(|| format!("failed to read the password from {origin}"))?;
+        .map_err(|error| {
+            let context = on_failure(&error);
+            anyhow::Error::new(error).context(context)
+        })?;
     if bytes.len() > MAX_SOURCE_BYTES {
         bail!("the password source {origin} holds more than {MAX_SOURCE_BYTES} bytes");
     }
@@ -114,30 +129,57 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
             );
         }
     }
-    read_capped(file, &origin)
+    read_capped(file, &origin, |_| read_failure(&origin))
 }
 
-/// Reads from an inherited descriptor through its `/dev/fd` entry, so no
-/// `unsafe` is needed to adopt it. The descriptor itself stays open until the
+fn read_failure(origin: &str) -> String {
+    format!("failed to read the password from {origin}")
+}
+
+/// Reads from the descriptor as inherited, at its offset and with its access
+/// mode, through a duplicate of it. The descriptor itself stays open until the
 /// process exits.
 #[cfg(unix)]
-fn read_fd(fd: std::os::fd::RawFd) -> Result<Vec<u8>> {
+fn read_fd(fd: RawFd) -> Result<Vec<u8>> {
     let origin = format!("file descriptor {fd}");
-    let file = File::open(format!("/dev/fd/{fd}")).map_err(|error| {
-        let message = fd_open_failure(fd, error.kind());
-        anyhow::Error::new(error).context(message)
+    let file = duplicate(fd).map_err(|error| {
+        anyhow::Error::new(error).context(format!(
+            "failed to open {origin}; is it inherited and open?"
+        ))
     })?;
-    read_capped(file, &origin)
+    read_capped(file, &origin, |error| fd_read_failure(fd, error))
 }
 
-/// Describes a failed open of `/dev/fd/{fd}`: `PermissionDenied` means the
-/// descriptor exists but cannot be read, so the inheritance hint would mislead.
+/// A second descriptor on the open file `fd` names, closed on `exec`.
+///
+/// # Errors
+///
+/// `EBADF` when `fd` is not open.
 #[cfg(unix)]
-fn fd_open_failure(fd: std::os::fd::RawFd, kind: std::io::ErrorKind) -> String {
-    if kind == std::io::ErrorKind::PermissionDenied {
+#[expect(
+    unsafe_code,
+    reason = "the caller names a descriptor that may not be open, which no safe API accepts"
+)]
+fn duplicate(fd: RawFd) -> io::Result<File> {
+    // SAFETY: `F_DUPFD_CLOEXEC` takes any integer, reports `EBADF` for one
+    // that is not open and changes nothing about it.
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicate == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fcntl` just returned this new descriptor, which nothing else
+    // owns.
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(duplicate) }))
+}
+
+/// Describes a failed read of the duplicate of descriptor `fd`: `EBADF` means
+/// the descriptor is open, but not for reading.
+#[cfg(unix)]
+fn fd_read_failure(fd: RawFd, error: &io::Error) -> String {
+    if error.raw_os_error() == Some(libc::EBADF) {
         format!("file descriptor {fd} is open but not readable (write-only?)")
     } else {
-        format!("failed to open file descriptor {fd}; is it inherited and open?")
+        read_failure(&format!("file descriptor {fd}"))
     }
 }
 
@@ -181,14 +223,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_denied_fd_open_is_reported_as_not_readable_without_the_inheritance_hint() {
-        let denied = fd_open_failure(7, std::io::ErrorKind::PermissionDenied);
+    fn a_descriptor_not_open_for_reading_is_reported_without_the_inheritance_hint() {
+        let denied = fd_read_failure(7, &io::Error::from_raw_os_error(libc::EBADF));
         assert!(denied.contains("file descriptor 7"));
         assert!(denied.contains("not readable"));
         assert!(!denied.contains("inherited"));
 
-        let missing = fd_open_failure(7, std::io::ErrorKind::NotFound);
-        assert!(missing.contains("inherited and open"));
+        let other = fd_read_failure(7, &io::Error::from_raw_os_error(libc::EIO));
+        assert_eq!(other, "failed to read the password from file descriptor 7");
     }
 
     #[test]

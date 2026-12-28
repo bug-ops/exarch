@@ -71,7 +71,7 @@ describe('npm loader (#1200)', () => {
     assert.match(result.message, /freebsd/);
   });
 
-  it('treats Linux as musl only when the runtime report lacks glibc', () => {
+  it('picks the musl addon only when the runtime report lacks glibc', () => {
     const probe = (report) => {
       const script = `
         Object.defineProperty(process, 'platform', { value: 'linux' });
@@ -82,11 +82,12 @@ describe('npm loader (#1200)', () => {
       `;
       return execFileSync(process.execPath, ['-e', script], { cwd: root, encoding: 'utf8' });
     };
+    // No musl addon is built on a test host, so picking it shows up as a load failure.
     const notMusl = (out) => assert.doesNotMatch(out, /musl/);
     notMusl(probe('undefined'));
     notMusl(probe('{ getReport: () => ({ header: { glibcVersionRuntime: "2.39" } }) }'));
     notMusl(probe('{ getReport: () => { throw new Error("NotCapable"); } }'));
-    assert.match(probe('{ getReport: () => ({ header: {} }) }'), /musl/);
+    assert.match(probe('{ getReport: () => ({ header: {} }) }'), /for linux-x64-musl|LOADED/);
   });
 
   it('the build scripts do not regenerate the committed loader', () => {
@@ -127,7 +128,17 @@ describe('npm loader (#1200)', () => {
       encoding: 'utf8',
     });
     assert.match(message, /freebsd-arm64/);
-    for (const key of ['darwin-x64', 'darwin-arm64', 'win32-x64', 'linux-x64', 'linux-arm64']) {
+    const keys = [
+      'darwin-x64',
+      'darwin-arm64',
+      'win32-x64',
+      'win32-arm64',
+      'linux-x64',
+      'linux-arm64',
+      'linux-x64-musl',
+      'linux-arm64-musl',
+    ];
+    for (const key of keys) {
       assert.ok(message.includes(key), `${key} missing from: ${message}`);
     }
   });
@@ -172,6 +183,18 @@ describe('npm loader (#1200)', () => {
       );
     });
 
+    it('rejects a package over the unpacked size budget', () => {
+      withPackage(
+        (source) => source,
+        ({ gate, addons }) => {
+          fs.truncateSync(addons[0], 80_000_001);
+          const failed = gate();
+          assert.notStrictEqual(failed.status, 0);
+          assert.match(failed.stderr, /budget/);
+        }
+      );
+    });
+
     it('rejects an addon with an unexpected file name', () => {
       withPackage(
         (source) => source,
@@ -182,9 +205,8 @@ describe('npm loader (#1200)', () => {
       );
     });
 
-    const MUSL_THROW =
-      'throw new Error(`exarch-rs: unsupported platform $' +
-      '{key}-musl; only glibc Linux is bundled`);';
+    const MUSL_BRANCH =
+      "return process.platform === 'linux' && isMusl() ? `$" + '{key}-musl` : key;';
 
     const appended = [
       'const r = require; r("evil");',
@@ -226,16 +248,16 @@ describe('npm loader (#1200)', () => {
     it('rejects a loader whose musl branch requires a package', () => {
       withPackage(
         (source) => {
-          assert.ok(source.includes(MUSL_THROW), 'musl branch moved; update this test');
-          return source.replace(MUSL_THROW, "return require('evil-musl');");
+          assert.ok(source.includes(MUSL_BRANCH), 'musl branch moved; update this test');
+          return source.replace(MUSL_BRANCH, "return require('evil-musl');");
         },
         ({ gate }) => assert.notStrictEqual(gate().status, 0)
       );
     });
 
-    it('rejects a loader whose musl branch loads a bundled addon', () => {
+    it('rejects a loader whose musl branch loads the glibc addon', () => {
       withPackage(
-        (source) => source.replace(MUSL_THROW, 'return key;'),
+        (source) => source.replace(MUSL_BRANCH, 'return key;'),
         ({ gate }) => {
           const failed = gate();
           assert.notStrictEqual(failed.status, 0);

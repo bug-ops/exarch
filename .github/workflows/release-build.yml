@@ -1,0 +1,334 @@
+name: Release Build
+
+# Builds the release artifacts of one component. release.yml publishes what it
+# builds; release-dry-run.yml runs it on pull requests. It publishes nothing and
+# takes no secrets.
+on:
+  workflow_call:
+    inputs:
+      component:
+        description: python, cli or node
+        required: true
+        type: string
+      version:
+        description: Release version, used in the CLI archive names
+        required: true
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+  RUSTUP_MAX_RETRIES: 10
+
+permissions:
+  contents: read
+
+jobs:
+  # One abi3 wheel, one cp314t wheel and one abi3t wheel per platform
+  python-wheels:
+    name: Wheels (${{ matrix.platform.name }})
+    if: inputs.component == 'python'
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - name: linux-aarch64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+          - name: linux-musl-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            musl-image: ghcr.io/rust-cross/rust-musl-cross:x86_64-musl@sha256:3f1010eb48311dfde5d51f011163451940af34bd317355c4a8652ce6b4b61051
+          - name: linux-musl-aarch64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            musl-image: ghcr.io/rust-cross/rust-musl-cross:aarch64-musl@sha256:02e790506c5f15a533bc05b3af8719b16a8a2314480f6f0fdc0166432035d9b4
+          - name: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: windows-aarch64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.platform.target }}
+
+      # The Linux builds cross-compile and need no free-threaded interpreter.
+      - name: Set up free-threaded Python 3.14
+        id: python314t
+        if: runner.os != 'Linux'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.14t'
+
+      - name: Set up free-threaded Python 3.15
+        id: python315t
+        if: runner.os != 'Linux'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.15t'
+
+      # Last, so that it is the Python on PATH
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.11'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.13.7
+
+      - name: Install release tools
+        shell: bash
+        run: .github/scripts/release-install-tools.sh
+
+      - name: Build wheels
+        shell: bash
+        env:
+          TARGET: ${{ matrix.platform.target }}
+          MUSL_IMAGE: ${{ matrix.platform.musl-image }}
+          PYTHON_314T: ${{ steps.python314t.outputs.python-path }}
+          PYTHON_315T: ${{ steps.python315t.outputs.python-path }}
+        run: .github/scripts/release-build.sh wheels "$TARGET"
+
+      - name: Upload wheels
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: wheels-${{ matrix.platform.name }}
+          path: crates/exarch-python/wheels/*.whl
+          retention-days: 7
+
+  cli-binaries:
+    name: CLI Binary (${{ matrix.platform.name }})
+    if: inputs.component == 'cli'
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - name: linux-aarch64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          - name: linux-musl-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+          - name: linux-musl-aarch64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+          - name: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - name: windows-aarch64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: zip
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.platform.target }}
+
+      - name: Set up Python
+        if: runner.os == 'Linux'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.11'
+
+      - name: Install uv
+        if: runner.os == 'Linux'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.13.7
+
+      - name: Install release tools
+        if: runner.os == 'Linux'
+        run: .github/scripts/release-install-tools.sh
+
+      - name: Build exarch-cli
+        shell: bash
+        env:
+          TARGET: ${{ matrix.platform.target }}
+        run: .github/scripts/release-build.sh cli "$TARGET"
+
+      - name: Package archive (Unix)
+        if: matrix.platform.archive == 'tar.gz'
+        env:
+          VERSION: ${{ inputs.version }}
+          TARGET: ${{ matrix.platform.target }}
+        run: |
+          NAME="exarch-${VERSION}-${TARGET}"
+          STAGE="$(mktemp -d)/${NAME}"
+          mkdir -p "$STAGE"
+          cp "target/${TARGET}/release/exarch" "$STAGE/"
+          cp LICENSE-MIT LICENSE-APACHE README.md "$STAGE/"
+          tar -C "$(dirname "$STAGE")" -czf "${NAME}.tar.gz" "${NAME}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
+          else
+            shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
+          fi
+
+      - name: Package archive (Windows)
+        if: matrix.platform.archive == 'zip'
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+          TARGET: ${{ matrix.platform.target }}
+        run: |
+          $Name = "exarch-$Env:VERSION-$Env:TARGET"
+          $Stage = Join-Path $Env:RUNNER_TEMP $Name
+          New-Item -ItemType Directory -Path $Stage | Out-Null
+          Copy-Item "target/$Env:TARGET/release/exarch.exe" -Destination $Stage
+          Copy-Item LICENSE-MIT, LICENSE-APACHE, README.md -Destination $Stage
+          Compress-Archive -Path $Stage -DestinationPath "$Name.zip"
+          (Get-FileHash "$Name.zip" -Algorithm SHA256).Hash.ToLower() + "  $Name.zip" | Out-File -Encoding ascii "$Name.zip.sha256"
+
+      - name: Upload CLI archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cli-${{ matrix.platform.name }}
+          path: |
+            exarch-*.tar.gz
+            exarch-*.tar.gz.sha256
+            exarch-*.zip
+            exarch-*.zip.sha256
+          retention-days: 7
+
+  node-bindings:
+    name: Node.js Bindings (${{ matrix.platform.name }})
+    if: inputs.component == 'node'
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - name: linux-aarch64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+          - name: linux-musl-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - name: linux-musl-aarch64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+          - name: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: windows-aarch64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.platform.target }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          package-manager-cache: false
+          node-version: '22'
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: crates/exarch-node/package.json
+
+      - name: Check that pnpm did not update itself
+        shell: bash
+        run: .github/scripts/check-pnpm-pinned.sh
+
+      - name: Set up Python
+        if: runner.os == 'Linux'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.11'
+
+      - name: Install uv
+        if: runner.os == 'Linux'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.13.7
+
+      - name: Install release tools
+        if: runner.os == 'Linux'
+        run: .github/scripts/release-install-tools.sh
+
+      - name: Install dependencies
+        working-directory: crates/exarch-node
+        run: pnpm install --frozen-lockfile
+
+      - name: Build native addon
+        shell: bash
+        env:
+          TARGET: ${{ matrix.platform.target }}
+        run: .github/scripts/release-build.sh node "$TARGET"
+
+      - name: Upload bindings
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bindings-${{ matrix.platform.name }}
+          path: |
+            crates/exarch-node/*.node
+            crates/exarch-node/index.d.ts
+          retention-days: 7

@@ -1,29 +1,35 @@
-# Versions a pull request may add to Cargo.lock or fuzz/Cargo.lock before the
-# cooldown in .cargo/config.toml has passed, for example a security fix.
+# Versions a pull request may add to Cargo.lock, fuzz/Cargo.lock, pnpm-lock.yaml
+# or uv.lock before the cooldown in .cargo/config.toml has passed, for example a
+# security fix. A pypi entry covers every file of its version.
 # Read by .github/scripts/check-lockfile-cooldown.py; drop an entry once the
 # cooldown of its version has passed.
 #
 # [[exception]]
+# ecosystem = "crates"   # or "npm", "pypi"
 # name = "tokio"
 # version = "1.55.0"
 # reason = "fixes RUSTSEC-0000-0000"
 
 [[exception]]
+ecosystem = "crates"
 name = "zip"
 version = "9.10.1"
 reason = "taken into 0.15.0 on the maintainer decision; cooldown ends 2026-12-29"
 
 [[exception]]
+ecosystem = "crates"
 name = "thiserror"
 version = "2.0.24"
 reason = "taken into 0.15.0 on the maintainer decision; cooldown ends 2026-12-30"
 
 [[exception]]
+ecosystem = "crates"
 name = "thiserror-impl"
 version = "2.0.24"
 reason = "taken into 0.15.0 on the maintainer decision; cooldown ends 2026-12-30"
 
 [[exception]]
+ecosystem = "crates"
 name = "rtoolbox"
 version = "0.0.7"
 reason = "taken into 0.15.0 on the maintainer decision; cooldown ends 2026-12-29"

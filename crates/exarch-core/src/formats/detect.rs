@@ -61,14 +61,16 @@ pub const ZIP_FAMILY_ALIASES: &[&str] = &[
     "epub",
 ];
 
-/// Returns true if `ext` (case-insensitive) names a ZIP-family alias.
+/// The ZIP-family alias that `ext` names, ignoring case.
+///
 /// Plain `.zip` is deliberately *not* included - callers can test it
 /// separately when they need to distinguish "bare ZIP" from "ZIP under
 /// another name".
-pub(crate) fn is_zip_family_alias(ext: &str) -> bool {
+pub(crate) fn zip_family_alias(ext: &str) -> Option<&'static str> {
     ZIP_FAMILY_ALIASES
         .iter()
-        .any(|alias| ext.eq_ignore_ascii_case(alias))
+        .copied()
+        .find(|alias| ext.eq_ignore_ascii_case(alias))
 }
 
 closed_enum! {
@@ -460,7 +462,7 @@ pub(crate) fn detect_format_from_extension(path: &Path) -> Result<ArchiveType> {
         // JVM artifacts, app bundles, Python wheels, IDE/browser
         // extensions, EPUBs - all ZIP under the hood, so they extract
         // through the same path. See `ZIP_FAMILY_ALIASES` for the list.
-        ext if is_zip_family_alias(ext) => Ok(ArchiveType::Zip),
+        ext if zip_family_alias(ext).is_some() => Ok(ArchiveType::Zip),
         _ => Err(ArchiveError::UnknownFormat {
             path: path.to_path_buf(),
         }),

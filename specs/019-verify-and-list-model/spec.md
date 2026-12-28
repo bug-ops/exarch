@@ -9,7 +9,7 @@ tags:
   - rust
   - inspection
 created: 2026-10-26
-updated: 2026-12-23
+updated: 2026-12-28
 status: implemented
 related:
   - "[[constitution]]"
@@ -232,6 +232,8 @@ SO THAT link escapes, entries under files and overwrite conflicts are found with
 | FR-066 | Under `RepeatedPaths::Refuse`, a ZIP exact-name repeat SHALL be reported by `verify` as the same `RepeatedPath` finding whatever `zip_consistency` says; under `KeepFirst` the `DuplicateName` finding is unchanged (#1201, [[030-duplicate-entry-repeated-paths/spec]] FR-007) | must |
 | FR-067 | WHEN an encrypted ZIP is listed or verified without a password, `list` SHALL list it from its plaintext headers and mark each encrypted entry (`ArchiveEntry.encryption` is `EntryEncryption::Encrypted`), and `verify --check-integrity` SHALL count its entries as unverified with `UnverifiedReason::Encrypted` (token `encrypted`, WARNING); with a password it decrypts and checks; a 7z with AES content under a plain header and no password is reported the same way as the ZIP (each file of the AES block unverified with reason `encrypted`, WARNING, `Incomplete`, exit 0, no `ENCRYPTED` issue) while `extract` still refuses it with `password_required`; a 7z password that is not UTF-8 fails with `unusable_password` and a raw-key AES coder in a modelled encrypted header with `weak_encryption_refused`, in `list`, `verify` and `extract` alike; a header-encrypted 7z without a password is `password_required` for every command (#1023, #1239, #1242, #1243, #1246, [[024-encrypted-archive-support/spec]] FR-014) | must |
 | FR-068 | WHEN `TarSparsePolicy::Expand` is set and `list` or `verify` meets an `S` entry, THE SYSTEM SHALL NOT read it through the hole-expanding reader: the integrity pass records the entry as `DecodeOutcome::Verified` without reading it, and its archived bytes are consumed by the skip of the next entry ([[002-format-handlers/spec]] FR-084), which decodes the compressed stream; a truncated or corrupt stream, or a ratio trip, fails the operation there (`InvalidArchive` / `ZipBomb`) and no report is produced, which is the guarantee a regular TAR entry has (TAR carries no per-entry checksum: integrity means the bytes decode and are all present); the cost of `list` and `verify` is the archived size, and only a writing extraction costs the real size (#1349) | must |
+| FR-069 | WHEN hardlinks are allowed, `verify` and a strict `list` (not the listing before an extraction) SHALL charge each hardlink extraction would create the size of its target against `max_file_size` and `max_total_size`, as extraction into an empty destination does, without counting the entry twice: sizes are keyed by the resolved landing (through symlinked parents), a chain of hardlinks charges each copy, and a refused or duplicate link is not charged; `list` then fails with `QuotaExceeded` and `verify` reports it on the link; `list` skips resolving targets when the listed bytes plus the link count times the largest entry fit the limit; the listing before an extraction does not charge, since whether a link is copied or skipped depends on the destination; known gap: `list` models keep-first repeats, so near the total limit it can refuse a repeated-name archive that `extract --force` accepts (#1599) (#1549) | must |
+| FR-070 | Known gap: `verify` does not check the compression ratio of a ZIP symlink's data, which `extract` refuses (#1598) | should |
 
 ## 4. Non-Functional Requirements
 

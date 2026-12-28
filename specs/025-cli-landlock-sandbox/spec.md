@@ -12,7 +12,7 @@ tags:
   - cli
   - rust
 created: 2026-11-08
-updated: 2026-11-16
+updated: 2026-12-28
 status: implemented
 related:
   - "[[constitution]]"
@@ -56,7 +56,7 @@ When the user opts in on a Linux kernel with Landlock ABI v2 or later, the CLI r
 | Why no READ_DIR | The Linux walk opens directories with `O_PATH`, which Landlock does not mediate, and `realpath` and `lstat` are not mediated either |
 | Order | After argument parsing, destination precheck and `password::read`: `sandbox::preflight` (predicts the status, restricts nothing), `interrupt::prepare` (registers the handlers, no thread), one destination decision, reserve or create the destination, `Preflight::confine`, `interrupt` start (the signal thread), the core call |
 | Threads | Confinement precedes every thread, so later threads inherit the domain; `RestrictSelfFlag::AllThreads` (TSYNC, ABI v8) is requested best-effort as belt and braces |
-| ABI | Floor v2 (REFER). On v1 the status is `Unavailable(AbiTooOld)` and nothing is restricted; v2 is `Partial` (truncate unhandled); `Enforced` needs ABI v3 (Linux 6.2, REFER and TRUNCATE) |
+| ABI | Floor v2 (REFER). On v1 the status is `Unavailable(AbiTooOld)` and nothing is restricted; v2 is `Partial` (truncate unhandled); `Enforced` needs ABI v3 (Linux 6.2, REFER and TRUNCATE). The ABI is the one the kernel answers, capped at the newest the `landlock` crate knows (V10); UDP rights are handled from V10 (#1588, #1589) |
 | Excluded (documented) | `--atomic`, `create`, macOS and Windows, and chmod, chown, xattr and utimens coverage. Each becomes a follow-up issue |
 
 ### Out of Scope
@@ -155,7 +155,8 @@ THEN the JSON has a `sandbox` key: enforced with ABI, partial with the unhandled
 | FR-014 | WHEN `--sandbox` is used with `create` THE CLI SHALL refuse it with a usage error (exit 2); WHEN `--sandbox best-effort` is combined with `--atomic` THE CLI SHALL run unconfined with status `Unavailable(AtomicStaging)` and exit 0; WHEN `--sandbox require` is combined with `--atomic`, or `require` cannot be enforced, THE CLI SHALL exit non-zero before any archive access with the typed `error.kind` `SandboxNotEnforced` | must |
 | FR-015 | THE sandbox code and the `landlock` dependency SHALL live only in `exarch-cli`; `exarch-core`, `exarch-python` and `exarch-node` SHALL gain neither | must |
 | FR-016 | WHEN the platform is not Linux THE feature SHALL compile out and `--sandbox` SHALL report `Unavailable` (or exit non-zero under `require`) | must |
-| FR-017 | THE docs and the CLI skill SHALL state the covered rights (create, write, remove, rename, link, read-file, exec; network from ABI v4, truncate from v3) and that chmod, chown, xattr and utimens are not covered | must |
+| FR-017 | THE docs and the CLI skill SHALL state the covered rights (create, write, remove, rename, link, read-file, exec; TCP from ABI v4, UDP from v10, truncate from v3) and that chmod, chown, xattr and utimens are not covered | must |
+| FR-018 | THE CLI SHALL take the kernel ABI from the `landlock` status of a `RestrictSelf::apply` with no flag and without `no_new_privs`, which makes no restrict call, map it to the plan in one function (not enabled or not implemented: `Unavailable(Disabled)`; below v2: `AbiTooOld`; otherwise restrict at that ABI) and report that ABI, never one probed by building rulesets (#1588); WHEN the kernel has ABI v10, the handled network rights SHALL include UDP and no network rule is granted (#1589) | must |
 
 ## 4. Non-Functional Requirements
 

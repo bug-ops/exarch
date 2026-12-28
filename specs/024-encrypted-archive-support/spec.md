@@ -11,7 +11,7 @@ tags:
   - parity
   - rust
 created: 2026-11-06
-updated: 2026-12-06
+updated: 2026-12-28
 status: implemented
 related:
   - "[[constitution]]"
@@ -181,7 +181,7 @@ THEN the operation fails with KdfCostExceeded before the first content derivatio
 | ID | Requirement | Priority |
 |----|------------|----------|
 | FR-001 | THE SYSTEM SHALL provide `Password` in exarch-core (using `zeroize`, a direct dependency of exarch-core behind the `encryption` feature): bytes in a zeroizing buffer, redacted `Debug`, no `Display`, no `Clone` (shared as `Arc<Password>` where needed), a constructor that refuses empty and over-long input; it is passed per request (`with_password(Option<Arc<Password>>)` on the extract, list, verify, sink-extract and memory-extract requests of [[020-reader-sink-and-in-memory-api/spec]], where `None` means no password and `Password::shared` builds the shared handle) and never stored in `SecurityConfig`, which is `Clone` and `Debug` | must |
-| FR-002 | THE CLI SHALL accept the password only from `--password-file <PATH>` (a regular file, first line, trailing `\n` or `\r\n` stripped, at most 1 KiB, refused on Unix when group- or world-readable), `--password-fd <N>` (Unix) or `--password-prompt` (no-echo TTY through the `rpassword` crate, a dependency of exarch-cli only; non-interactive stdin is an error, never a hang); the flags are mutually exclusive; there SHALL be no argv value and no environment variable; WHEN `--password-fd` names a descriptor that is open but not readable (for example a write-only descriptor such as 1 or 2) THE CLI SHALL say so in its error instead of a generic read failure (#1264) | must |
+| FR-002 | THE CLI SHALL accept the password only from `--password-file <PATH>` (a regular file, first line, trailing `\n` or `\r\n` stripped, at most 1 KiB, refused on Unix when group- or world-readable), `--password-fd <N>` (Unix; any N >= 0, read through a `fcntl(F_DUPFD_CLOEXEC)` duplicate of the inherited descriptor, at its current offset and with its access mode; the read takes up to 1 KiB and moves the offset, so a second run needs the descriptor opened again; the caller's descriptor stays open; a closed N fails with the inheritance hint and an empty nonblocking pipe fails at once, #1572) or `--password-prompt` (no-echo TTY through the `rpassword` crate, a dependency of exarch-cli only; non-interactive stdin is an error, never a hang); the flags are mutually exclusive; there SHALL be no argv value and no environment variable; WHEN `--password-fd` names a descriptor that is open but not readable (for example a write-only descriptor such as 1 or 2) THE CLI SHALL say so in its error instead of a generic read failure (#1264) | must |
 | FR-003 | THE Python binding SHALL take `password: bytearray | None` and THE Node binding `password?: Uint8Array` (a `Buffer` is one); a `bytes`, `str` or string SHALL be refused with a typed error. The in-memory `list` and `verify` functions of both bindings take the password as their last parameter too, validated before the archive is read (#1256). exarch zeroizes its own copy; the caller wipes theirs (the docs show `password[:] = bytes(len(password))` and `buf.fill(0)`); zeroization across the binding boundary is best-effort and documented | must |
 | FR-005 | The password, derived keys and any key material SHALL NOT appear in argv, the environment, progress callbacks, reports, JSON, error messages, logs, `Debug` output or panic payloads; grep-style tests SHALL enforce it | must |
 
@@ -374,7 +374,7 @@ The implementation PR meets all of these or does not merge:
 | FR-020 | `Violation::Encryption(EncryptionRefusal)` | `Violation::Encrypted { reason, name }`, reason exposed on every surface |
 | FR-003 | Node `Buffer` | `Uint8Array` (a `Buffer` is accepted) |
 | FR-004 | typed refusal for a non-UTF-8 7z password | `WrongPasswordOrCorrupt` |
-| FR-002 | `--password-fd` | reads `/dev/fd/N` (no `unsafe`) and keeps the descriptor open until exit |
+| FR-002 | `--password-fd` | duplicates the inherited descriptor (one documented `unsafe` block under `#[expect(unsafe_code)]`) instead of reopening `/dev/fd/N`, and keeps it open until exit (#1572) |
 | FR-013 | additive feature | the module is always compiled; the feature gates `Password` |
 | FR-016 | in-memory API | `SinkExtractRequest::with_password` exists; `MemoryExtractRequest` and the binding `*_to_memory` functions take no password (follow-up) |
 | FR-014 | verify stops at the first failing AES block | verify records a per-entry issue for the failing block, marks the rest of that block as not verified, and continues with later blocks (more information than extract, no weaker) |

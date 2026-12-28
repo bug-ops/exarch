@@ -308,7 +308,7 @@ THEN extraction runs on the libuv thread pool, files are extracted, and an Extra
 | Archive path does not exist | `ArchiveError::Io` returned immediately |
 | Extension unrecognized or a bare `.gz`, `.bz2`, `.xz` or `.zst` without `.tar` stem | `ArchiveError::UnknownFormat { path }` |
 | ZIP-family alias (`.apk`, `.whl`) extraction | Proceeds as ZIP |
-| ZIP-family alias creation without format override | `ArchiveError::InvalidArchive` with explanation naming the alias and referencing `CreationConfig::format` override |
+| ZIP-family alias creation without format override | `ArchiveError::InvalidConfiguration { setting: CreationFormat, problem: RequiresExtraStructure { extension } }`; `.zip` or an explicit output format still creates (#1551) |
 | 7z creation | `ArchiveError::InvalidConfiguration` |
 | Duplicate entry paths in archive | Skipped and counted under `ExistingFiles::Skip`; `Refuse` skips a file the run created itself and refuses a file over a directory the run made; an archive's own duplicate hardlink fails as `OutputExists` |
 | Atomic extraction to existing non-empty directory | `ArchiveError::OutputExists` before anything is extracted; nothing is left behind |

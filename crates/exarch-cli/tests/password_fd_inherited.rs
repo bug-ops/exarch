@@ -17,21 +17,21 @@ fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/encrypted-aes256.zip")
 }
 
-fn password_file(dir: &TempDir, content: &str) -> PathBuf {
-    let path = dir.path().join("password.txt");
+fn fd_source(dir: &TempDir, content: &str) -> PathBuf {
+    let path = dir.path().join("fd-source.txt");
     std::fs::write(&path, content).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     path
 }
 
 /// Runs `script` in `sh`, with `$0` the binary, `$1` the archive, `$2` the
-/// password file and `$3` a directory for the output.
-fn shell(script: &str, password: &Path, dir: &TempDir) -> Output {
+/// file behind the descriptor and `$3` a directory for the output.
+fn shell(script: &str, source: &Path, dir: &TempDir) -> Output {
     Command::new("sh")
         .args(["-c", script])
         .arg(assert_cmd::cargo::cargo_bin!("exarch"))
         .arg(fixture())
-        .arg(password)
+        .arg(source)
         .arg(dir.path())
         .output()
         .unwrap()
@@ -44,7 +44,7 @@ fn stderr(output: &Output) -> String {
 #[test]
 fn the_password_is_read_from_the_offset_the_caller_left() {
     let dir = TempDir::new().unwrap();
-    let file = password_file(&dir, "not-the-password\ncorrect-horse\n");
+    let file = fd_source(&dir, "not-the-password\ncorrect-horse\n");
 
     let output = shell(
         r#"exec 3<"$2"; read -r skipped <&3; exec "$0" extract --password-fd 3 "$1" "$3/out""#,
@@ -59,7 +59,7 @@ fn the_password_is_read_from_the_offset_the_caller_left() {
 #[test]
 fn a_second_run_on_the_same_descriptor_starts_where_the_first_stopped() {
     let dir = TempDir::new().unwrap();
-    let file = password_file(&dir, "correct-horse\n");
+    let file = fd_source(&dir, "correct-horse\n");
 
     let output = shell(
         r#"exec 3<"$2"; "$0" extract --password-fd 3 "$1" "$3/one" || exit 9
@@ -77,7 +77,7 @@ fn a_second_run_on_the_same_descriptor_starts_where_the_first_stopped() {
 #[test]
 fn a_closed_descriptor_is_reported_with_the_inheritance_hint() {
     let dir = TempDir::new().unwrap();
-    let file = password_file(&dir, "correct-horse\n");
+    let file = fd_source(&dir, "correct-horse\n");
 
     let output = shell(
         r#"exec "$0" extract --password-fd 9 "$1" "$3/out" 9<&-"#,
@@ -94,7 +94,7 @@ fn a_closed_descriptor_is_reported_with_the_inheritance_hint() {
 #[test]
 fn a_write_only_descriptor_is_not_opened_again_for_reading() {
     let dir = TempDir::new().unwrap();
-    let file = password_file(&dir, "correct-horse\n");
+    let file = fd_source(&dir, "correct-horse\n");
 
     let output = shell(
         r#"exec "$0" extract --password-fd 3 "$1" "$3/out" 3>>"$2""#,

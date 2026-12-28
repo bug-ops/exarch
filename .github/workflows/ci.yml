@@ -571,6 +571,8 @@ jobs:
       matrix:
         python-version: ['3.11', '3.12', '3.13', '3.14', '3.15', '3.14t', '3.15t']
         include:
+          - python-version: '3.14t'
+            build-args: --features panic-injection -i python3.14t
           - python-version: '3.15t'
             build-args: --no-default-features --features pyo3/extension-module,panic-injection,abi3t
 

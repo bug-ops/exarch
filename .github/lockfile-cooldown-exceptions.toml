@@ -35,6 +35,7 @@ version = "0.0.7"
 reason = "taken into 0.15.0 on the maintainer decision; cooldown ends 2026-12-29"
 
 [[exception]]
+ecosystem = "crates"
 name = "sevenz-rust2"
 version = "0.30.0"
 reason = "needed by lzma-rust2 0.27 on the maintainer decision; cooldown ends 2026-12-29"

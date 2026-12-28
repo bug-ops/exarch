@@ -954,7 +954,7 @@ fn test_compression_bcj2_block_excludes_an_unreferenced_pack_stream() {
 }
 
 #[test]
-fn test_compression_bcj2_id_on_a_one_input_coder_is_capped_at_declared_streams() {
+fn test_compression_bcj2_id_on_a_one_input_coder_counts_one_pack_stream() {
     let (archive, _) = parse_fixture("bcj2-simple-coder.7z");
     assert_eq!(archive.archive().pack_sizes().len(), 1);
     let expected = archive.archive().pack_sizes()[0];

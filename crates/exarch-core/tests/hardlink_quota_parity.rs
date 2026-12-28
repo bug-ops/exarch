@@ -21,9 +21,11 @@ use exarch_core::VerificationReport;
 use exarch_core::list_archive;
 use exarch_core::verify_archive;
 use sink_support::tar_archive;
+#[cfg(unix)]
 use sink_support::tar_dir;
 use sink_support::tar_file;
 use sink_support::tar_hardlink;
+#[cfg(unix)]
 use sink_support::tar_symlink;
 use tempfile::TempDir;
 
@@ -114,6 +116,7 @@ fn a_chain_of_hardlinks_counts_every_copy() {
     ]);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_hardlink_to_a_target_behind_a_symlink_counts_the_file() {
     assert_all_refuse(&[
@@ -124,6 +127,7 @@ fn a_hardlink_to_a_target_behind_a_symlink_counts_the_file() {
     ]);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_hardlink_to_a_file_written_through_a_symlink_counts_it() {
     assert_all_refuse(&[
@@ -134,6 +138,7 @@ fn a_hardlink_to_a_file_written_through_a_symlink_counts_it() {
     ]);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_hardlink_to_a_hardlink_written_through_a_symlink_counts_it() {
     let small = [b'x'; 400];

@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Extension` and `PathComponentName` implement `FromStr` (#1540).
 
+### Changed
+
+- Dependencies: `sevenz-rust2` 0.30, `lzma-rust2` 0.27 (#1542).
+
 ## [0.15.0] - 2026-12-24
 
 Entries without a prefix are `exarch-core`.

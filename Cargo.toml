@@ -40,7 +40,7 @@ indicatif = "0.18"
 landlock = "0.4.8"
 libc = "0.2"
 liblzma = { version = "0.4.9", features = ["static"] }
-lzma-rust2 = { version = "0.26", default-features = false, features = ["std"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std"] }
 napi = "3.16"
 napi-build = "2.7"
 napi-derive = "3.7"
@@ -52,7 +52,7 @@ rustix = "1.1"
 serde = "1.0"
 serde_json = "1.0"
 # NOTE: >= 0.26 fixes GHSA-98mg-3m7j-rp9j (files-info CPU cost reachable through the header)
-sevenz-rust2 = "0.29.0"
+sevenz-rust2 = "0.30.0"
 sha2 = "0.11"
 signal-hook = "0.4"
 smallvec = "1.16"

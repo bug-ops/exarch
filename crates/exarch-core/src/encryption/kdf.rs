@@ -201,9 +201,9 @@ impl std::fmt::Debug for SevenZSecret {
 /// One derived 7z AES key, kept for one operation.
 ///
 /// No `Clone`, and `Debug` prints nothing. These 32 bytes are overwritten on
-/// drop when the `encryption` feature is on; the raw `sevenz_rust2::Password`
-/// copies made from a key for decoding are not (the library type cannot be
-/// zeroized).
+/// drop when the `encryption` feature is on; `sevenz-rust2` overwrites the raw
+/// `Password` copies made from a key for decoding, but not the cipher's key
+/// schedule.
 pub(crate) struct SevenZKey([u8; 32]);
 
 #[cfg(test)]

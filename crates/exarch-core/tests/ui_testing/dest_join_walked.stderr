@@ -11,5 +11,7 @@ error[E0308]: mismatched types
 note: method defined here
  --> src/types/dest_dir.rs
   |
+  | impl DestDir {
+...
   |     pub fn join(&self, safe_path: &super::SafePath) -> PathBuf {
   |            ^^^^

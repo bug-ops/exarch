@@ -7,6 +7,7 @@
 
 use std::cell::OnceCell;
 use std::fmt;
+use std::str::FromStr;
 
 use crate::ArchiveError;
 use crate::ConfigProblem;
@@ -105,6 +106,15 @@ impl TryFrom<&str> for Extension {
             return Err(invalid(Self::SETTING, ConfigProblem::InnerDot));
         }
         Ok(Self(name.to_ascii_lowercase().into_boxed_str()))
+    }
+}
+
+/// Same rules and errors as [`TryFrom<&str>`], for `str::parse`.
+impl FromStr for Extension {
+    type Err = ArchiveError;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::try_from(value)
     }
 }
 
@@ -351,6 +361,15 @@ fn fold_name(name: &str) -> String {
         decomposed_fold(&name.replace(is_ignored_by_compare, ""))
     } else {
         decomposed_fold(name)
+    }
+}
+
+/// Same rules and errors as [`TryFrom<&str>`], for `str::parse`.
+impl FromStr for PathComponentName {
+    type Err = ArchiveError;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::try_from(value)
     }
 }
 

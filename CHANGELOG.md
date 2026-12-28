@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Dependencies: `sevenz-rust2` 0.30, `lzma-rust2` 0.27 (#1542).
 - Linux glibc artifacts need only glibc 2.28 (#1611).
 - `exarch-cli`: `--sandbox` denies UDP on Landlock ABI 10 (#1611).
 - CI and release use pinned pnpm 12, and the publish cooldown check covers `pnpm-lock.yaml` and `uv.lock` (#1611).
@@ -37,10 +38,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 7z extraction reports a file in place of a destination directory as `DestinationOccupied` before writing (#1611).
 - Extraction under a restrictive umask gives owner access to the parent directories it creates and to a destination it writes in place, and names the umask when it still fails (#1611).
 - `exarch-cli`: `--sandbox` reports the Landlock ABI of the running kernel (#1611).
-
-### Changed
-
-- Dependencies: `sevenz-rust2` 0.30, `lzma-rust2` 0.27 (#1542).
 
 ## [0.15.0] - 2026-12-24
 

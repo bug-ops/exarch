@@ -1,11 +1,10 @@
 //! Hands exarch-derived keys to sevenz-rust2 in its raw-key mode.
 //!
-//! sevenz-rust2 derives an AES key from the password and keeps the last one in
-//! a process-wide slot, so concurrent operations evict each other's keys. Its
-//! raw-key mode (`NumCyclesPower == 0x3F`) takes the key straight from the
-//! coder's salt bytes followed by the password and touches no shared state.
-//! exarch derives each key itself ([`SevenZKey`]) and rewrites what the library
-//! reads:
+//! Left to itself, sevenz-rust2 derives an AES key inside block decoding and
+//! caches it on the `Password`. Its raw-key mode (`NumCyclesPower == 0x3F`)
+//! takes the key straight from the coder's salt bytes followed by the password
+//! and derives nothing, so exarch derives each key itself ([`SevenZKey`]),
+//! under the operation's KDF budget, and rewrites what the library reads:
 //!
 //! - every AES coder of a data block becomes a raw-key *donor*: a coder whose
 //!   properties are `[0x7F, 0x0F, iv]` (raw-key power, no salt, the original

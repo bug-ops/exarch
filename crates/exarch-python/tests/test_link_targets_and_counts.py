@@ -157,3 +157,60 @@ def test_verify_invalid_permissions_issue_carries_its_mode(temp_dir, mode):
 
     issue = next(i for i in report.issues if i.code == "INVALID_PERMISSIONS")
     assert issue.mode == mode
+
+
+def _tar_with_absolute_hardlink(path, target="/t"):
+    with tarfile.open(path, "w") as tar:
+        info = tarfile.TarInfo("t")
+        info.size = 2
+        tar.addfile(info, io.BytesIO(b"x\n"))
+        link = tarfile.TarInfo("h")
+        link.type = tarfile.LNKTYPE
+        link.linkname = target
+        tar.addfile(link)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("allow_absolute", "action", "codes"),
+    [(True, "extract", []), (False, "refuse", ["HARDLINK_ESCAPE"])],
+)
+def test_list_and_verify_judge_an_absolute_hardlink_target_by_the_absolute_path_policy(
+    temp_dir, allow_absolute, action, codes
+):
+    archive = _tar_with_absolute_hardlink(temp_dir / "abshl.tar")
+    config = (
+        exarch.SecurityConfig().with_allow_hardlinks().with_allow_absolute_paths(allow_absolute)
+    )
+
+    manifest = exarch.list_archive(archive, config)
+    report = exarch.verify_archive(archive, config)
+
+    assert [d.action for d in manifest.dispositions] == ["extract", action]
+    assert [issue.code for issue in report.issues] == codes
+    assert report.status == ("PASS" if allow_absolute else "FAIL")
+
+
+def _absolute_paths_allowed():
+    return exarch.SecurityConfig().with_allow_hardlinks().with_allow_absolute_paths()
+
+
+def test_extract_links_an_absolute_hardlink_target_inside_the_destination(temp_dir):
+    archive = _tar_with_absolute_hardlink(temp_dir / "abshl.tar")
+
+    exarch.extract_archive(archive, temp_dir / "out", _absolute_paths_allowed())
+
+    assert (temp_dir / "out" / "h").read_bytes() == b"x\n"
+
+
+def test_absolute_hardlink_target_outside_the_destination_is_missing_inside_it(temp_dir):
+    archive = _tar_with_absolute_hardlink(temp_dir / "abshl.tar", "/elsewhere/outside.txt")
+
+    with pytest.raises(exarch.InvalidArchiveError, match="hardlink target does not exist") as info:
+        exarch.extract_archive(archive, temp_dir / "out", _absolute_paths_allowed())
+    report = exarch.verify_archive(archive, _absolute_paths_allowed())
+
+    assert info.value.sub_code == "LINK_TARGET"
+    assert not (temp_dir / "out" / "h").exists()
+    assert report.status == "FAIL"
+    assert [issue.code for issue in report.issues] == ["INVALID_ARCHIVE"]

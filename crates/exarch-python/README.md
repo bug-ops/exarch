@@ -32,6 +32,9 @@ pipenv install exarch
 ## Requirements
 
 - Python >= 3.11
+- A wheel for Linux (x86_64, aarch64) with glibc 2.28 or later or with musl, macOS (x86_64, aarch64) or Windows (x86_64, aarch64). There is no source distribution; other platforms build from a clone of the repository.
+
+Free-threaded CPython is supported: 3.14t has a version-specific wheel and 3.15t and later use the `abi3t` wheel. Calls may run on several threads at once without the GIL. A `bytearray` passed as archive data or password is copied before the work starts, so changing it afterwards does not affect the call.
 
 ## Quick Start
 
@@ -307,6 +310,10 @@ output can be empty, and write-back errors (network filesystems, quotas,
 delayed allocation) are not reported, so success does not prove the bytes
 reached the disk. Any other value raises `InvalidConfigurationError` with
 `setting == "durability"`.
+
+`CreationConfig.with_strip_prefix(path)` (property `strip_prefix`, `None` by
+default) removes a leading path from entry names, compared by whole components
+with each name below its source directory.
 
 ### `extract_archive_with_progress(archive_path, output_dir, config=None, options=None, progress=None)`
 

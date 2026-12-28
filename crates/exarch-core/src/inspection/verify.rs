@@ -1,6 +1,7 @@
 //! Archive verification implementation.
 
 use std::path::Path;
+use std::path::PathBuf;
 
 use crate::ArchiveError;
 use crate::EntrySelection;
@@ -67,6 +68,7 @@ use crate::security::hardlink::HardlinkTarget;
 use crate::security::hardlink::LinkNames;
 use crate::security::hardlink::settle_on_tree;
 use crate::security::permissions::sanitize_permissions;
+use crate::security::quota::LandedSizes;
 use crate::security::quota::QuotaTracker;
 use crate::security::validator::Gated;
 use crate::security::validator::route_validated;
@@ -77,6 +79,7 @@ use crate::selection::IncludeHits;
 use crate::selection::LandingClaims;
 use crate::selection::LandingName;
 use crate::selection::SelectionRun;
+use crate::sink::resolved_link_target;
 use crate::types::SafePath;
 use crate::types::safe_path::Resolved;
 use crate::types::safe_path::Unvetted;
@@ -147,6 +150,7 @@ fn verify_with_tree(
 
     let mut lists = Vec::with_capacity(manifest.entries().len());
     let mut deferred = Vec::new();
+    let mut sizes = LandedSizes::default();
     for (index, entry) in manifest.entries().iter().enumerate() {
         let outcome = verify_entry(
             entry,
@@ -156,6 +160,9 @@ fn verify_with_tree(
             &mut tree,
             &mut quota_tracker,
         );
+        if let Some(landing) = &outcome.landed_file {
+            sizes.keep_first(landing.as_path(), entry.size());
+        }
         if let Some(link_path) = outcome.pending_hardlink {
             deferred.push((index, entry, link_path));
         }
@@ -186,9 +193,17 @@ fn verify_with_tree(
             &root,
             &mut tree,
         );
-        let late_issues = collision_issues(&mut tree)
-            .into_iter()
-            .chain(materialized.err());
+        // Extraction charges a link the bytes of its target as it copies them.
+        let charged = materialized.and_then(|copy| {
+            let Some(size) = sizes.get(&copy.source) else {
+                return Ok(());
+            };
+            sizes.keep_first(copy.link.as_path(), size);
+            quota_tracker
+                .charge_copy(size, config)
+                .map_err(|error| VerificationIssue::from_error(&error, Some(entry.path.clone())))
+        });
+        let late_issues = collision_issues(&mut tree).into_iter().chain(charged.err());
         match lists.get_mut(index) {
             Some(list) => list.extend(late_issues),
             None => stray_issues.extend(late_issues),
@@ -349,6 +364,9 @@ struct EntryOutcome {
     pending_hardlink: Option<(Unvetted<'static, Resolved>, HardlinkPlan)>,
     /// The selection leaves the entry out, so nothing of it lands.
     left_out: bool,
+    /// Where extraction writes the entry, below the target of any symlink on
+    /// the way, when it is a file it writes and a hardlink may copy it.
+    landed_file: Option<SafePath>,
 }
 
 /// The selection `verify` applies, shared by every entry it judges: the same
@@ -430,6 +448,7 @@ fn verify_entry(
             )],
             pending_hardlink: None,
             left_out: true,
+            landed_file: None,
         };
     }
     let mut issues = Vec::new();
@@ -488,6 +507,7 @@ fn verify_entry(
         issues.push(VerificationIssue::from_error(&e, Some(entry.path.clone())));
     }
 
+    let mut landed_file = None;
     let mut vetted_link = None;
     match link.map(|link| judge_link(entry, link, routing, config, dest, tree)) {
         Some(Ok(JudgedLink::Placed(safe_path))) => vetted_link = Some(safe_path),
@@ -505,14 +525,15 @@ fn verify_entry(
         }
         let recorded = record_entry(tree, safe_path, &entry.kind, config);
         issues.extend(collision_issues(tree));
-        if let Err(error) = recorded {
-            issues.push(place_error_issue(
+        match recorded {
+            Ok(landing) => landed_file = landing,
+            Err(error) => issues.push(place_error_issue(
                 tree,
                 dest,
                 entry,
                 safe_path.as_path(),
                 error,
-            ));
+            )),
         }
     }
 
@@ -529,6 +550,7 @@ fn verify_entry(
         issues,
         pending_hardlink,
         left_out,
+        landed_file,
     }
 }
 
@@ -651,7 +673,7 @@ fn record_entry(
     path: &SafePath,
     kind: &ManifestEntryKind,
     config: &SecurityConfig,
-) -> std::result::Result<(), PlaceError> {
+) -> std::result::Result<Option<SafePath>, PlaceError> {
     let node = match kind {
         ManifestEntryKind::File { .. } => Node::File,
         ManifestEntryKind::Directory => Node::Dir,
@@ -662,17 +684,26 @@ fn record_entry(
             target: LinkTarget::Unread,
         } => Node::OpaqueSymlink,
         ManifestEntryKind::Symlink { .. } | ManifestEntryKind::Hardlink { .. } => {
-            return Ok(());
+            return Ok(None);
         }
     };
-    let limits = if matches!(kind, ManifestEntryKind::File { .. })
-        && !is_extension_allowed(path.as_path(), config)
-    {
+    let is_file = matches!(kind, ManifestEntryKind::File { .. });
+    let skipped = is_file && !is_extension_allowed(path.as_path(), config);
+    let limits = if skipped {
         LandingLimits::Exempt
     } else {
         LandingLimits::Enforced
     };
-    tree.check_landing(path, node, limits)
+    if is_file && !skipped && config.allowed.hardlinks.is_allowed() {
+        return tree.project_landing(path, node, limits).map(Some);
+    }
+    tree.check_landing(path, node, limits).map(|()| None)
+}
+
+/// A hardlink `verify` placed, and the file it copies.
+struct CopiedLink {
+    link: SafePath,
+    source: PathBuf,
 }
 
 /// Phase two for a hardlink: validates its target against the final tree,
@@ -689,13 +720,14 @@ fn verify_deferred_hardlink(
     routing: &Routing<'_>,
     dest: &VirtualRoot,
     tree: &mut VirtualTree,
-) -> std::result::Result<(), VerificationIssue> {
+) -> std::result::Result<CopiedLink, VerificationIssue> {
     let issue = |e: ArchiveError| VerificationIssue::from_error(&e, Some(entry.path.clone()));
     let names = LinkNames {
         entry: &entry.path,
         landing: pending.as_path(),
     };
-    settle_on_tree(names, plan, routing.claims, dest, config, tree).map_err(issue)?;
+    let target = settle_on_tree(names, plan, routing.claims, dest, config, tree).map_err(issue)?;
+    let source = resolved_link_target(pending.as_path(), target.as_path(), dest, tree);
     let ctx = ValidationContext::<VirtualTree>::new(config.allowed.symlinks.is_allowed());
     let link_path = pending.vet_in(dest, config, &ctx, tree).map_err(issue)?;
     // A file over a file is accepted by the tree, but a hardlink cannot
@@ -704,11 +736,16 @@ fn verify_deferred_hardlink(
     if let Some(issue) = repeat_issue(tree, &link_path, entry, config) {
         return Err(issue);
     }
-    let landed = tree.check_landing(&link_path, Node::File, LandingLimits::Enforced);
+    let landed = tree.project_landing(&link_path, Node::File, LandingLimits::Enforced);
     let error = match (landed, occupant) {
         (Err(error), _) => error,
-        (Ok(()), Some(occupant)) => PlaceError::Conflict(Conflict::already_exists(occupant)),
-        (Ok(()), None) => return Ok(()),
+        (Ok(_), Some(occupant)) => PlaceError::Conflict(Conflict::already_exists(occupant)),
+        (Ok(landing), None) => {
+            return Ok(CopiedLink {
+                source: source.map_err(issue)?,
+                link: landing,
+            });
+        }
     };
     Err(place_error_issue(
         tree,

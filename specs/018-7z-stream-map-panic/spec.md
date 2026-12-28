@@ -32,7 +32,7 @@ related:
 > **MSRV**: Rust 1.100
 > **Origin**: continuous-improvement finding at HEAD `c95a85b` ; issue #746, fixed by #752 (0.7.0)
 > **Type / priority**: bug (panic / denial of service on untrusted input), P1
-> **Dependency**: `sevenz-rust2` 0.24.1 when implemented (#752); 0.24.2 minimum since v0.8.0 (#770), which rejects the header itself at open; 0.25.0 minimum since #1024; 0.27.0 since #1398; 0.28.0 since #1427
+> **Dependency**: `sevenz-rust2` 0.24.1 when implemented (#752); 0.24.2 minimum since v0.8.0 (#770), which rejects the header itself at open; 0.25.0 minimum since #1024; 0.27.0 since #1398; 0.28.0 since #1427; 0.30.0 since #1542
 > **Status**: implemented in #752, narrowed in v0.8.0 (#751, #770: see FR-002, FR-003 and FR-011 below); the wrapper is `SevenZHeader`, obtained only from `read_sevenz_header` (`formats/sevenz/header.rs`); see the resolutions in section 9
 
 ## 1. Overview

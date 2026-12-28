@@ -6,6 +6,7 @@ mod common;
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use common::Member;
+use common::extract_error;
 use common::write_tar;
 use tempfile::TempDir;
 
@@ -47,6 +48,25 @@ fn test_sandbox_best_effort_error_envelope_keeps_the_sandbox_key() {
     let json = json_of(&output);
     assert_eq!(json["status"], "error", "{json}");
     assert!(json["sandbox"].is_object(), "{json}");
+}
+
+/// #1563: confining the process does not change how an unusable destination is
+/// reported.
+#[test]
+fn test_sandbox_reports_an_unusable_destination_like_the_unsandboxed_run() {
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("m.tar");
+    write_tar(&archive, &[Member::File("a")]);
+    let blocker = dir.path().join("afile");
+    #[expect(clippy::disallowed_methods, reason = "integration test fixture setup")]
+    std::fs::write(&blocker, "x").unwrap();
+
+    for out in [blocker.clone(), blocker.join("sub")] {
+        let plain = extract_error(&archive, &out, &[]);
+        let confined = extract_error(&archive, &out, &["--sandbox", "best-effort"]);
+
+        assert_eq!(plain["error"], confined["error"], "{}", out.display());
+    }
 }
 
 #[test]

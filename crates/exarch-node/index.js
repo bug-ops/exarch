@@ -7,12 +7,15 @@ const addons = {
   'darwin-x64': () => require('./exarch-rs.darwin-x64.node'),
   'darwin-arm64': () => require('./exarch-rs.darwin-arm64.node'),
   'win32-x64': () => require('./exarch-rs.win32-x64-msvc.node'),
+  'win32-arm64': () => require('./exarch-rs.win32-arm64-msvc.node'),
   'linux-x64': () => require('./exarch-rs.linux-x64-gnu.node'),
   'linux-arm64': () => require('./exarch-rs.linux-arm64-gnu.node'),
+  'linux-x64-musl': () => require('./exarch-rs.linux-x64-musl.node'),
+  'linux-arm64-musl': () => require('./exarch-rs.linux-arm64-musl.node'),
 };
 
 // Musl only on positive evidence: a report that exists but names no glibc.
-// Runtimes without process.report fall through to the glibc addon require.
+// Runtimes without process.report fall through to the glibc addon.
 function isMusl() {
   let report;
   try {
@@ -25,10 +28,7 @@ function isMusl() {
 
 function platformKey() {
   const key = `${process.platform}-${process.arch}`;
-  if (process.platform === 'linux' && isMusl()) {
-    throw new Error(`exarch-rs: unsupported platform ${key}-musl; only glibc Linux is bundled`);
-  }
-  return key;
+  return process.platform === 'linux' && isMusl() ? `${key}-musl` : key;
 }
 
 function loadAddon() {

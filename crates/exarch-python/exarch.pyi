@@ -1048,6 +1048,25 @@ class CreationConfig:
         """
         ...
 
+    def with_strip_prefix(self, prefix: str | Path | None) -> CreationConfig:
+        """Sets the prefix stripped from entry names; None removes it.
+
+        The prefix is compared by whole path components with the name of each
+        entry below its source directory; a name that does not start with it is
+        kept as it is. Raises ``SecurityViolationError`` for a path with a null
+        byte or one over 4096 bytes. A creation raises
+        ``InvalidConfigurationError`` (``setting == "strip_prefix"``) when the
+        prefix is the whole name of a file.
+        """
+        ...
+
+    @property
+    def strip_prefix(self) -> str | None:
+        """The prefix stripped from entry names, or None (default)."""
+        ...
+
+    @strip_prefix.setter
+    def strip_prefix(self, value: str | Path | None) -> None: ...
     @property
     def max_file_size(self) -> int | None:
         """Maximum size for a single file in bytes; ``None`` means no limit (default)."""

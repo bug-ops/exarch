@@ -311,7 +311,7 @@ jobs:
           github.event_name == 'schedule'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: Set up pnpm
         if: |
@@ -322,7 +322,16 @@ jobs:
           github.event_name == 'schedule'
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 10
+          package_json_file: crates/exarch-node/package.json
+
+      - name: Check that pnpm did not update itself
+        if: |
+          needs.changes.outputs.node_deps == 'true' ||
+          needs.changes.outputs.ci == 'true' ||
+          github.ref == 'refs/heads/main' ||
+          github.ref == 'refs/heads/develop' ||
+          github.event_name == 'schedule'
+        run: .github/scripts/check-pnpm-pinned.sh
 
       - name: Run pnpm audit (exarch-node)
         if: |
@@ -538,6 +547,8 @@ jobs:
         run: cargo nextest run -p exarch-core --release --all-features --no-fail-fast
 
   # Test Python bindings with coverage
+  # The t legs are the free-threaded builds; 3.15t tests the abi3t wheel that
+  # releases ship (3.14t gets a version-specific one).
   test-python:
     name: Test Python ${{ matrix.python-version }}
     needs: [changes, format]
@@ -558,7 +569,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.11', '3.12', '3.13', '3.14', '3.15']
+        python-version: ['3.11', '3.12', '3.13', '3.14', '3.15', '3.14t', '3.15t']
+        include:
+          - python-version: '3.14t'
+            build-args: --features panic-injection -i python3.14t
+          - python-version: '3.15t'
+            build-args: --no-default-features --features pyo3/extension-module,panic-injection,abi3t
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -617,12 +633,15 @@ jobs:
           mypy . --ignore-missing-imports || true
 
       - name: Build Python bindings
+        env:
+          BUILD_ARGS: ${{ matrix.build-args || '--features panic-injection,abi3' }}
         run: |
           cd crates/exarch-python
           # panic-injection exposes a deliberate-panic test hook used by the
           # #395 regression test (test_panic_safety.py); never enabled for
-          # published wheels (see release.yml).
-          maturin build --release --features panic-injection,abi3
+          # published wheels (see release-build.sh).
+          read -ra args <<<"$BUILD_ARGS"
+          maturin build --release "${args[@]}"
 
       - name: Install Python bindings
         run: uv pip install --system target/wheels/*.whl
@@ -659,7 +678,7 @@ jobs:
 
   # Test Node.js bindings with coverage
   test-node:
-    name: Test Node.js Bindings
+    name: Test Node.js Bindings (Node ${{ matrix.node-version }})
     needs: [changes, format]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -670,6 +689,10 @@ jobs:
       (needs.changes.outputs.node == 'true' ||
       github.ref == 'refs/heads/main' ||
       github.ref == 'refs/heads/develop')
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['22', '24', '26']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -687,11 +710,14 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '20'
+          node-version: ${{ matrix.node-version }}
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 10
+          package_json_file: crates/exarch-node/package.json
+
+      - name: Check that pnpm did not update itself
+        run: .github/scripts/check-pnpm-pinned.sh
 
       - name: Install dependencies
         run: |
@@ -757,11 +783,14 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '20'
+          node-version: '24'
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 10
+          package_json_file: crates/exarch-node/package.json
+
+      - name: Check that pnpm did not update itself
+        run: .github/scripts/check-pnpm-pinned.sh
 
       - name: Install dependencies
         run: |

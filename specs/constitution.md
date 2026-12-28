@@ -5,7 +5,7 @@ tags:
   - sdd
   - constitution
 created: 2026-05-20
-updated: 2026-12-24
+updated: 2026-12-28
 status: permanent
 ---
 
@@ -36,8 +36,10 @@ status: permanent
 - Targets: native platforms and `wasm32-wasip1` for `exarch-core` and `exarch-cli` (CI job `wasm`, wasmtime smoke test; v0.8.0); FreeBSD, NetBSD and illumos run in `freebsd.yml` and `netbsd-illumos.yml`, Windows volume cases in `windows-volumes.yml`
 - CLI: `clap` 4.x with derive macros
 - Python bindings: `pyo3` 0.30, `maturin`, GIL released during I/O
-- Node.js bindings: `napi-rs` 3.x, async Promises via tokio thread pool
-- Compression: `flate2` (gz), `bzip2` (bz2), `liblzma` 0.4.9 (xz, static; replaced `xz2` in v0.8.0), `zstd` 0.14.5 floor (zst; #1361), `zip` 9.x (`Cargo.toml` `~9.10`, locked 9.10.0; #1432), `typed-path` 0.13 (ZIP entry-name prefix grammar), `sevenz-rust2` 0.28.0 (7z, minimum version, #1427) with `lzma-rust2` 0.26 (#1398), `globset` (entry-selection globs, behind the opaque `ExcludePattern`)
+- Node.js bindings: `napi-rs` 3.x, async Promises via tokio thread pool; Node.js 22 or later (#1581)
+- Release artifacts (wheels, npm addons, CLI): Linux glibc 2.28 or later (`cargo-zigbuild`, `maturin --zig`; checked by `check-glibc-floor.sh`) and musl on x86_64 and aarch64, macOS on both, Windows x86_64 and arm64 (#1578, #1580); the builds live in `release-build.yml`, also run by the non-required `release-dry-run.yml` on pull requests (its triggers miss Rust manifest changes, #1607)
+- Release chain: CLI archives get a build provenance attestation from a separate `attest-cli` job (the signature is ECDSA, a post-quantum gap tracked in #1520) and the GitHub release stays a draft until every asset is attached (#1570; enabling immutable releases is a maintainer action, #1606); `publish-crates` still holds its publish identity while it builds and tests (#1610); `install.sh` has no automated test (#1608)
+- Compression: `flate2` (gz), `bzip2` (bz2), `liblzma` 0.4.9 (xz, static; replaced `xz2` in v0.8.0), `zstd` 0.14.5 floor (zst; #1361), `zip` 9.x (`Cargo.toml` `~9.10`, locked 9.10.0; #1432), `typed-path` 0.13 (ZIP entry-name prefix grammar), `sevenz-rust2` 0.30.0 (7z, minimum version, #1542) with `lzma-rust2` 0.27 (#1542), `globset` (entry-selection globs, behind the opaque `ExcludePattern`)
 - Testing: `cargo nextest`, `proptest` for property-based tests, `criterion` + `dhat` for benchmarks
 
 ## III. Testing (NON-NEGOTIABLE)
@@ -51,14 +53,14 @@ status: permanent
 
 ## IV. Code Style
 
-- `deny(unsafe_code)` workspace-wide — no exceptions
+- `deny(unsafe_code)` workspace-wide; each exception is one narrow `#[expect(unsafe_code, reason = "...")]` for an operation with no safe API (libc calls, napi's `unsafe` trait)
 - `deny(expect_used)` and `deny(unwrap_used)` — use `?` for error propagation
 - `clippy::pedantic` and `clippy::nursery` — all warnings treated as errors
 - `exarch-core` warns crate-wide (one gate in `lib.rs`) on `clippy::indexing_slicing` and `clippy::arithmetic_side_effects` in non-test builds (denied in CI via `-D warnings`); every `#[expect(...)]` carries a `reason` naming the invariant (#1032, #1070)
 - Lint suppression is `#[expect(..., reason = "...")]` only: `clippy::allow_attributes` and `allow_attributes_without_reason` are on, and a CI step rejects any `allow` attribute under `crates/` and `fuzz/` (#1398, #1403)
 - Yanked dependencies are denied (`deny.toml` `yanked = "deny"`, #1406)
 - `ring` is banned (`deny.toml` `[bans] deny`, #1526): it has no post-quantum support
-- The CI job `Lockfile Cooldown` refuses a crates.io version younger than the cooldown that a pull request adds to `Cargo.lock` or `fuzz/Cargo.lock`, unless `.github/lockfile-cooldown-exceptions.toml` lists it (#1521)
+- The CI job `Lockfile Cooldown` refuses a crates.io version younger than the cooldown that a pull request adds to `Cargo.lock` or `fuzz/Cargo.lock`, unless `.github/lockfile-cooldown-exceptions.toml` lists it (#1521); it also covers `pnpm-lock.yaml` and `uv.lock` (PyPI files by sha256), and each exception names its `ecosystem` (#1568)
 - All `pub` types, traits, functions, and methods require doc comments explaining what and why
 - Formatting: `cargo +nightly fmt --all`
 
@@ -95,7 +97,7 @@ status: permanent
 - Before v1.0.0: implement only the minimum necessary functionality; avoid additional abstractions and premature optimization
 - Before v1.0.0: no backward-compatibility guarantees — document breaking changes in `CHANGELOG.md`
 - 7z creation is not supported (read-only); callers receive `InvalidConfiguration`
-- ZIP-family aliases (`.jar`, `.apk`, `.whl`, etc.) are extracted as ZIP but creation is rejected unless the caller explicitly overrides `CreationConfig::format`
+- ZIP-family aliases (`.jar`, `.apk`, `.whl`, etc.) are extracted as ZIP but creation is rejected with `InvalidConfiguration` unless the caller states the output format explicitly (#1551)
 
 ## VIII. Git Workflow
 

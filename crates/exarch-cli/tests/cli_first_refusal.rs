@@ -342,3 +342,29 @@ fn a_seven_zip_listing_reports_the_first_refusal() {
         );
     }
 }
+
+/// A 1 MiB file of zeros, far past the ratio limit, then a traversal that only
+/// the listing reaches first (#1577).
+fn write_bomb_then_traversal(path: &Path, _: &[Entry]) {
+    let options = SimpleFileOptions::default();
+    let mut writer = ZipWriter::new(std::fs::File::create(path).unwrap());
+    writer.start_file("bomb.bin", options).unwrap();
+    writer.write_all(&vec![0; 1 << 20]).unwrap();
+    writer.start_file("../evil", options).unwrap();
+    writer.write_all(b"x").unwrap();
+    writer.finish().unwrap();
+}
+
+#[test]
+fn a_zip_bomb_is_reported_ahead_of_a_later_refusal() {
+    for destination in [Destination::Existing, Destination::Missing] {
+        assert_refused(
+            "a.zip",
+            write_bomb_then_traversal,
+            &[],
+            destination,
+            &[],
+            "potential zip bomb",
+        );
+    }
+}

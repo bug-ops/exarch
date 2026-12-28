@@ -104,6 +104,12 @@ mod imp {
             self.with_permission_bits(Self::PRIVATE.0)
         }
 
+        /// This mode with the owner's write and search bits added.
+        #[must_use]
+        pub(in crate::staging) const fn with_owner_create(self) -> Self {
+            Self(self.0 | 0o300)
+        }
+
         /// Whether group and world have no access.
         #[expect(
             clippy::verbose_bit_mask,
@@ -366,32 +372,8 @@ mod imp {
             stage: &VerifiedStage,
             captured: AclPlan,
         ) -> io::Result<Adoption> {
-            Ok(Adoption::fresh(Self::probe_dir_mode(stage)?, captured))
-        }
-
-        /// The mode a directory made inside `stage` gets under the process
-        /// umask, read from a throwaway directory that is removed again.
-        ///
-        /// # Errors
-        ///
-        /// The I/O error of creating, inspecting or removing the probe.
-        pub(in crate::staging) fn probe_dir_mode(stage: &VerifiedStage) -> io::Result<DirMode> {
             let staging = VettedDir::reopen_at(stage.as_file())?;
-            for _ in 0..PROBE_ATTEMPTS {
-                let probe = LeafBuf::random(".exarch-probe-");
-                match staging.make_dir(probe.as_leaf()) {
-                    Ok(()) => {
-                        let status = staging.status(probe.as_leaf());
-                        staging.remove_dir(probe.as_leaf())?;
-                        let status =
-                            status?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-                        return Ok(DirMode::of_umask_probe(status.mode));
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            Err(io::Error::from(io::ErrorKind::AlreadyExists))
+            Ok(Adoption::fresh(probe_dir_mode(&staging)?, captured))
         }
 
         /// Applies `adoption` to the staging directory through a descriptor.
@@ -520,6 +502,29 @@ mod imp {
                 let _ = dir.set_permissions(DirMode::PRIVATE.permissions());
             }
         }
+    }
+
+    /// The mode a directory made inside `dir` gets under the process umask,
+    /// read from a throwaway directory that is removed again.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of creating, inspecting or removing the probe.
+    pub(in crate::staging) fn probe_dir_mode(dir: &VettedDir) -> io::Result<DirMode> {
+        for _ in 0..PROBE_ATTEMPTS {
+            let probe = LeafBuf::random(".exarch-probe-");
+            match dir.make_dir(probe.as_leaf()) {
+                Ok(()) => {
+                    let status = dir.status(probe.as_leaf());
+                    dir.remove_dir(probe.as_leaf())?;
+                    let status = status?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                    return Ok(DirMode::of_umask_probe(status.mode));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::AlreadyExists))
     }
 
     /// Takes over as much of the destination's owner as `owner.claim` and the
@@ -1033,4 +1038,6 @@ pub(super) use imp::Adoption;
 pub(super) use imp::Claim;
 #[cfg(unix)]
 pub(super) use imp::DirMode;
+#[cfg(unix)]
+pub(super) use imp::probe_dir_mode;
 pub(super) use removable::make_removable;

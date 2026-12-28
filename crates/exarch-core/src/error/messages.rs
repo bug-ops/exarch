@@ -1105,6 +1105,7 @@ impl ArchiveError {
                     | ConfigProblem::DotEntry
                     | ConfigProblem::NotOneOf { .. }
                     | ConfigProblem::NotCreatable { .. }
+                    | ConfigProblem::RequiresExtraStructure { .. }
                     | ConfigProblem::TooLong { .. }
                     | ConfigProblem::ContainsNul
                     | ConfigProblem::PatternRefused { .. }
@@ -1326,6 +1327,7 @@ fn redacted_problem(problem: &ConfigProblem) -> std::borrow::Cow<'_, ConfigProbl
         | ConfigProblem::DotEntry
         | ConfigProblem::NotOneOf { .. }
         | ConfigProblem::NotCreatable { .. }
+        | ConfigProblem::RequiresExtraStructure { .. }
         | ConfigProblem::TooLong { .. }
         | ConfigProblem::ContainsNul
         | ConfigProblem::PatternRefused { .. }

@@ -2,6 +2,7 @@
 //! `ExtractionOptions`, and `VerificationOptions`.
 
 use exarch_core::ArchiveError;
+use exarch_core::BoundaryPath;
 use exarch_core::CompressionLevel;
 use exarch_core::ConfigProblem;
 use exarch_core::ConfigSetting;
@@ -35,11 +36,14 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::PyBool;
 use pyo3::types::PyInt;
+use std::ffi::OsStr;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
+use std::path::Path;
 
 use crate::buffer::parse_one;
 use crate::error::convert_error;
+use crate::path_to_boundary;
 
 /// A Python `int` as a setter receives it: `bool` is refused, and an integer
 /// beyond 128 bits is kept as its sign, so every out-of-range value reaches
@@ -1228,6 +1232,7 @@ impl PySecurityConfig {
 /// * `include_hidden` - Include hidden files, default: False
 /// * `exclude_patterns` - List of exclude patterns
 /// * `max_file_size` - Maximum file size in bytes (None = no limit)
+/// * `strip_prefix` - Prefix stripped from entry names, default: None
 ///
 /// # Examples
 ///
@@ -1339,12 +1344,46 @@ impl PyCreationConfig {
         Ok(slf)
     }
 
+    /// Sets the prefix stripped from entry names; `None` removes it.
+    ///
+    /// The prefix is compared by whole path components with the name of each
+    /// entry below its source directory; a name that does not start with it is
+    /// kept as it is.
+    ///
+    /// # Errors
+    ///
+    /// `SecurityViolationError` for a path with a null byte or one over 4096
+    /// bytes. A creation raises the configuration error (`setting ==
+    /// "strip_prefix"`) when the prefix is the whole name of a file.
+    fn with_strip_prefix<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        prefix: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let py = slf.py();
+        slf.try_set_strip_prefix(py, prefix)?;
+        Ok(slf)
+    }
+
     /// Finalizes the configuration.
     fn build(slf: PyRefMut<'_, Self>) -> PyRefMut<'_, Self> {
         slf
     }
 
     // Property getters and setters
+
+    #[getter]
+    fn get_strip_prefix(&self) -> Option<&OsStr> {
+        self.inner.strip_prefix.as_deref().map(Path::as_os_str)
+    }
+
+    #[setter]
+    fn set_strip_prefix(
+        &mut self,
+        py: Python<'_>,
+        value: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        self.try_set_strip_prefix(py, value)
+    }
 
     #[getter]
     fn get_compression_level(&self) -> u8 {
@@ -1434,6 +1473,19 @@ impl PyCreationConfig {
 }
 
 impl PyCreationConfig {
+    /// Shared by the builder and the property setter of `strip_prefix`.
+    fn try_set_strip_prefix(
+        &mut self,
+        py: Python<'_>,
+        prefix: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        self.inner.strip_prefix = prefix
+            .map(|prefix| path_to_boundary(py, prefix))
+            .transpose()?
+            .map(BoundaryPath::into_path_buf);
+        Ok(())
+    }
+
     /// A copy of the inner `CoreCreationConfig`, or the default; see
     /// [`PySecurityConfig::snapshot`] for why it is owned.
     pub fn snapshot(config: Option<PyRef<'_, Self>>) -> CoreCreationConfig {

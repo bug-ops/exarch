@@ -5,6 +5,7 @@ use crate::ConfigProblem;
 use crate::ConfigSetting;
 use crate::DestinationStep;
 use crate::Result;
+use crate::staging::CreatedDirs;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -127,10 +128,7 @@ impl DestDir {
 
         // Verify it's a directory
         if !path.is_dir() {
-            return Err(ArchiveError::InvalidConfiguration {
-                setting: ConfigSetting::OutputPath,
-                problem: ConfigProblem::NotADirectory,
-            });
+            return Err(not_a_directory());
         }
 
         // Canonicalize to absolute path
@@ -175,7 +173,11 @@ impl DestDir {
     /// Creates a new `DestDir`, creating the directory (and all parents) if it
     /// does not exist.
     ///
-    /// Equivalent to `mkdir -p` followed by [`DestDir::new`].
+    /// Equivalent to `mkdir -p` followed by [`DestDir::new`]. On Unix every
+    /// directory the call creates gets owner write and search permission, so a
+    /// restrictive umask cannot make the destination unusable; a directory that
+    /// already existed keeps its mode. When the call fails, the directories it
+    /// created are removed.
     ///
     /// If `path` is an existing symlink to a directory, `create_dir_all`
     /// follows it and this function resolves to the symlink's target — the
@@ -185,19 +187,20 @@ impl DestDir {
     ///
     /// # Errors
     ///
-    /// Returns [`ArchiveError::DestinationNotAccessible`] naming `path` if the
-    /// directory cannot be created, and any error of [`DestDir::new`] if
-    /// validation fails.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "creates the destination root itself, before any handle on it exists"
-    )]
+    /// Returns [`ArchiveError::InvalidConfiguration`] if `path` is an existing
+    /// non-directory, [`ArchiveError::DestinationNotAccessible`] naming `path`
+    /// if the directory cannot be created, and any error of [`DestDir::new`]
+    /// if validation fails.
     pub fn new_or_create(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        std::fs::create_dir_all(&path).map_err(|e| {
-            ArchiveError::destination_not_accessible(&path, DestinationStep::Create, e)
+        let created = CreatedDirs::create(&path).map_err(|e| {
+            if path.metadata().is_ok_and(|metadata| !metadata.is_dir()) {
+                not_a_directory()
+            } else {
+                ArchiveError::destination_not_accessible(&path, DestinationStep::Create, e)
+            }
         })?;
-        Self::new(path)
+        Self::new(path).inspect_err(|_| created.remove())
     }
 
     /// Returns the path as a `&Path`.
@@ -265,6 +268,14 @@ impl DestDir {
     #[must_use]
     pub fn into_path_buf(self) -> PathBuf {
         self.canonical
+    }
+}
+
+/// The refusal of a destination that exists and is not a directory.
+const fn not_a_directory() -> ArchiveError {
+    ArchiveError::InvalidConfiguration {
+        setting: ConfigSetting::OutputPath,
+        problem: ConfigProblem::NotADirectory,
     }
 }
 
@@ -577,7 +588,13 @@ mod tests {
         fs::write(&file_path, "test").expect("failed to write file");
 
         let result = DestDir::new_or_create(file_path);
-        assert!(result.is_err());
+        assert_matches!(
+            result,
+            Err(ArchiveError::InvalidConfiguration {
+                setting: ConfigSetting::OutputPath,
+                problem: ConfigProblem::NotADirectory,
+            })
+        );
     }
 
     #[test]

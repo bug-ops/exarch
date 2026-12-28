@@ -131,7 +131,9 @@ impl ConfigSetting {
     pub fn describe(self, problem: &ConfigProblem) -> String {
         match problem {
             ConfigProblem::NoneProvided => format!("no {} provided", self.label()),
-            ConfigProblem::NotCreatable { .. } => problem.to_string(),
+            ConfigProblem::NotCreatable { .. } | ConfigProblem::RequiresExtraStructure { .. } => {
+                problem.to_string()
+            }
             other => format!("{} {other}", self.label()),
         }
     }
@@ -250,6 +252,13 @@ pub enum ConfigProblem {
     NotCreatable {
         /// The extract-only format that was asked for.
         format: ExtractOnlyFormat,
+    },
+    /// The output name belongs to a ZIP-based format that needs more than the
+    /// ZIP container, such as a signature or a manifest, which creation does
+    /// not produce.
+    RequiresExtraStructure {
+        /// The refused extension, in lower case and without the leading dot.
+        extension: &'static str,
     },
     /// The entry is longer than the maximum.
     TooLong {
@@ -419,6 +428,12 @@ impl fmt::Display for ConfigProblem {
                     format.extension()
                 )
             }
+            Self::RequiresExtraStructure { extension } => write!(
+                f,
+                ".{extension} archive creation is not supported: the format is ZIP-based but \
+                 requires extra structure (signing, manifests, ordering) that exarch does not \
+                 produce; use .zip"
+            ),
             Self::NotFinite => f.write_str("must be a finite number"),
             Self::NotWholeNumber => f.write_str("must be a whole number"),
             Self::TooLarge { max } => write!(f, "must not exceed {max}"),
@@ -538,6 +553,13 @@ mod tests {
                     format: ExtractOnlyFormat::SevenZ,
                 },
                 "7z archive creation is not supported",
+            ),
+            (
+                ConfigSetting::CreationFormat,
+                ConfigProblem::RequiresExtraStructure { extension: "jar" },
+                ".jar archive creation is not supported: the format is ZIP-based but requires \
+                 extra structure (signing, manifests, ordering) that exarch does not produce; \
+                 use .zip",
             ),
             (
                 ConfigSetting::AtomicExtraction,

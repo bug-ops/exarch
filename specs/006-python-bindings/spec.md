@@ -9,7 +9,7 @@ tags:
   - ffi
   - rust
 created: 2026-05-20
-updated: 2026-12-23
+updated: 2026-12-28
 status: implemented
 related:
   - "[[constitution]]"
@@ -217,6 +217,8 @@ THEN extraction respects those settings
 | FR-125 | `SecurityConfig` SHALL expose the `tar_sparse` property (string `"refuse"` or `"expand"`, default `"refuse"`; any other value raises `ValueError`) and `with_tar_sparse(policy)`, typed in `exarch.pyi` and mapped to `SecurityConfig::with_tar_sparse` ([[002-format-handlers/spec]] FR-081); the binding does type mapping only (#1349) | must |
 | FR-126 | `InvalidArchiveError` SHALL carry a `tar_refusal` attribute (`None` unless `sub_code` is `TAR_AMBIGUITY`, otherwise one of `MALFORMED`, `AMBIGUOUS`, `UNSUPPORTED`, `METADATA_LIMIT`, `SPARSE_OPT_IN`; typed as the `_TarRefusal` literal in `exarch.pyi`), from `FfiKind::tar_refusal()` of [[002-format-handlers/spec]] FR-085; a drift test pins the literal against core (#1388) | must |
 | FR-127 | THE Python functions of [[020-reader-sink-and-in-memory-api/spec]] SHALL keep their optional tail positional or keyword and SHALL raise `TypeError` for an unknown keyword and for a surplus positional argument, unlike Node, which groups the same tail into one `args` object ([[007-node-bindings/spec]] FR-138, FR-140): Python signatures name and check every parameter natively, so no grouping object is needed. This asymmetry is intended and no code change follows from it (#1393) | must |
+| FR-128 | `CreationConfig.with_strip_prefix(path-like | None)` and the property `strip_prefix` SHALL map to core `with_strip_prefix` with the boundary checks of other paths (null byte, length); `None`, the default, strips nothing (#1552) | must |
+| FR-129 | THE module SHALL support free-threaded CPython with the GIL disabled: CI runs the test suite on 3.14t and 3.15t, including concurrent use of one `bytes` object, a `bytearray` mutated during extraction, one shared config and progress callbacks, and the package carries the free-threading classifier (#1585). Extraction on a thread with a very small stack (128 KiB) can crash the process, a known gap (#1597) | must |
 
 ## 4. Non-Functional Requirements
 
@@ -224,7 +226,7 @@ THEN extraction respects those settings
 |----|----------|-------------|
 | NFR-001 | Safety | `unsafe impl Send for PyProgressAdapter` is the only justified `unsafe` in the Python crate; must be documented |
 | NFR-002 | Performance | GIL is released during I/O when no progress callback is provided |
-| NFR-003 | Compatibility | Built with `maturin` and the `pyo3` `abi3-py311` feature: one wheel per platform covers Python 3.11 and later; minimum Python 3.11 |
+| NFR-003 | Compatibility | Built with `maturin`; minimum Python 3.11. Three wheels per platform: `abi3-py311` (GIL builds 3.11 and later), `cp314t` (free-threaded 3.14) and `abi3t` (feature `abi3t`, `pyo3/abi3t-py315`, free-threaded 3.15 and later) (#1585). Platforms: Linux glibc 2.28 or later and musl (x86_64, aarch64), macOS x86_64 and aarch64, Windows x86_64 and arm64 (#1578, #1580) |
 | NFR-004 | Testability | Python tests run via `pytest` with `maturin develop` — excluded from `cargo nextest` |
 | NFR-005 | Correctness | All security logic stays in `exarch-core`; Python crate contains only type mapping and boundary validation |
 
@@ -411,8 +413,8 @@ class ExtractionOptions:
 > [!note] Resolved in v0.3.1
 > Python version range: minimum Python 3.11. Python 3.9 support was dropped when it reached
 > EOL in October 2025, and Python 3.10 when it reached EOL in October 2026. The `abi3-py311`
-> wheel covers 3.11–3.15+. The CI matrix runs Python 3.11–3.15, and the release wheel build
-> uses interpreter `python3.11`.
+> wheel covers 3.11–3.15+. The CI matrix runs Python 3.11–3.15, 3.14t and 3.15t, and the release
+> builds the three wheels of NFR-003.
 
 ## 10. See Also
 

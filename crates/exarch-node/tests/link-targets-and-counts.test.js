@@ -162,3 +162,78 @@ describe('7z symlink targets and link counting', () => {
     assert.deepStrictEqual(fs.readdirSync(path.join(tempDir, 'out')).sort(), ['link0', 'link1']);
   });
 });
+
+/** A tar holding the file `t0` and a hardlink `h0` to the absolute `target`. */
+function tarWithAbsoluteHardlink(target = '/t0') {
+  const file = tarOfEmptyMembers(1, 't', '0', '').subarray(0, 512);
+  const link = tarOfEmptyMembers(1, 'h', '1', target).subarray(0, 512);
+  return Buffer.concat([file, link, Buffer.alloc(1024)]);
+}
+
+describe('absolute hardlink targets (#1550)', () => {
+  let tempDir;
+  let archive;
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'exarch-test-'));
+    archive = path.join(tempDir, 'abshl.tar');
+    fs.writeFileSync(archive, tarWithAbsoluteHardlink());
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  for (const [allowAbsolute, action, codes] of [
+    [true, 'extract', []],
+    [false, 'refuse', ['HARDLINK_ESCAPE']],
+  ]) {
+    it(`listArchive and verifyArchive ${action} it, allowAbsolutePaths ${allowAbsolute}`, () => {
+      const config = new SecurityConfig()
+        .withAllowHardlinks(true)
+        .withAllowAbsolutePaths(allowAbsolute);
+
+      const manifest = listArchiveSync(archive, config);
+      const report = verifyArchiveSync(archive, config);
+
+      assert.deepStrictEqual(
+        manifest.dispositions.map((disposition) => disposition.action),
+        ['extract', action]
+      );
+      assert.deepStrictEqual(
+        report.issues.map((issue) => issue.code).filter((code) => code === 'HARDLINK_ESCAPE'),
+        codes
+      );
+      assert.strictEqual(report.status === 'FAIL', !allowAbsolute);
+    });
+  }
+
+  const absolutePathsAllowed = () =>
+    new SecurityConfig().withAllowHardlinks(true).withAllowAbsolutePaths(true);
+
+  it('extractArchive links the target inside the destination', () => {
+    const output = path.join(tempDir, 'out');
+
+    extractArchiveSync(archive, output, absolutePathsAllowed());
+
+    assert.strictEqual(fs.existsSync(path.join(output, 'h0')), true);
+  });
+
+  it('a target outside the destination is missing inside it', () => {
+    fs.writeFileSync(archive, tarWithAbsoluteHardlink('/elsewhere/outside.txt'));
+    const output = path.join(tempDir, 'out');
+
+    assert.throws(() => extractArchiveSync(archive, output, absolutePathsAllowed()), {
+      code: 'INVALID_ARCHIVE',
+      subCode: 'LINK_TARGET',
+      message: /hardlink target does not exist/,
+    });
+    const report = verifyArchiveSync(archive, absolutePathsAllowed());
+
+    assert.strictEqual(fs.existsSync(path.join(output, 'h0')), false);
+    assert.strictEqual(report.status, 'FAIL');
+    const codes = report.issues.map((issue) => issue.code);
+    assert.ok(codes.includes('INVALID_ARCHIVE'), codes.join());
+    assert.ok(!codes.includes('HARDLINK_ESCAPE'), codes.join());
+  });
+});

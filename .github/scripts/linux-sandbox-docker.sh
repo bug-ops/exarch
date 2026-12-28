@@ -58,7 +58,8 @@ docker run --rm \
     fi
 
     cargo test -p exarch-cli --all-features \
-      --test sandbox --test sandbox_stage --test sandbox_spool --test password -- --test-threads=1
+      --test sandbox --test sandbox_stage --test sandbox_spool --test password \
+      --test destination_error_parity -- --test-threads=1
 
     # Non-root umask matrix: owner-restricting umasks only bite for uid != 0.
     nonroot="setpriv --reuid=65534 --regid=65534 --clear-groups"

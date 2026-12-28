@@ -35,26 +35,6 @@ use sevenz_rust2::BlockDecoder;
 use sevenz_rust2::Password;
 use std::io;
 
-/// Number of packed streams a conforming block consumes: one, plus three more
-/// per BCJ2 coder (four inputs, one output). Every other admitted method has a
-/// single input.
-///
-/// The upstream accessors for the stream arity are `pub(crate)`, so the count
-/// follows from the public method IDs. A crafted header can declare a coder
-/// with the BCJ2 ID that the decode path never reaches; the count then exceeds
-/// the real one by up to three streams per such coder, which is never looser
-/// than counting every pack stream after the block.
-pub(super) fn packed_stream_count(block: &sevenz_rust2::Block) -> usize {
-    use sevenz_rust2::EncoderMethod;
-
-    let bcj2 = block
-        .coders
-        .iter()
-        .filter(|coder| coder.encoder_method_id() == EncoderMethod::ID_BCJ2)
-        .count();
-    bcj2.saturating_mul(3).saturating_add(1)
-}
-
 /// The declared decoded size of one block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BlockTotal {
@@ -110,10 +90,9 @@ fn tally_blocks(header: &SevenZHeader) -> PerBlock<BlockTally> {
 /// - files without a data stream (empty files, directories) get
 ///   [`EntryCompression::Unknown`].
 ///
-/// The last block's pack streams are counted from its coders' method IDs (one,
-/// plus three more per BCJ2 coder) and capped at the declared pack streams, so
-/// pack streams no block references do not inflate its total. `source_len` must
-/// be the length of the same source the archive is decoded from.
+/// A block's total covers only the pack streams it references, so pack streams
+/// no block references do not inflate it. `source_len` must be the length of
+/// the same source the archive is decoded from.
 ///
 /// # Errors
 ///
@@ -137,11 +116,7 @@ pub(crate) fn sevenz_entry_compression(
     let pack_sizes = archive.pack_sizes();
     let block_compressed = |block: BlockIndex| -> Result<Compressed> {
         let start = header.block_first_pack(block);
-        let end = header.next_block_first_pack(block).unwrap_or_else(|| {
-            start
-                .saturating_add(packed_stream_count(header.block(block)))
-                .min(pack_sizes.len())
-        });
+        let end = start.saturating_add(header.block(block).packed_streams().len());
         let overflow = || ArchiveError::from(Malformation::PackSizesOverflow);
         pack_sizes
             .get(start..end)

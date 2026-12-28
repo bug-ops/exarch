@@ -87,6 +87,7 @@ use crate::inspection::integrity::DecodeOutcome;
 use crate::inspection::integrity::IntegrityPass;
 use crate::inspection::integrity::Slot;
 use crate::inspection::integrity::TarTrailer;
+use crate::inspection::landing::DeclaredSizes;
 use crate::inspection::landing::UnlistedEntry;
 use crate::inspection::manifest::ArchiveEntry;
 use crate::inspection::manifest::ArchiveManifest;
@@ -99,6 +100,7 @@ use crate::inspection::manifest::ManifestEntryType;
 use crate::inspection::report::UnverifiedReason;
 use crate::reader::SeekableFormat;
 use crate::security::Compressed;
+use crate::security::EntrySize;
 use crate::security::RawMode;
 use crate::security::Uncompressed;
 use crate::security::fs_view::LinkKind;
@@ -389,6 +391,9 @@ fn finish_listing(
 /// What the scan of a listing fills.
 struct Scan {
     manifest: ArchiveManifest,
+    /// The quota the listed entries were reserved against.
+    quota: QuotaTracker,
+    declared_sizes: DeclaredSizes,
     /// The entry the scan stopped inside, which never reached the manifest.
     unlisted: Option<UnlistedEntry>,
 }
@@ -421,23 +426,70 @@ fn scan_listing<'a, 'c>(
 ) -> Result<ArchiveManifest> {
     let mut scanned = Scan {
         manifest: ArchiveManifest::with_selection(format, config.selection.clone()),
+        quota: QuotaTracker::new(),
+        declared_sizes: DeclaredSizes::default(),
         unlisted: None,
     };
     let outcome = scan(&mut scanned, listing)
         .and_then(|()| finish_listing(&scanned.manifest, config, listing.mode()));
-    let Scan { manifest, unlisted } = scanned;
+    let Scan {
+        manifest,
+        mut quota,
+        declared_sizes,
+        unlisted,
+    } = scanned;
+    // The listing before an extraction leaves the links to it: whether a link
+    // is copied or skipped depends on what the destination holds.
+    let outcome = outcome.and_then(|()| {
+        if listing.mode() == ListMode::Strict && listing.purpose == PassPurpose::Listing {
+            charge_listed_hardlinks(&manifest, config, &mut quota)
+        } else {
+            Ok(())
+        }
+    });
     match outcome {
         Ok(()) => Ok(manifest),
         Err(error)
             if let PassPurpose::Extraction { existing_files } = listing.purpose
                 && !error.is_cancelled() =>
         {
+            let unlisted = unlisted.as_ref().map(|unlisted| (unlisted, &error));
             Err(manifest
-                .first_pass_refusal(config, existing_files, unlisted.as_ref())
+                .first_pass_refusal(config, existing_files, &declared_sizes, unlisted)
                 .unwrap_or(error))
         }
         Err(error) => Err(error),
     }
+}
+
+/// Charges the bytes the hardlinks of a whole listing copy, so a listing
+/// refuses an archive extraction refuses over the total size quota.
+///
+/// Resolving the targets judges every entry, which is skipped where the links
+/// fit the limit even if each copies the largest file.
+fn charge_listed_hardlinks(
+    manifest: &ArchiveManifest,
+    config: &SecurityConfig,
+    quota: &mut QuotaTracker,
+) -> Result<()> {
+    if !config.allowed.hardlinks.is_allowed() {
+        return Ok(());
+    }
+    let links = manifest
+        .entries()
+        .iter()
+        .filter(|entry| matches!(entry.kind, ManifestEntryKind::Hardlink { .. }))
+        .count();
+    let largest = manifest
+        .entries()
+        .iter()
+        .map(ArchiveEntry::size)
+        .max()
+        .unwrap_or(0);
+    if quota.admits_copies(links, largest, config) {
+        return Ok(());
+    }
+    manifest.charge_hardlinks(config, quota)
 }
 
 /// Refuses a symlink whose target has a component past the host's name limit
@@ -615,7 +667,6 @@ fn scan_tar_entries<R: std::io::Read>(
     trailer: TarTrailer,
 ) -> Result<()> {
     let list_mode = listing.mode();
-    let mut quota = QuotaTracker::new();
     let mut over_long = OverLongTargets::of(config);
     let skip_limits = SkipLimits::of(config);
 
@@ -653,7 +704,7 @@ fn scan_tar_entries<R: std::io::Read>(
             let is_file = matches!(node, Ok(TarNode::File));
             let reserved_kind = NodeKind::directory_if(matches!(node, Ok(TarNode::Directory)));
             let reservation = reserve_entry(
-                &mut quota,
+                &mut scan.quota,
                 size,
                 config,
                 list_mode,
@@ -766,7 +817,12 @@ fn tar_unlisted<R: Read>(entry: &tar::Entry<'_, R>) -> Option<UnlistedEntry> {
     if matches!(shape, EntryShape::Link(_)) {
         entry.link_name().ok()??;
     }
-    Some(UnlistedEntry::new(entry.path().ok()?.into_owned(), shape))
+    let size = EntrySize::new(Uncompressed(entry.size()), None);
+    Some(UnlistedEntry::new(
+        entry.path().ok()?.into_owned(),
+        shape,
+        size,
+    ))
 }
 
 fn tar_link_kind(entry_type: tar::EntryType) -> Option<LinkKind> {
@@ -971,13 +1027,7 @@ pub(crate) fn list_zip_reader<R: Read + Seek>(
 ) -> Result<ArchiveManifest> {
     scan_listing(ArchiveType::Zip, config, listing, |scan, listing| {
         let mut stopped_at = None;
-        let scanned = scan_zip_entries(
-            archive,
-            config,
-            listing,
-            &mut scan.manifest,
-            &mut stopped_at,
-        );
+        let scanned = scan_zip_entries(archive, config, listing, scan, &mut stopped_at);
         scanned.inspect_err(|_| {
             scan.stopped_inside(listing.purpose, || {
                 zip_unlisted(archive.reader_mut(), stopped_at?, config)
@@ -999,7 +1049,11 @@ fn zip_unlisted<R: Read + Seek>(
         return None;
     }
     let shape = zip_entry_shape(zip_entry_kind(entry.is_dir(), entry.unix_mode()));
-    Some(UnlistedEntry::new(path, shape))
+    let size = EntrySize::new(
+        Uncompressed(entry.size()),
+        Some(Compressed(entry.compressed_size())),
+    );
+    Some(UnlistedEntry::new(path, shape, size))
 }
 
 /// The scan behind [`list_zip_reader`], filling `manifest` entry by entry.
@@ -1011,11 +1065,16 @@ fn scan_zip_entries<R: Read + Seek>(
     archive: &mut AdmittedZip<'_, R>,
     config: &SecurityConfig,
     listing: &mut ListPass<'_, '_>,
-    manifest: &mut ArchiveManifest,
+    scan: &mut Scan,
     stopped_at: &mut Option<usize>,
 ) -> Result<()> {
     let list_mode = listing.mode();
-    let mut quota = QuotaTracker::new();
+    let Scan {
+        manifest,
+        quota,
+        declared_sizes,
+        ..
+    } = scan;
     let reported = archive.structure().findings().to_vec();
     let credentials = archive.credentials().clone();
     let purpose = listing.purpose;
@@ -1070,15 +1129,7 @@ fn scan_zip_entries<R: Read + Seek>(
         let entry_type = convert_zip_entry_type(&entry, kind);
         let is_file = entry_type == ManifestEntryType::File;
         *stopped_at = Some(i);
-        reserve_entry(
-            &mut quota,
-            entry.size(),
-            config,
-            list_mode,
-            &path,
-            kind,
-            is_file,
-        )?;
+        reserve_entry(quota, entry.size(), config, list_mode, &path, kind, is_file)?;
         if !admit_path(
             &path,
             kind,
@@ -1191,7 +1242,15 @@ fn scan_zip_entries<R: Read + Seek>(
             encryption,
         };
 
+        let position = manifest.entries().len();
         manifest.add_entry(archive_entry)?;
+        let keeps_no_size = matches!(
+            entry_type,
+            ManifestEntryType::Symlink | ManifestEntryType::Directory
+        );
+        if keeps_no_size && manifest.entries().len() > position {
+            declared_sizes.record(position, Uncompressed(size));
+        }
     }
 
     Ok(())

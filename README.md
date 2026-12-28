@@ -48,7 +48,7 @@ pip install exarch
 ```
 
 > [!NOTE]
-> Requires Python 3.11 or later.
+> Requires Python 3.11 or later. Free-threaded CPython 3.14t and 3.15t have their own wheels.
 
 ### Node.js
 
@@ -57,7 +57,20 @@ npm install exarch-rs
 ```
 
 > [!NOTE]
-> Requires Node.js 20 or later.
+> Requires Node.js 22 or later.
+
+### Prebuilt platforms
+
+Python wheels, the Node.js addon and the CLI archives are built for:
+
+| Platform | Architectures | Requirement |
+|----------|---------------|-------------|
+| Linux (glibc) | x86_64, aarch64 | glibc 2.28 or later (RHEL 8, Debian 11, Ubuntu 20.04) |
+| Linux (musl) | x86_64, aarch64 | Alpine and other musl distributions; the CLI is static and runs on any Linux |
+| macOS | x86_64, aarch64 | |
+| Windows | x86_64, aarch64 | |
+
+Amazon Linux 2 (glibc 2.26) is not supported by the Python wheels and the Node.js addon; its CLI is the musl one. There is no Python source distribution, so other platforms build from a clone of this repository.
 
 ## Quick Start
 
@@ -246,7 +259,7 @@ exarch uses optimized I/O with atomic permission setting to outperform native ar
 
 - Rust 1.100 or later (Edition 2024)
 - Python 3.11+ (for Python bindings)
-- Node.js 20+ (for Node.js bindings)
+- Node.js 22+ (for Node.js bindings)
 
 ### Build
 

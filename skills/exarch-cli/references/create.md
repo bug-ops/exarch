@@ -52,4 +52,4 @@ If the archive is published but its directory cannot be synced, `create` still s
 ## Refused outputs
 
 - 7z: extract-only (`InvalidConfiguration`, setting `creation_format`).
-- ZIP-family extensions with extra semantics: `.jar`, `.war`, `.ear`, `.nar`, `.nbm`, `.apk`, `.aab`, `.ipa`, `.appx`, `.msix`, `.whl`, `.vsix`, `.xpi`, `.epub`. Use plain `.zip`.
+- ZIP-family extensions with extra semantics: `.jar`, `.war`, `.ear`, `.nar`, `.nbm`, `.apk`, `.aab`, `.ipa`, `.appx`, `.msix`, `.whl`, `.vsix`, `.xpi`, `.epub` (`InvalidConfiguration`, setting `creation_format`, exit `1`, no file). Use plain `.zip`; the CLI has no flag that forces the format.

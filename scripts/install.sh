@@ -32,12 +32,27 @@ detect_arch() {
   esac
 }
 
+# The gnu binaries need glibc 2.28. Where that is not confirmed (musl, an older
+# glibc), the statically linked musl binary runs.
+detect_linux_libc() {
+  version="$(getconf GNU_LIBC_VERSION 2>/dev/null)" || version=""
+  version="${version##* }"
+  major="${version%%.*}"
+  minor="${version#*.}"
+  minor="${minor%%.*}"
+  if [ -n "$version" ] && { [ "$major" -gt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -ge 28 ]; }; }; then
+    echo gnu
+  else
+    echo musl
+  fi
+}
+
 os="$(detect_os)"
 arch="$(detect_arch)"
 
 case "$os-$arch" in
-  linux-x86_64) target="x86_64-unknown-linux-gnu" ;;
-  linux-aarch64) target="aarch64-unknown-linux-gnu" ;;
+  linux-x86_64) target="x86_64-unknown-linux-$(detect_linux_libc)" ;;
+  linux-aarch64) target="aarch64-unknown-linux-$(detect_linux_libc)" ;;
   darwin-x86_64) target="x86_64-apple-darwin" ;;
   darwin-aarch64) target="aarch64-apple-darwin" ;;
   *) die "no prebuilt exarch binary for $os-$arch" ;;
@@ -53,11 +68,20 @@ fi
 archive="exarch-${version}-${target}.tar.gz"
 base_url="https://github.com/${REPO}/releases/download/v${version}"
 tmp_dir="$(mktemp -d)"
-trap 'rm -rf "$tmp_dir"' EXIT
+staged=""
+trap 'rm -rf "$tmp_dir"; if [ -n "$staged" ]; then rm -f "$staged"; fi' EXIT
+
+download() {
+  curl -fsSL -o "${tmp_dir}/$1" "${base_url}/$1" && return
+  case "$target" in
+    *-musl) die "failed to download $1 of v${version}; releases up to 0.15.0 have no musl binary. Build from source instead: cargo install exarch-cli" ;;
+    *) die "failed to download $1 of v${version}" ;;
+  esac
+}
 
 log "Downloading ${archive} (v${version})..."
-curl -fsSL -o "${tmp_dir}/${archive}" "${base_url}/${archive}"
-curl -fsSL -o "${tmp_dir}/${archive}.sha256" "${base_url}/${archive}.sha256"
+download "$archive"
+download "${archive}.sha256"
 
 log "Verifying checksum..."
 (
@@ -76,8 +100,15 @@ log "Extracting..."
 tar -xzf "${tmp_dir}/${archive}" -C "$tmp_dir"
 
 mkdir -p "$INSTALL_DIR"
-cp "${tmp_dir}/exarch-${version}-${target}/exarch" "${INSTALL_DIR}/exarch"
-chmod +x "${INSTALL_DIR}/exarch"
+# Tried out inside the install directory, because the temporary directory may be
+# mounted noexec, and renamed only once it runs.
+staged="$(mktemp "${INSTALL_DIR}/.exarch.XXXXXX")"
+cp "${tmp_dir}/exarch-${version}-${target}/exarch" "$staged"
+chmod 755 "$staged"
+"$staged" --version >/dev/null \
+  || die "the ${target} binary does not run on this system; nothing was installed. Build from source instead: cargo install exarch-cli"
+mv -f "$staged" "${INSTALL_DIR}/exarch"
+staged=""
 
 log "Installed exarch v${version} to ${INSTALL_DIR}/exarch"
 

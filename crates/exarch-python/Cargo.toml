@@ -30,6 +30,8 @@ pyo3.workspace = true
 default = ["extension-module"]
 extension-module = ["pyo3/extension-module"]
 abi3 = ["pyo3/abi3-py311"]
+# Stable ABI of the free-threaded interpreter (PEP 803), for 3.15 and later.
+abi3t = ["pyo3/abi3t-py315"]
 # Exposes `_trigger_panic_for_testing()`, a deliberate-panic hook used by the
 # #395 regression test to verify the catch_unwind -> PyRuntimeError
 # conversion end-to-end through the real Python API. Never enabled for

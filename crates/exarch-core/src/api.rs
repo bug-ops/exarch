@@ -4,6 +4,8 @@ use std::path::Path;
 
 use crate::ArchiveError;
 use crate::ArchiveReader;
+use crate::ConfigProblem;
+use crate::ConfigSetting;
 use crate::CreateRequest;
 use crate::EntrySink;
 use crate::ExtractRequest;
@@ -26,7 +28,7 @@ use crate::formats::detect::CreatableFormat;
 use crate::formats::detect::FormatFamily;
 use crate::formats::detect::detect_format;
 use crate::formats::detect::detect_format_from_extension;
-use crate::formats::detect::is_zip_family_alias;
+use crate::formats::detect::zip_family_alias;
 use crate::formats::output_root::OutputRoot;
 use crate::formats::source_fault::TapSource;
 use crate::inspection::ArchiveManifest;
@@ -254,7 +256,9 @@ pub fn create_archive<P: AsRef<Path>, Q: AsRef<Path>>(
 /// Returns error if:
 /// - Archive file cannot be opened
 /// - Archive format is unsupported or corrupted
-/// - Quota limits exceeded (file count, total size, single file size)
+/// - Quota limits exceeded (file count, total size, single file size); with
+///   hardlinks allowed, each hardlink also counts the size of its target toward
+///   the total size
 /// - A ZIP archive's structure is read differently by different tools
 ///   ([`ArchiveError::ZipInconsistency`], unless `zip_consistency` is `Ignore`)
 /// - A link target exceeds the host's name limits
@@ -456,20 +460,17 @@ pub(crate) fn extract_to_sink_reusing<S: EntrySink>(
 /// Returns `Ok(())` for anything else - `.zip`, tar variants, unknown
 /// extensions (those get caught later by `detect_format`).
 fn reject_zip_family_creation(output: &Path) -> Result<()> {
-    let Some(ext) = output.extension().and_then(|e| e.to_str()) else {
+    let Some(extension) = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(zip_family_alias)
+    else {
         return Ok(());
     };
-    if is_zip_family_alias(ext) {
-        let ext_lower = ext.to_ascii_lowercase();
-        return Err(ArchiveError::unclassified(format!(
-            "creation for .{ext_lower} isn't supported: the format is ZIP-based but \
-             requires extra structure (signing, manifests, ordering) that exarch \
-             doesn't produce. Use .zip, or state the format with \
-             OutputFile::with_format(exarch_core::CreatableFormat::Zip) \
-             to override."
-        )));
-    }
-    Ok(())
+    Err(ArchiveError::InvalidConfiguration {
+        setting: ConfigSetting::CreationFormat,
+        problem: ConfigProblem::RequiresExtraStructure { extension },
+    })
 }
 
 /// Determines the archive format of `output`.
@@ -607,7 +608,10 @@ mod tests {
             let result = create_archive(&archive_path, &[] as &[&str], &CreationConfig::default());
             assert_matches!(
                 result,
-                Err(ArchiveError::InvalidArchive(_)),
+                Err(ArchiveError::InvalidConfiguration {
+                    setting: ConfigSetting::CreationFormat,
+                    problem: ConfigProblem::RequiresExtraStructure { .. },
+                }),
                 ".{ext} should be rejected, got {result:?}",
             );
         }

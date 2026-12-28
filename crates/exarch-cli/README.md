@@ -47,18 +47,21 @@ cargo install --path crates/exarch-cli
 curl -fsSL https://raw.githubusercontent.com/bug-ops/exarch/main/scripts/install.sh | sh
 ```
 
-Installs to `~/.local/bin` (override with `EXARCH_INSTALL_DIR`).
+Installs to `~/.local/bin` (override with `EXARCH_INSTALL_DIR`). On Linux it installs the `gnu` binary with glibc 2.28 or later and the static `musl` binary otherwise.
 
 **Manual download** — get the archive and its `.sha256` checksum from
 [GitHub Releases](https://github.com/bug-ops/exarch/releases/latest):
 
 | Platform | Architecture | Download |
 |----------|--------------|----------|
-| Linux | x86_64 | [exarch-x86_64-unknown-linux-gnu.tar.gz](https://github.com/bug-ops/exarch/releases/latest) |
-| Linux | aarch64 | [exarch-aarch64-unknown-linux-gnu.tar.gz](https://github.com/bug-ops/exarch/releases/latest) |
+| Linux, glibc 2.28+ | x86_64 | [exarch-x86_64-unknown-linux-gnu.tar.gz](https://github.com/bug-ops/exarch/releases/latest) |
+| Linux, glibc 2.28+ | aarch64 | [exarch-aarch64-unknown-linux-gnu.tar.gz](https://github.com/bug-ops/exarch/releases/latest) |
+| Linux, static (musl) | x86_64 | [exarch-x86_64-unknown-linux-musl.tar.gz](https://github.com/bug-ops/exarch/releases/latest) |
+| Linux, static (musl) | aarch64 | [exarch-aarch64-unknown-linux-musl.tar.gz](https://github.com/bug-ops/exarch/releases/latest) |
 | macOS | x86_64 | [exarch-x86_64-apple-darwin.tar.gz](https://github.com/bug-ops/exarch/releases/latest) |
 | macOS | aarch64 | [exarch-aarch64-apple-darwin.tar.gz](https://github.com/bug-ops/exarch/releases/latest) |
 | Windows | x86_64 | [exarch-x86_64-pc-windows-msvc.zip](https://github.com/bug-ops/exarch/releases/latest) |
+| Windows | aarch64 | [exarch-aarch64-pc-windows-msvc.zip](https://github.com/bug-ops/exarch/releases/latest) |
 
 After downloading:
 
@@ -70,6 +73,12 @@ chmod +x exarch
 sudo mv exarch /usr/local/bin/
 
 # Windows - extract zip and add to PATH
+```
+
+The checksum comes from the same release as the archive, so it detects a damaged download, not a replaced one. Releases after 0.15.0 also carry build provenance:
+
+```bash
+gh attestation verify exarch-<version>-<target>.tar.gz -R bug-ops/exarch
 ```
 
 </details>
@@ -199,7 +208,7 @@ exarch extract --sandbox require archive.tar.gz out/
 | Flag | Source |
 |------|--------|
 | `--password-file <PATH>` | The first line of a regular file, at most 1 KiB; on Unix the file must not be readable by group or others (`chmod 600`) |
-| `--password-fd <N>` | The first line read from an inherited file descriptor (Unix), for example `--password-fd 3 3< secret.txt` |
+| `--password-fd <N>` | The first line read from an inherited file descriptor (Unix), for example `--password-fd 3 3< secret.txt`; read from the descriptor's current offset |
 | `--password-prompt` | A no-echo prompt on the terminal; without a terminal it fails instead of waiting |
 
 ```bash

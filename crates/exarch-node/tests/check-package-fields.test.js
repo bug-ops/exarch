@@ -71,6 +71,13 @@ describe('package gate: packed package.json fields (#1233)', () => {
     assert.strictEqual(result.status, 0, result.stderr);
   });
 
+  it('accepts a packed package.json without packageManager, which pnpm pack drops', () => {
+    const result = gateOn((pkg) => {
+      delete pkg.packageManager;
+    });
+    assert.strictEqual(result.status, 0, result.stderr);
+  });
+
   it('accepts the same fields in a different key order', () => {
     const result = gateOn((pkg) => sortedKeys(pkg));
     assert.strictEqual(result.status, 0, result.stderr);

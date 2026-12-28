@@ -52,7 +52,9 @@ All four also exist on `list` and `verify`.
 
 ## Unreachable destination
 
-An `OUTPUT_DIR` that cannot be created, opened or searched (a file where a parent directory should be, no search permission) fails before any entry is written with `IoError`, message `Destination is not accessible: <path>: <step>: <cause>`, the matching `io_kind` (`NotADirectory`, `PermissionDenied`, ...) and the `error.step` token (see `json-output.md`), exit `1`. The path is the one you passed. Fix the path or its permissions; no flag relaxes it.
+An `OUTPUT_DIR` that cannot be created, opened or searched (a file where a parent directory should be, no search permission) fails before any entry is written with `IoError`, message `Destination is not accessible: <path>: <step>: <cause>`, the matching `io_kind` (`NotADirectory`, `PermissionDenied`, ...) and the `error.step` token (see `json-output.md`), exit `1`. The path is the one you passed. Fix the path or its permissions; no flag relaxes it. An `OUTPUT_DIR` that is itself a file fails `InvalidConfiguration` (setting `output_path`), with or without `--sandbox`.
+
+Unix, restrictive umask: missing parents of `OUTPUT_DIR` that `extract` creates, and an `OUTPUT_DIR` it creates to write into in place, get owner write and search; existing directories keep their mode. A destination published from staging (`--atomic`, or a TAR into a missing destination whose parent exists) keeps the mode the umask gives a new directory, even on exit `0` (`0600` under `umask 0177`: `chmod u+rwx` it). Directories from the archive follow the umask too: when it strips the owner's write or search bit, an archive with subdirectories fails `IoError` (`PermissionDenied`) naming the umask, in place with partial output kept. Retry under `umask 022` or `077`.
 
 ## `--force`
 
@@ -108,7 +110,7 @@ The 300 MiB ext4 `temp-file` cell is dominated by writeback outliers (standard d
 
 ## Pre-flight listing and partial extraction
 
-Non-atomic extract into an existing destination first lists the archive (same quotas) to detect conflicts and size the progress bar. Quota violations there fail with a plain error and **no** `partial_report`; only checks needing the real destination (symlink/hardlink escape) can leave a partial extraction. If extraction refuses an entry at or before the one the list pass fails on (name, link policy or target, 7z compression ratio, conflict with an earlier entry), that refusal is reported instead of the list pass's quota or I/O error: react to it, raising a quota will not help.
+Non-atomic extract into an existing destination first lists the archive (same quotas) to detect conflicts and size the progress bar. Quota violations there fail with a plain error and **no** `partial_report`; only checks needing the real destination (symlink/hardlink escape) can leave a partial extraction. If extraction refuses an entry at or before the one the list pass fails on (name, link policy or target, ZIP or 7z compression ratio, conflict with an earlier entry), that refusal is reported instead of the list pass's quota or I/O error: react to it, raising a quota will not help.
 
 The list pass is skipped for a TAR extracted with `--atomic`, or into a not-yet-existing destination whose parent exists. Such runs are atomic: any refusal leaves nothing on disk and reports `writes: "rolled_back"`; staging can grow up to `--max-total-size`. For an existing destination, a gz/bz2/xz TAR decoding to at most 256 MiB is decoded once (the list pass spools to an unnamed temp file in `TMPDIR`); otherwise it is decoded twice.
 
@@ -127,7 +129,7 @@ A second signal ends the process at once by the first signal and, in text mode, 
 Landlock confinement so a bug cannot write outside the destination. Also on `list` and `verify`; `create` refuses it (exit `2`).
 
 - `--json` adds a top-level `sandbox` object next to `data` or `error` whenever the flag is given: `{"status":"enforced","abi":N,"all_threads":bool}`, `{"status":"partial",...,"unhandled":[right names]}` or `{"status":"unavailable","reason":...}` (`not_linux`, `disabled`, `abi_too_old`, `atomic_staging`, `kernel` and `rule_path` (a path the ruleset names could not be opened), each as an object with `errno`, `null` when the failure carried none). Without the flag the key is absent.
-- `enforced` needs Landlock ABI v3 (Linux 6.2); older kernels with ABI v2 (5.19) report `partial`; lower or Landlock off is `unavailable`.
+- `enforced` needs Landlock ABI v3 (Linux 6.2); older kernels with ABI v2 (5.19) report `partial`; lower or Landlock off is `unavailable`. `abi` is the kernel's ABI, capped at 10. Network access is denied where the kernel can: TCP from ABI 4, UDP from ABI 10.
 - `best-effort` never fails the run and reports the status. With `--atomic` it is `unavailable` (`atomic_staging`).
 - `require` fails with `error.kind` `SandboxNotEnforced` (exit `1`, `sandbox` object present) when the status is not `enforced`: always off Linux, and with `--atomic`.
 - A TAR extracted into a missing destination whose parent exists is staged beside it and published whole, so a failed or interrupted run discards its output exactly like the unsandboxed run (no `PartialExtraction`, no `.exarch-*` left). Any other run (an existing destination, even an empty one; a missing parent; ZIP; 7z) creates a missing destination before confinement and writes in place, so a failure there keeps partial output. For all-or-nothing there use `--atomic` without `--sandbox`.

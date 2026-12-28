@@ -1,11 +1,10 @@
 //! Key derivation of 7z AES blocks.
 //!
 //! A 7z AES key is `2^power` SHA-256 rounds over (salt, password, counter).
-//! sevenz-rust2 derives it itself and keeps the last result in one
-//! process-wide slot, which makes operations of one process evict each other's
-//! keys. exarch derives the key of an operation here instead, keeps it only for
-//! that operation, and hands it to sevenz-rust2 in its raw-key mode (see
-//! `formats::sevenz::raw_key`), so the library's slot is never used.
+//! sevenz-rust2 would derive it inside block decoding and cache it on the
+//! `Password`. exarch derives the key of an operation here instead, keeps it
+//! only for that operation, and hands it to sevenz-rust2 in its raw-key mode
+//! (see `formats::sevenz::raw_key`), so the library derives nothing.
 //!
 //! [`KdfRuns`] charges against `max_kdf_work` at admission, before any block
 //! is decoded: it charges `2^power` once per distinct pair (power, salt), the

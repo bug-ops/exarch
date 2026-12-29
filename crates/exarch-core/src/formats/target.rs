@@ -831,14 +831,17 @@ impl HostTarget<'_> {
         trail: &Trail,
     ) -> Result<()> {
         let record = self.root.created();
-        if !record.tracks_collisions() || trail.passes(dir, leaf, link, own_target)? {
+        if !record.tracks_collisions() {
             return Ok(());
         }
+        let Some(held) = dir.status(leaf)? else {
+            return Ok(());
+        };
         // What the run did not make is no entry, even where a target passed it.
-        if !common::mark_skipped_over(&self.root, dir, leaf, link)? {
+        if trail.passes(held.identity, link, own_target) || !record.mark_skipped(&held, link) {
             return Ok(());
         }
-        match record.source_of(dir, leaf, link)? {
+        match record.source_of(held.identity, link) {
             Some(source) => Err(ambiguous_target(&source.link, &source.target)),
             None => Ok(()),
         }

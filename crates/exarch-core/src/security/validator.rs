@@ -293,9 +293,7 @@ pub(crate) fn route_validated<'a, V: FsView, P: ParentCheck>(
             let name = LandingName::of_unvetted(&original);
             if let Some(landing) = run.selection.landing_if_selected(&name, shape) {
                 view.vet_unwritten_parents(&landing, root)?;
-                if shape == EntryShape::File
-                    && let Some(claims) = run.claims
-                {
+                if let Some(claims) = run.claims {
                     claims.note_left_out(landing.as_path(), LeftOut::Selection);
                 }
             }

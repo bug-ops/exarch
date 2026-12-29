@@ -147,7 +147,7 @@ Removed (#1487, #1488, #1489, #1491, #1492, #1495): the known-divergence mechani
 
 ### FR-007
 
-THE oracle SHALL answer one JSON line per request line, `{"op", "input"}` to `{"ok"}` or `{"error"}`, and SHALL answer `error` for an unknown operation, malformed input or a case outside the model; it SHALL NOT substitute a default value for a missing or ill-typed field. For `run`, a case outside the path validation domain SHALL be answered `unmodeled` with a reason: an absolute entry name or link target, an empty link target, an empty entry name, a file or link whose name has no component, a banned component, a non-ASCII entry name or link target (`non_ascii_name`), a NUL in a name or link target, and an entry name of more than 32 components, counted before stripping; the depth of a link target is not checked, a known gap (#1576, #1622).
+THE oracle SHALL answer one JSON line per request line, `{"op", "input"}` to `{"ok"}` or `{"error"}`, and SHALL answer `error` for an unknown operation, malformed input or a case outside the model; it SHALL NOT substitute a default value for a missing or ill-typed field. For `run`, a case outside the path validation domain SHALL be answered `unmodeled` with a reason: an absolute entry name or link target, an empty link target, an empty entry name, a file or link whose name has no component, a banned component, a non-ASCII entry name or link target (`non_ascii_name`), a NUL in a name or link target, and an entry name of more than 32 components, counted before stripping; a symlink target of more than 32 components, `..` not counted, is `path_depth`; a hardlink target has no depth limit (#1576, #1622, #1630).
 
 **Priority**: must
 

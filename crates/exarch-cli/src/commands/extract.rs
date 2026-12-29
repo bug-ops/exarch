@@ -579,7 +579,7 @@ fn plan_extraction(
 /// What the run holds for its destination when it is about to be confined.
 enum Held {
     /// Nothing of its own: the run is not confined, or writes into a directory
-    /// that already existed or whose parent did not.
+    /// that already existed.
     Nothing,
     /// A reserved stage, which core publishes.
     Stage(Box<StagingReservation>),
@@ -653,6 +653,9 @@ pub fn execute(
     let password = password::read(args.password.source().as_ref())?;
     let preflight = sandbox::preflight_extract(args.sandbox.mode, write_mode.sandbox_staging())
         .map_err(anyhow::Error::new)?;
+    if preflight.is_some() {
+        sandbox::require_parent(&output_dir)?;
+    }
     let pending = interrupt::prepare(&output_dir, write_mode.run(), mode);
     let route = ExtractRoute::decide(args, write_mode, &output_dir);
     let held = destination_for_sandbox(

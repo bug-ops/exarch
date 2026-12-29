@@ -665,6 +665,14 @@ fn assert_alike_into_under(
         extracted.to_string(),
         "{name} {existing:?}"
     );
+    // An occupied path is reported with the destination, which the text names.
+    if !matches!(extracted, ArchiveError::DestinationOccupied { .. }) {
+        assert_eq!(
+            listed.occupancy(),
+            extracted.occupancy(),
+            "{name} {existing:?}"
+        );
+    }
 }
 
 #[track_caller]
@@ -1388,6 +1396,132 @@ fn a_link_target_only_the_destination_resolves_is_not_called_unresolvable() {
             "cannot be resolved",
         );
     }
+}
+
+/// A destination symlink written with the absolute path of a missing directory
+/// leads there for extraction too, so the listing walks it the same way.
+#[cfg(unix)]
+#[test]
+fn a_link_target_through_a_dangling_absolute_destination_link_is_refused_alike() {
+    fn dangling(out: &Path) {
+        // Spelled as the caller wrote it, not resolved.
+        std::os::unix::fs::symlink(out.join("d"), out.join("x")).unwrap();
+    }
+    let config = small_files().with_allow_hardlinks(true);
+    for (target, expected) in [
+        ("x/new/../d", "cannot be resolved"),
+        ("x/new/../../d", "cannot be resolved"),
+        ("x/new", QUOTA),
+    ] {
+        assert_alike_into_under(
+            &config,
+            "a.tar",
+            &tar_archive(&[Entry::Hardlink("b/s", target), Entry::File("big", 200)]),
+            ExistingFiles::Skip,
+            dangling,
+            expected,
+        );
+    }
+}
+
+/// A target whose walk needs an entry of the archive and one of the destination
+/// is resolved through both.
+#[cfg(unix)]
+#[test]
+fn a_link_target_through_archive_and_destination_entries_is_resolved_through_both() {
+    fn nested(out: &Path) {
+        std::fs::create_dir_all(out.join("a/b/c")).unwrap();
+        std::fs::create_dir(out.join("d")).unwrap();
+        std::os::unix::fs::symlink("a/b/c", out.join("x")).unwrap();
+        std::os::unix::fs::symlink(out.join("a/b"), out.join("abs")).unwrap();
+    }
+    let hardlinks = small_files().with_allow_hardlinks(true);
+    let symlinks = small_files().with_allow_symlinks(true);
+    for target in ["new/../d/../y", "new/../x/../q", "new/../abs/../q"] {
+        for (config, link) in [
+            (&symlinks, Entry::Symlink("t", target)),
+            (&hardlinks, Entry::Hardlink("t", target)),
+        ] {
+            assert_alike_into_under(
+                config,
+                "a.tar",
+                &tar_archive(&[Entry::Dir("new/"), link, Entry::File("big", 200)]),
+                ExistingFiles::Skip,
+                nested,
+                QUOTA,
+            );
+        }
+    }
+    let still_unresolvable = [
+        Entry::Dir("new/"),
+        Entry::Symlink("t", "new/../gone/../y"),
+        Entry::File("big", 200),
+    ];
+    assert_alike_into_linked(
+        "a.tar",
+        &tar_archive(&still_unresolvable),
+        ExistingFiles::Skip,
+        nested,
+        "cannot be resolved",
+    );
+    let below_archive_link = [
+        Entry::Dir("new/"),
+        Entry::Symlink("l", "new"),
+        Entry::Symlink("l/t", "y"),
+        Entry::File("big", 200),
+    ];
+    assert_alike_into_linked(
+        "a.tar",
+        &tar_archive(&below_archive_link),
+        ExistingFiles::Skip,
+        nested,
+        "symlink",
+    );
+}
+
+/// Under `Skip` a directory of the destination stays where the archive holds a
+/// file, so a target walks through it.
+#[cfg(unix)]
+#[test]
+fn a_link_target_walks_the_destination_directory_that_keeps_out_an_archive_file() {
+    fn directory_at_p(out: &Path) {
+        std::fs::create_dir(out.join("p")).unwrap();
+    }
+    let entries = [
+        Entry::File("p", 1),
+        Entry::Symlink("t", "p/../y"),
+        Entry::File("big", 200),
+    ];
+    assert_alike_into_linked(
+        "a.tar",
+        &tar_archive(&entries),
+        ExistingFiles::Skip,
+        directory_at_p,
+        QUOTA,
+    );
+}
+
+/// Under `Overwrite` a symlink of the archive replaces a destination file, so a
+/// target walks through the symlink.
+#[cfg(unix)]
+#[test]
+fn a_link_target_walks_the_archive_link_that_replaces_a_destination_file() {
+    fn file_at_s(out: &Path) {
+        std::fs::write(out.join("s"), "held").unwrap();
+        std::fs::create_dir(out.join("e")).unwrap();
+    }
+    let entries = [
+        Entry::Symlink("s", "e"),
+        Entry::Symlink("t", "s/../y"),
+        Entry::File("big", 200),
+    ];
+    assert_alike_into_linked(
+        "a.tar",
+        &tar_archive(&entries),
+        ExistingFiles::Overwrite,
+        file_at_s,
+        QUOTA,
+    );
 }
 
 /// The destination is not asked about an unselected entry below an archive link

@@ -103,7 +103,7 @@ inductive Outside where
   | nonAscii
   /-- A NUL byte in a name or link target. -/
   | nulByte
-  /-- An entry name deeper than the default `max_path_depth`. -/
+  /-- An entry name or symlink target deeper than the default `max_path_depth`. -/
   | pathDepth
 
 /-- Wire text of the reason. -/
@@ -154,8 +154,11 @@ def entryOutside (e : Entry) : Option Outside :=
   else match e.kind with
     | .dir => none
     | .file _ => if (normComps e.name).isEmpty then some .emptyName else none
-    | .symlink t | .hardlink t =>
-      if (normComps e.name).isEmpty then some .emptyName else targetOutside t
+    | .symlink t =>
+      if (normComps e.name).isEmpty then some .emptyName
+      else if ((normComps t).filter (· != "..")).length > maxPathDepth then some .pathDepth
+      else targetOutside t
+    | .hardlink t => if (normComps e.name).isEmpty then some .emptyName else targetOutside t
 
 /-- A path as text. -/
 def pathText (p : Path) : String := String.intercalate "/" p

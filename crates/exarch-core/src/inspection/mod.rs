@@ -30,6 +30,7 @@ pub(crate) mod integrity;
 pub(crate) mod landing;
 pub(crate) mod list;
 pub(crate) mod manifest;
+mod overlay;
 pub(crate) mod report;
 pub(crate) mod verify;
 

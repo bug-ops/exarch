@@ -216,7 +216,7 @@ fn is_resource_exhaustion(error: &io::Error) -> bool {
 /// check; a spelling of the destination it does not recognize (a short 8.3
 /// name, a `SUBST` drive, a volume GUID) does not match and is an escape.
 #[cfg(unix)]
-fn dest_relative(target: &Path, dest: &DestDir) -> Option<PathBuf> {
+pub(crate) fn dest_relative(target: &Path, dest: &DestDir) -> Option<PathBuf> {
     target
         .strip_prefix(dest.as_path())
         .or_else(|_| target.strip_prefix(dest.written()))
@@ -225,7 +225,7 @@ fn dest_relative(target: &Path, dest: &DestDir) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "wasi")]
-fn dest_relative(target: &Path, dest: &DestDir) -> Option<PathBuf> {
+pub(crate) fn dest_relative(target: &Path, dest: &DestDir) -> Option<PathBuf> {
     target
         .strip_prefix(dest.as_path())
         .ok()
@@ -233,7 +233,7 @@ fn dest_relative(target: &Path, dest: &DestDir) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn dest_relative(target: &Path, dest: &DestDir) -> Option<PathBuf> {
+pub(crate) fn dest_relative(target: &Path, dest: &DestDir) -> Option<PathBuf> {
     strip_prefix_folded(target, dest.as_path()).map(Path::to_path_buf)
 }
 

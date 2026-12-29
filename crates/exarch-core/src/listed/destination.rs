@@ -16,6 +16,11 @@
 //! run. Only the runs [`Redirects::admitted`] names pass where an earlier entry
 //! changes what a later path leads to; every other run keeps the refusal.
 //!
+//! An archive that makes a symlink is then judged for what those landings do
+//! not show: what an overwrite run writes through a link that replaced a file,
+//! an entry the volume keeps apart from the link its name folds to, and a
+//! symlink entry below a link, which creates no landing.
+//!
 //! [`DestinationProbe`] makes the same walk entry by entry, for a listing that
 //! failed before an in-place extraction. That run is refused either way, so the
 //! probe leaves out any refusal an earlier entry may change: below a symlink
@@ -23,6 +28,7 @@
 //! symlink that dangles until an earlier entry creates the directory it names.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -36,6 +42,8 @@ use crate::OccupiedPath;
 use crate::OccupiedPaths;
 use crate::Result;
 use crate::SecurityConfig;
+use crate::Violation;
+use crate::VolumeIdentity;
 use crate::formats::common::check_directory_occupant;
 use crate::formats::dir_walker::DirRef;
 use crate::formats::dir_walker::DirWalker;
@@ -49,13 +57,16 @@ use crate::formats::pinned_dir::PinnedRoot;
 use crate::formats::pinned_dir::VettedDir;
 use crate::inspection::ArchiveEntry;
 use crate::inspection::ArchiveManifest;
+use crate::inspection::Disposition;
 use crate::inspection::Landing;
 use crate::inspection::LandingKind;
 use crate::inspection::LandingPath;
 use crate::inspection::LinkTarget;
 use crate::inspection::ManifestEntryKind;
+use crate::inspection::landing::landings_at;
 use crate::inspection::landing::push_with_parents;
 use crate::listed::redirect::Redirects;
+use crate::listed::redirect::entry_name;
 use crate::security::fs_view::Occupant;
 use crate::security::fs_view::ParentBlocker;
 use crate::security::fs_view::PathModel;
@@ -490,12 +501,185 @@ pub(super) fn check(
     let landings: Vec<Landing<'_>> = manifest.landings(config).collect();
     let walk = |redirects: &Redirects| walk(&landings, config, &root, dest, check, redirects);
     let Err(refusal) = walk(&Redirects::default()) else {
-        return Ok(());
+        return refuse_beyond_listed_landings(manifest, config, &root, dest, check);
     };
     match Redirects::admitted(manifest, &landings, config, &root, check) {
         Some(redirects) if walk(&redirects).is_ok() => Ok(()),
         _ => Err(refusal),
     }
+}
+
+/// Fails with what extraction refuses and the landings of the listing do not
+/// show, for an archive that makes a symlink.
+///
+/// The listing keeps a file under a later symlink, as a skip-existing run does,
+/// so what an overwrite run writes through that link is judged here. It also
+/// folds case as the platform does, so an entry `root` keeps apart from the
+/// link it folds to is judged under its own name. A symlink entry below a
+/// symlink of the archive creates no landing; nothing removes a link during a
+/// run, so such an entry is refused at the latest when the run reaches it,
+/// whatever is refused before.
+fn refuse_beyond_listed_landings(
+    manifest: &ArchiveManifest,
+    config: &SecurityConfig,
+    root: &PinnedRoot,
+    dest: &Path,
+    check: DestinationCheck,
+) -> Result<()> {
+    let links: Vec<PathBuf> = manifest
+        .entries()
+        .iter()
+        .filter(|entry| matches!(entry.kind, ManifestEntryKind::Symlink { .. }))
+        .filter_map(|entry| entry_name(manifest, entry))
+        .collect();
+    if links.is_empty() {
+        return Ok(());
+    }
+    let spellings = LinkSpellings::new(&links, config, root);
+    let kept = manifest.judgements(config, VolumeIdentity::default());
+    let mut overwritten = (check == DestinationCheck::Replaceable).then(|| {
+        manifest
+            .judgements_under(config, ExistingFiles::Overwrite)
+            .map(|(_, judged)| judged)
+    });
+    let mut written = Vec::new();
+    let mut respelled = false;
+    for (entry, judged) in kept {
+        let name = entry_name(manifest, entry).filter(|name| {
+            let folded = folded_path(PathModel::Host, name);
+            name.ancestors()
+                .zip(folded.ancestors())
+                .any(|(spelled, folded)| spellings.tells_apart(spelled, folded))
+        });
+        for judged in std::iter::once(judged).chain(overwritten.as_mut().and_then(Iterator::next)) {
+            let landing = match judged {
+                Ok(Disposition::Extract(landing)) => Some(landing),
+                Err(
+                    refusal @ ArchiveError::SecurityViolation {
+                        kind:
+                            Violation::SymlinkParent {
+                                by: OccupiedBy::Archive,
+                                ..
+                            },
+                    },
+                ) if matches!(entry.kind, ManifestEntryKind::Symlink { .. }) => {
+                    if name.is_none() {
+                        return Err(refusal);
+                    }
+                    None
+                }
+                _ => continue,
+            };
+            respelled |= name.is_some();
+            let path = name
+                .clone()
+                .or_else(|| landing.map(|landing| landing.as_path().to_path_buf()));
+            written.extend(path.map(|path| (path, entry)));
+        }
+    }
+    // Otherwise these are the landings already judged.
+    if overwritten.is_none() && !respelled {
+        return Ok(());
+    }
+    walk(
+        &landings_at(written),
+        config,
+        root,
+        dest,
+        check,
+        &Redirects::default(),
+    )
+}
+
+/// The names the archive gives its symlinks, against the destination they are
+/// made in.
+struct LinkSpellings<'a> {
+    exact: HashSet<&'a Path>,
+    folded: HashMap<PathBuf, &'a Path>,
+    walker: DirWalker<'a>,
+    root: &'a PinnedRoot,
+}
+
+impl<'a> LinkSpellings<'a> {
+    fn new(links: &'a [PathBuf], config: &'a SecurityConfig, root: &'a PinnedRoot) -> Self {
+        Self {
+            exact: links.iter().map(PathBuf::as_path).collect(),
+            folded: links
+                .iter()
+                .map(|link| (folded_path(PathModel::Host, link), link.as_path()))
+                .collect(),
+            walker: DirWalker::new(config),
+            root,
+        }
+    }
+
+    /// Whether `spelled`, which folds to `folded`, folds to a link the archive
+    /// names otherwise, and the destination keeps the two names apart.
+    fn tells_apart(&self, spelled: &Path, folded: &Path) -> bool {
+        let Some(link) = self
+            .folded
+            .get(folded)
+            .filter(|_| !self.exact.contains(spelled))
+        else {
+            return false;
+        };
+        let identity = |rel: &Path| {
+            let (parent, leaf) = self.walker.open_parent(self.root, rel).ok()?;
+            parent.identity(leaf).ok().flatten()
+        };
+        match (identity(spelled), identity(link)) {
+            (Some(held), Some(at_link)) => held.check(at_link) == IdentityCheck::Different,
+            (None, None) => !volume_folds_case(self.root.dest().as_path()),
+            _ => true,
+        }
+    }
+}
+
+/// Whether the volume of `dest` is known to ignore case, so that two spellings
+/// are one name there although neither exists yet: the nearest directory of
+/// that volume with a cased name is looked up in the other case.
+#[cfg(unix)]
+fn volume_folds_case(dest: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let status = |path: &Path| path.symlink_metadata().ok();
+    let Some(volume) = status(dest).map(|held| held.dev()) else {
+        return false;
+    };
+    dest.ancestors()
+        .take_while(|dir| {
+            dir.parent()
+                .and_then(status)
+                .is_some_and(|parent| parent.dev() == volume)
+        })
+        .find_map(|dir| {
+            let name = dir.file_name()?.to_str()?;
+            let swapped: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_lowercase() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c.to_ascii_lowercase()
+                    }
+                })
+                .collect();
+            if swapped == name {
+                return None;
+            }
+            let held = status(dir)?;
+            Some(
+                status(&dir.with_file_name(swapped))
+                    .is_some_and(|other| (other.dev(), other.ino()) == (held.dev(), held.ino())),
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Whether the volume of `dest` is known to ignore case, as NTFS does.
+#[cfg(not(unix))]
+const fn volume_folds_case(_dest: &Path) -> bool {
+    cfg!(windows)
 }
 
 /// Judges every landing where `redirects` has it written.
@@ -616,19 +800,6 @@ impl<'r> DestinationProbe<'r> {
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             )
         )
-    }
-
-    /// Whether the destination holds a symlink at `rel`.
-    pub(crate) fn is_symlink(&self, rel: &Path) -> bool {
-        rel.is_relative()
-            && self
-                .visit
-                .root
-                .dest()
-                .as_path()
-                .join(rel)
-                .symlink_metadata()
-                .is_ok_and(|status| status.is_symlink())
     }
 
     /// Fails where extraction refuses an entry it does not write, which would
@@ -775,7 +946,6 @@ mod tests {
     use super::*;
     use crate::ArchiveEntry;
     use crate::ArchiveType;
-    use crate::Violation;
 
     fn replaceable_over_a_symlink(target: LinkTarget) -> Result<()> {
         let mut manifest = ArchiveManifest::new(ArchiveType::SevenZ);

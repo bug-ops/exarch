@@ -43,6 +43,7 @@ use crate::inspection::manifest::ArchiveEntry;
 use crate::inspection::manifest::ArchiveManifest;
 use crate::inspection::manifest::LinkTarget;
 use crate::inspection::manifest::ManifestEntryKind;
+use crate::inspection::overlay::Overlay;
 use crate::listed::destination::DestinationProbe;
 use crate::listed::destination::LaterLandings;
 use crate::security::EntrySize;
@@ -50,7 +51,6 @@ use crate::security::context::ValidationContext;
 use crate::security::fs_view::CollisionRecording;
 use crate::security::fs_view::Conflict;
 use crate::security::fs_view::FsView;
-use crate::security::fs_view::HostFs;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::ModelRoot;
 use crate::security::fs_view::Node;
@@ -84,6 +84,7 @@ use crate::selection::SelectionRun;
 use crate::selection::follow_links;
 use crate::sink::place_error;
 use crate::sink::resolved_link_target;
+use crate::types::DestDir;
 use crate::types::SafePath;
 use crate::types::SafeSymlink;
 use crate::types::safe_path::Resolved;
@@ -469,6 +470,22 @@ pub(crate) fn push_with_parents<'a>(
     });
 }
 
+/// The landings of each entry under the path given with it, parents included.
+/// The first entry at a path stands for it, as the one a run meets the
+/// destination with.
+pub(crate) fn landings_at<'a>(
+    paths: impl IntoIterator<Item = (PathBuf, &'a ArchiveEntry)>,
+) -> Vec<Landing<'a>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (path, entry) in paths {
+        if !seen.contains(&path) {
+            push_with_parents(&mut out, &mut seen, LandingPath(path), entry);
+        }
+    }
+    out
+}
+
 /// The paths the run created, in the spelling extraction records them under
 /// when the volume gives no file identities.
 enum RunKeys {
@@ -670,7 +687,17 @@ impl ArchiveManifest {
         config: &SecurityConfig,
         volume: VolumeIdentity,
     ) -> impl Iterator<Item = (&'a ArchiveEntry, Result<Disposition>)> + use<'a> {
-        self.judge_entries(config, volume, None).into_iter()
+        self.judge_entries(config, volume, None, None).into_iter()
+    }
+
+    /// [`Self::judgements`] against the tree a run under `existing` builds.
+    pub(crate) fn judgements_under<'a>(
+        &'a self,
+        config: &SecurityConfig,
+        existing: ExistingFiles,
+    ) -> impl Iterator<Item = (&'a ArchiveEntry, Result<Disposition>)> + use<'a> {
+        self.judge_entries(config, VolumeIdentity::default(), Some(existing), None)
+            .into_iter()
     }
 
     /// Charges `quota`, which holds the listed entries, the bytes an extraction
@@ -689,7 +716,7 @@ impl ArchiveManifest {
         quota: &mut QuotaTracker,
     ) -> Result<()> {
         let mut copies = Vec::new();
-        let judged = self.judge_entries(config, VolumeIdentity::default(), Some(&mut copies));
+        let judged = self.judge_entries(config, VolumeIdentity::default(), None, Some(&mut copies));
         let mut sizes = LandedSizes::default();
         for (entry, judgement) in &judged {
             if let (ManifestEntryKind::File { size }, Ok(Disposition::Extract(landing))) =
@@ -714,11 +741,12 @@ impl ArchiveManifest {
         &'a self,
         config: &SecurityConfig,
         volume: VolumeIdentity,
+        existing: Option<ExistingFiles>,
         mut copies: Option<&mut Vec<(PathBuf, PathBuf)>>,
     ) -> Vec<(&'a ArchiveEntry, Result<Disposition>)> {
         let root = VirtualRoot::new();
         let selection = self.selection();
-        let mut tree = listing_tree(&root, config, selection, None);
+        let mut tree = listing_tree(&root, config, selection, existing);
         let mut state = JudgeRun::new(config, selection, volume);
         // Extraction validates every path at the entry's own position but
         // creates hardlinks after every other entry, so a target that appears
@@ -849,14 +877,16 @@ impl ArchiveManifest {
                 Ok(None) => {}
                 Ok(Some(_)) => continue,
                 Err(error) => {
+                    let merged = destination
+                        .as_deref()
+                        .map(|probe| (probe.dest(), Overlay::new(probe.dest(), &tree, existing)));
                     return target_refusal(
-                        destination.as_deref(),
+                        merged.as_ref().map(|(dest, overlay)| (*dest, overlay)),
                         entry,
                         &unvetted,
                         error,
                         selection,
                         config,
-                        &tree,
                     );
                 }
             }
@@ -1215,62 +1245,22 @@ fn archive_link_target<'t>(tree: &'t VirtualTree, rel: &Path) -> Option<Cow<'t, 
     }
 }
 
-/// The refusal `error` of `entry`'s link target, unless it rests on what the
-/// tree of the archive lacks; the listing's own error stands then.
+/// The refusal of `entry`'s link target once `destination`, the archive tree
+/// laid over the destination, judged it; `error`, the refusal of the archive
+/// alone, when there is no destination. `None` where the target passes, so the
+/// listing's own error stands.
 fn target_refusal(
-    destination: Option<&DestinationProbe<'_>>,
+    destination: Option<(&DestDir, &Overlay<'_>)>,
     entry: &ArchiveEntry,
     link: &Unvetted<'_, Resolved>,
     error: ArchiveError,
     selection: &EntrySelection,
     config: &SecurityConfig,
-    tree: &VirtualTree,
 ) -> Option<ArchiveError> {
-    let unknown = destination.is_some_and(|probe| match error {
-        ArchiveError::SecurityViolation {
-            kind: Violation::LinkTargetUnresolvable(_),
-        } => check_link_target(entry, link, selection, config, probe.dest(), &HostFs).is_ok(),
-        _ => target_runs_through_destination(probe, entry, link, &error, tree),
-    });
-    (!unknown).then_some(error)
-}
-
-/// Whether the refusal of `entry`'s link target as an escape comes from a
-/// target that runs through a symlink of the destination, which the tree of
-/// the archive does not hold.
-fn target_runs_through_destination(
-    probe: &DestinationProbe<'_>,
-    entry: &ArchiveEntry,
-    link: &Unvetted<'_, Resolved>,
-    error: &ArchiveError,
-    tree: &VirtualTree,
-) -> bool {
-    if !matches!(
-        error,
-        ArchiveError::SymlinkEscape { .. } | ArchiveError::HardlinkEscape { .. }
-    ) {
-        return false;
-    }
-    let (ManifestEntryKind::Symlink { target } | ManifestEntryKind::Hardlink { target }) =
-        &entry.kind
-    else {
-        return false;
+    let Some((dest, overlay)) = destination else {
+        return Some(error);
     };
-    let Some(target) = target.path().filter(|target| target.is_relative()) else {
-        return false;
-    };
-    // A symlink target starts beside the link, a hardlink target at the root.
-    let beside = match entry.kind {
-        ManifestEntryKind::Symlink { .. } => link.as_path().parent(),
-        _ => None,
-    };
-    let walked = beside.map_or_else(|| target.to_path_buf(), |parent| parent.join(target));
-    let mut through = false;
-    follow_links(&walked, |prefix| {
-        through |= probe.is_symlink(prefix);
-        archive_link_target(tree, prefix)
-    });
-    through
+    check_link_target(entry, link, selection, config, dest, overlay).err()
 }
 
 /// The refusal extraction raises for the parents of an entry it leaves out: a

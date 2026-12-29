@@ -64,7 +64,7 @@ Common flags (full table, grammar, and edge cases: [references/extract.md](refer
 | `--zip-consistency <enforce\|ignore>` | enforce | ZIP structural ambiguity check. |
 | `--tar-sparse <refuse\|expand>` | refuse | TAR only. `expand` reads an old GNU sparse (`S`) entry as a regular file of its real size, holes read as zeros; also on `list` and `verify`. See [references/formats.md](references/formats.md). |
 | `--repeated-paths <keep-first\|refuse>` | keep-first | Whether an archive naming a path twice keeps the first copy or fails `SecurityViolation` (`REPEATED_PATH`). Also on `list` and `verify`. |
-| `--sandbox <off\|best-effort\|require>` | off | Confine the process with Linux Landlock; also on `list` and `verify`, refused by `create`. `require` exits `1` (`SandboxNotEnforced`) unless fully enforced, and never combines with `--atomic`. See [references/extract.md](references/extract.md). |
+| `--sandbox <off\|best-effort\|require>` | off | Confine the process with Linux Landlock; also on `list` and `verify`, refused by `create`. `require` exits `1` (`SandboxNotEnforced`) unless fully enforced, and never combines with `--atomic`. Unless `off`, the destination's parent must exist. See [references/extract.md](references/extract.md). |
 | `--banned-component <C>` | `.git .ssh .gnupg .aws .kube .docker .env` | **Replaces** the default list, never appends (see below). |
 
 > **`--banned-component` replaces the default ban list.** `--banned-component foo` silently allows `.ssh`, `.aws`, etc. To add one component, repeat the flag with the full set plus the addition. An exactly empty value (`""`) disables all banning.

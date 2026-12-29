@@ -43,6 +43,10 @@ use crate::ConfigSetting;
 use crate::Result;
 use crate::SkipKind;
 use crate::Violation;
+use crate::path_index::HashedPath;
+use crate::path_index::PathHasher;
+use crate::path_index::PathIndex;
+use crate::path_index::PathKey;
 use crate::pattern::EntryPattern;
 use crate::pattern::PatternList;
 use crate::pattern::normalized;
@@ -75,13 +79,25 @@ pub(crate) fn folded_path(model: PathModel, path: &Path) -> PathBuf {
 /// How far a walk through links has come.
 #[derive(Debug, Clone, Default)]
 struct Walked {
-    path: PathBuf,
+    path: HashedPath,
     /// The names of `path` as the walk's model compares them; empty when the
     /// walk has no model.
-    folded: PathBuf,
+    folded: HashedPath,
     hops: usize,
     /// Whether a `..` climbed above the start of the walk.
     climbed: bool,
+}
+
+impl Walked {
+    /// The start of a walk whose prefixes `hasher` hashes.
+    fn hashed_by(hasher: &PathHasher) -> Self {
+        Self {
+            path: HashedPath::empty(hasher.clone()),
+            folded: HashedPath::empty(hasher.clone()),
+            hops: 0,
+            climbed: false,
+        }
+    }
 }
 
 /// `path` with every link `target_of` knows followed, each target taken from
@@ -98,9 +114,10 @@ pub(crate) fn follow_links<'a>(
         path,
         None,
         MAX_SYMLINK_HOPS,
-        |prefix, _| target_of(prefix),
+        |prefix, _| target_of(prefix.as_path()),
     )
     .path
+    .into_path()
 }
 
 /// [`follow_links`] for a walk that must stay below the start of `path`; `None`
@@ -114,9 +131,9 @@ pub(crate) fn follow_links_within<'a>(
         path,
         None,
         MAX_SYMLINK_HOPS,
-        |prefix, _| target_of(prefix),
+        |prefix, _| target_of(prefix.as_path()),
     );
-    (!walked.climbed).then_some(walked.path)
+    (!walked.climbed).then(|| walked.path.into_path())
 }
 
 /// [`follow_links`] for `path` taken from where `walked` stands, following at
@@ -127,7 +144,7 @@ fn follow_from<'a>(
     path: &'a Path,
     folding: Option<PathModel>,
     limit: usize,
-    mut target_of: impl FnMut(&Path, &Path) -> Option<Cow<'a, Path>>,
+    mut target_of: impl FnMut(&mut HashedPath, &mut HashedPath) -> Option<Cow<'a, Path>>,
 ) -> Walked {
     let parts = |path: &'a Path| {
         path.components()
@@ -143,12 +160,12 @@ fn follow_from<'a>(
                 walked.folded.pop();
             }
             Some(_) => {
-                walked.path.push(&*part);
+                walked.path.push(&part);
                 if let Some(model) = folding {
-                    walked.folded.push(model.name_key(&part));
+                    walked.folded.push(&model.name_key(&part));
                 }
                 if walked.hops < limit
-                    && let Some(target) = target_of(&walked.path, &walked.folded)
+                    && let Some(target) = target_of(&mut walked.path, &mut walked.folded)
                 {
                     walked.hops = walked.hops.saturating_add(1);
                     walked.path.pop();
@@ -169,7 +186,7 @@ fn follow_from<'a>(
     walked
 }
 
-/// Why the run does not write the file entry that lands at a path.
+/// Why the run does not write the entry that lands at a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum LeftOut {
     /// The entry selection does not extract it.
@@ -178,7 +195,7 @@ pub(crate) enum LeftOut {
     Allowlist,
 }
 
-/// How many bytes of names looking through the symlinks for a file left out
+/// How many bytes of names looking through the symlinks for an entry left out
 /// may visit.
 const FOLLOWED_BYTES: usize = 1 << 20;
 
@@ -194,7 +211,7 @@ fn followed_place<'a>(
     // One link past the limit tells an overlong chain from one at it.
     let limit = MAX_SYMLINK_HOPS.saturating_add(1);
     let walked = follow_from(Walked::default(), path, folding, limit, |prefix, folded| {
-        let key = if folding.is_some() { folded } else { prefix };
+        let key = if folding.is_some() { folded } else { prefix }.as_path();
         if !symlinks.names.contains(key.file_name()?) {
             return None;
         }
@@ -207,14 +224,15 @@ fn followed_place<'a>(
         walked.folded
     } else {
         walked.path
-    };
+    }
+    .into_path();
     (*bytes > 0 && (1..=MAX_SYMLINK_HOPS).contains(&walked.hops)).then_some(place)
 }
 
-/// The file entries the run left out. Only membership is ever asked, so they
-/// are kept as hashes of their folded names.
+/// The entries the run left out. Only membership is ever asked, so they are
+/// kept as hashes of their folded names.
 #[derive(Debug)]
-struct LeftOutFiles {
+struct LeftOutEntries {
     hasher: RandomState,
     /// By the landing of the entry.
     landed: HashMap<u64, LeftOut>,
@@ -225,7 +243,7 @@ struct LeftOutFiles {
     follow_bytes: usize,
 }
 
-impl Default for LeftOutFiles {
+impl Default for LeftOutEntries {
     fn default() -> Self {
         Self {
             hasher: RandomState::new(),
@@ -236,7 +254,7 @@ impl Default for LeftOutFiles {
     }
 }
 
-impl LeftOutFiles {
+impl LeftOutEntries {
     fn hash(&self, model: PathModel, path: &Path) -> u64 {
         let mut state = self.hasher.build_hasher();
         for component in landing_key(path).components() {
@@ -247,10 +265,12 @@ impl LeftOutFiles {
 
     fn note(&mut self, model: PathModel, landing: &Path, why: LeftOut) {
         let hash = self.hash(model, landing);
-        self.landed.entry(hash).or_insert(why);
+        // The allowlist skips selected files only, so it is the nearer reason.
+        let held = self.landed.entry(hash).or_insert(why);
+        *held = (*held).max(why);
     }
 
-    /// Why a file at one of `paths` was left out: under that landing, or else
+    /// Why an entry at one of `paths` was left out: under that landing, or else
     /// under one that leads there through `symlinks`.
     fn why(
         &mut self,
@@ -324,7 +344,7 @@ impl LeftOutFiles {
         bytes: &mut usize,
     ) -> HashMap<u64, Vec<PathBuf>> {
         // In order, so every run over one archive answers alike.
-        let mut landings: Vec<_> = symlinks.by_landing.keys().collect();
+        let mut landings: Vec<_> = symlinks.by_landing.paths().collect();
         landings.sort_unstable();
         let mut places: HashMap<u64, Vec<PathBuf>> = HashMap::new();
         for landing in landings {
@@ -343,37 +363,46 @@ impl LeftOutFiles {
 /// A symlink an entry creates: the landing as spelled and where it points.
 #[derive(Debug)]
 struct SymlinkClaim {
-    landing: PathBuf,
+    landing: PathKey,
     target: Option<PathBuf>,
 }
 
 /// The admitted symlinks by folded landing; the first spelling stays.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Symlinks {
-    by_landing: HashMap<PathBuf, SymlinkClaim>,
+    by_landing: PathIndex<SymlinkClaim>,
+    hasher: PathHasher,
     /// The folded last names of the landings.
     names: HashSet<OsString>,
 }
 
+impl Default for Symlinks {
+    fn default() -> Self {
+        Self::new(PathHasher::default())
+    }
+}
+
 impl Symlinks {
+    fn new(hasher: PathHasher) -> Self {
+        Self {
+            by_landing: PathIndex::new(hasher.clone()),
+            hasher,
+            names: HashSet::new(),
+        }
+    }
+
     fn claim(&mut self, model: PathModel, landing: &Path, target: Option<&Path>) {
         if let Some(name) = landing.file_name() {
             self.names.insert(model.name_key(name).into_owned());
         }
-        self.by_landing
-            .entry(folded_path(model, landing))
-            .or_insert_with(|| SymlinkClaim {
-                landing: landing.to_path_buf(),
+        self.by_landing.upsert(
+            &folded_path(model, landing),
+            |_| {},
+            || SymlinkClaim {
+                landing: self.hasher.key(landing),
                 target: target.map(Path::to_path_buf),
-            });
-    }
-
-    /// The symlink whose folded landing is `folded`.
-    fn get(&self, folded: &Path) -> Option<&SymlinkClaim> {
-        if !self.names.contains(folded.file_name()?) {
-            return None;
-        }
-        self.by_landing.get(folded)
+            },
+        );
     }
 }
 
@@ -1194,7 +1223,9 @@ pub(crate) struct LandingClaims {
     collisions: Collisions,
     landed: RefCell<BTreeMap<PathBuf, Landed>>,
     /// The claims on every landing, kept while collisions are tracked.
-    claimants: RefCell<HashMap<PathBuf, PlaceClaims>>,
+    claimants: RefCell<PathIndex<PlaceClaims>>,
+    /// Hashes the landings and the prefixes [`Self::followed`] looks up.
+    hasher: PathHasher,
     /// Hardlinks and targets spelled apart, not yet in `claimants`: whether one
     /// sits on its own target is known once every symlink is claimed and
     /// written.
@@ -1202,9 +1233,9 @@ pub(crate) struct LandingClaims {
     /// Links whose target is a case variant of their landing, by landing: the
     /// destination says whether that is one file once the landing is a target.
     case_variants: RefCell<HashMap<PathBuf, Vec<PathBuf>>>,
-    /// The files the run left out. Kept apart from `landed`, so none of them
+    /// The entries the run left out. Kept apart from `landed`, so none of them
     /// implies a directory or counts as written.
-    left_out: RefCell<LeftOutFiles>,
+    left_out: RefCell<LeftOutEntries>,
     /// The admitted symlinks.
     symlinks: RefCell<Symlinks>,
     /// The landings of the admitted link entries, which `landed` does not
@@ -1226,15 +1257,17 @@ impl LandingClaims {
     /// Creates an empty record of a run of `selection` that keeps entries only
     /// when `hardlinks` is admitted.
     pub(crate) fn new(hardlinks: Admit, selection: &EntrySelection) -> Self {
+        let hasher = PathHasher::default();
         Self {
             hardlinks,
             collisions: Collisions::of(hardlinks, selection),
             landed: RefCell::default(),
-            claimants: RefCell::default(),
+            claimants: RefCell::new(PathIndex::new(hasher.clone())),
             pending_links: RefCell::default(),
             case_variants: RefCell::default(),
             left_out: RefCell::default(),
-            symlinks: RefCell::default(),
+            symlinks: RefCell::new(Symlinks::new(hasher.clone())),
+            hasher,
             linked: RefCell::default(),
             model: PathModel::Host,
             folded: OnceCell::new(),
@@ -1312,8 +1345,8 @@ impl LandingClaims {
         })
     }
 
-    /// Records that the run does not write the file entry landing at
-    /// `landing`, for `why`.
+    /// Records that the run does not write the entry landing at `landing`, for
+    /// `why`.
     pub(crate) fn note_left_out(&self, landing: &Path, why: LeftOut) {
         if !self.hardlinks.is_allowed() {
             return;
@@ -1387,7 +1420,7 @@ impl LandingClaims {
     /// that could stand in its place.
     fn holds_content(&self, landing: &Path) -> bool {
         let key = self.folded_key(landing);
-        !self.symlinks.borrow().by_landing.contains_key(&key)
+        self.symlinks.borrow().by_landing.get(&key).is_none()
             && self.folded().is_some_and(|index| {
                 matches!(
                     index.borrow().get(&key),
@@ -1457,7 +1490,7 @@ impl LandingClaims {
             .collect();
         let claims = self.claimants.borrow();
         pending.retain(|(landing, target)| {
-            let contested = claims.contains_key(landing) || shared.contains(landing);
+            let contested = claims.get(landing).is_some() || shared.contains(landing);
             !(contested && sits_on_target(landing, target, &follow, |a, b| a == b))
         });
     }
@@ -1470,14 +1503,25 @@ impl LandingClaims {
         let symlinks = self.symlinks.borrow();
         let folding = self.model.folds_names().then_some(self.model);
         let limit = MAX_SYMLINK_HOPS;
-        follow_from(Walked::default(), path, folding, limit, |prefix, folded| {
-            let claim = if folding.is_some() {
-                // Every claimed symlink is in `symlinks`, so no hit means no
-                // link.
-                let link = symlinks.get(folded)?;
-                claims.get(prefix).or_else(|| claims.get(&link.landing))
+        let start = Walked::hashed_by(&self.hasher);
+        follow_from(start, path, folding, limit, |prefix, folded| {
+            // Every claimed symlink is in `symlinks`, so an unknown name is no
+            // link.
+            let key = if folding.is_some() {
+                &*folded
             } else {
-                claims.get(prefix)
+                &*prefix
+            };
+            if !symlinks.names.contains(key.as_path().file_name()?) {
+                return None;
+            }
+            let claim = if folding.is_some() {
+                let link = symlinks.by_landing.get_hashed(folded)?;
+                claims
+                    .get_hashed(prefix)
+                    .or_else(|| claims.get_key(&link.landing))
+            } else {
+                claims.get_hashed(prefix)
             };
             match claim {
                 Some(PlaceClaims::Symlink(Some(to))) => Some(Cow::Borrowed(to.as_path())),
@@ -1485,6 +1529,7 @@ impl LandingClaims {
             }
         })
         .path
+        .into_path()
     }
 
     /// Records that a symlink to `target` is admitted for `landing`.
@@ -1502,11 +1547,11 @@ impl LandingClaims {
         if self.collisions == Collisions::Ignored {
             return;
         }
-        self.claimants
-            .borrow_mut()
-            .entry(landing.to_path_buf())
-            .and_modify(|claims| claims.add(claimant))
-            .or_insert_with(|| PlaceClaims::of(claimant));
+        self.claimants.borrow_mut().upsert(
+            landing,
+            |claims| claims.add(claimant),
+            || PlaceClaims::of(claimant),
+        );
     }
 
     /// Records that a directory entry is admitted for `landing`. It makes the
@@ -1623,6 +1668,7 @@ mod tests {
 
     use super::*;
     use crate::non_zero;
+    use crate::path_index::hashed_names;
 
     fn pattern(text: &str) -> EntryPattern {
         EntryPattern::parse_for(ConfigSetting::EntryInclude, text).unwrap()
@@ -2257,9 +2303,9 @@ mod tests {
         for &(landing, target) in symlinks {
             claimed.claim(model, Path::new(landing), Some(Path::new(target)));
         }
-        let mut files = LeftOutFiles {
+        let mut files = LeftOutEntries {
             follow_bytes: bytes,
-            ..LeftOutFiles::default()
+            ..LeftOutEntries::default()
         };
         files.note(model, Path::new(left_out), LeftOut::Selection);
         files.why(model, &claimed, [Some(Path::new(place)), None]) == Some(LeftOut::Selection)
@@ -2308,5 +2354,124 @@ mod tests {
 
         assert!(found(&symlinks, "s1/h", &end));
         assert!(!found(&symlinks, "s0/h", &end));
+    }
+
+    /// [`LandingClaims::followed`] looking every prefix up by its whole path,
+    /// the plain form of the walk that hashes one name a step.
+    fn followed_by_whole_prefixes(claims: &LandingClaims, path: &Path) -> PathBuf {
+        let parts = |path: &Path| {
+            path.components()
+                .rev()
+                .map(|component| component.as_os_str().to_os_string())
+                .collect::<Vec<_>>()
+        };
+        let claimants = claims.claimants.borrow();
+        let symlinks = claims.symlinks.borrow();
+        let folds = claims.model.folds_names();
+        let mut rest = parts(path);
+        let mut walked = PathBuf::new();
+        let mut folded = PathBuf::new();
+        let mut hops = 0;
+        while let Some(part) = rest.pop() {
+            if part == ".." {
+                walked.pop();
+                folded.pop();
+                continue;
+            }
+            if part == "." {
+                continue;
+            }
+            walked.push(&part);
+            folded.push(claims.model.name_key(&part));
+            let claim = if folds {
+                symlinks.by_landing.get(&folded).and_then(|link| {
+                    claimants
+                        .get(&walked)
+                        .or_else(|| claimants.get_key(&link.landing))
+                })
+            } else {
+                claimants.get(&walked)
+            };
+            if hops < MAX_SYMLINK_HOPS
+                && let Some(PlaceClaims::Symlink(Some(to))) = claim
+            {
+                hops += 1;
+                walked.pop();
+                folded.pop();
+                rest.extend(parts(to));
+            }
+        }
+        walked
+    }
+
+    fn tracking_claims(model: PathModel) -> LandingClaims {
+        LandingClaims {
+            model,
+            collisions: Collisions::Tracked,
+            ..LandingClaims::new(Admit::Allow, &EntrySelection::default())
+        }
+    }
+
+    fn joined_names(
+        names: &'static [&'static str],
+    ) -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::strategy::Strategy as _;
+        proptest::collection::vec(proptest::sample::select(names), 1..5)
+            .prop_map(|parts| parts.join("/"))
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn following_a_path_agrees_with_the_prefix_by_prefix_walk(
+            entries in proptest::collection::vec(
+                (
+                    joined_names(&["a", "A", "b", "\u{e9}", "e\u{301}"]),
+                    proptest::option::of(joined_names(&[
+                        "a", "A", "b", "\u{e9}", "e\u{301}", ".", "..",
+                    ])),
+                ),
+                0..10,
+            ),
+            queries in proptest::collection::vec(
+                joined_names(&["a", "A", "b", "\u{e9}", "e\u{301}", ".."]),
+                1..8,
+            ),
+        ) {
+            for model in [PathModel::Host, PathModel::Portable] {
+                let claims = tracking_claims(model);
+                for (landing, target) in &entries {
+                    match target {
+                        Some(target) => {
+                            claims.claim_symlink(Path::new(landing), Some(Path::new(target)));
+                        }
+                        None => claims.claim(Path::new(landing)),
+                    }
+                }
+                for query in &queries {
+                    let query = Path::new(query);
+                    proptest::prop_assert_eq!(
+                        claims.followed(query),
+                        followed_by_whole_prefixes(&claims, query)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn following_a_path_hashes_no_more_names_than_it_holds() {
+        for model in [PathModel::Host, PathModel::Portable] {
+            let claims = tracking_claims(model);
+            for link in ["p/m", "p/n"] {
+                claims.claim_symlink(Path::new(link), Some(Path::new("q")));
+            }
+            for pairs in [4, 8] {
+                let path = PathBuf::from("m/n/".repeat(pairs));
+                let hashed = hashed_names::during(|| {
+                    claims.followed(&path);
+                });
+                assert!(hashed <= 2 * pairs, "{model:?} {pairs}: {hashed}");
+            }
+        }
     }
 }

@@ -21,6 +21,7 @@ use crate::password;
 use crate::progress::BarLength;
 use crate::progress::progress_for;
 use crate::sandbox;
+use crate::sandbox::CreatedDestination;
 use crate::sandbox::DestinationScope;
 use crate::sandbox::ExtractPreflight;
 use crate::sandbox::ExtractStaging;
@@ -63,6 +64,7 @@ use exarch_core::Violation;
 use exarch_core::detect_format;
 use exarch_core::non_zero_usize;
 use std::env;
+use std::mem::DropGuard;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -574,6 +576,18 @@ fn plan_extraction(
     })
 }
 
+/// What the run holds for its destination when it is about to be confined.
+enum Held {
+    /// Nothing of its own: the run is not confined, or writes into a directory
+    /// that already existed or whose parent did not.
+    Nothing,
+    /// A reserved stage, which core publishes.
+    Stage(Box<StagingReservation>),
+    /// The destination, created in an existing parent for the grant to attach
+    /// to.
+    Created(CreatedDestination),
+}
+
 /// Prepares the destination a sandbox grant attaches to, on Linux: a TAR
 /// destination that is missing (parent existing) is reserved as a stage (core
 /// publishes it, so a failed run discards its output), any other destination is
@@ -584,9 +598,9 @@ fn destination_for_sandbox(
     mode: WriteMode,
     output_dir: &Path,
     archive: &Path,
-) -> Result<Option<Box<StagingReservation>>, CommandError> {
+) -> Result<Held, CommandError> {
     if !cfg!(target_os = "linux") || !matches!(preflight, Some(ExtractPreflight::Destination(_))) {
-        return Ok(None);
+        return Ok(Held::Nothing);
     }
     let advised = |err: ArchiveError| {
         convert_error_with_advice(Operation::Extract, err, archive, &mode.write_advice())
@@ -594,12 +608,16 @@ fn destination_for_sandbox(
     if route == ExtractRoute::Stream(Requested::InPlace) {
         let reservation =
             StagingReservation::reserve(output_dir).map_err(|err| advised(as_unstaged(err)))?;
-        return Ok(Some(Box::new(reservation)));
+        return Ok(Held::Stage(Box::new(reservation)));
     }
+    let fresh = DestinationState::probe(output_dir) == DestinationState::Fresh;
     // The grant needs a directory to attach to; core creates it with the same
     // call for an unsandboxed in-place run.
     DestDir::new_or_create(output_dir).map_err(advised)?;
-    Ok(None)
+    Ok(fresh
+        .then(|| CreatedDestination::record(output_dir))
+        .flatten()
+        .map_or(Held::Nothing, Held::Created))
 }
 
 /// Runs `extract`: plans the extraction, runs it inside the armed interrupt
@@ -637,20 +655,30 @@ pub fn execute(
         .map_err(anyhow::Error::new)?;
     let pending = interrupt::prepare(&output_dir, write_mode.run(), mode);
     let route = ExtractRoute::decide(args, write_mode, &output_dir);
-    let reservation = destination_for_sandbox(
+    let held = destination_for_sandbox(
         preflight.as_ref(),
         route,
         write_mode,
         &output_dir,
         &args.archive,
     )?;
+    // The guard removes a destination this run created unless the run succeeds.
+    let (reservation, created) = match held {
+        Held::Nothing => (None, None),
+        Held::Stage(reservation) => (Some(reservation), None),
+        Held::Created(created) => (
+            None,
+            Some(DropGuard::new(created, CreatedDestination::remove_if_empty)),
+        ),
+    };
     let status = preflight.map(|preflight| match preflight {
         ExtractPreflight::Destination(preflight) => preflight.confine(
             &args.archive,
-            reservation.as_deref().map_or(
-                DestinationScope::InPlace(&output_dir),
-                DestinationScope::Reserved,
-            ),
+            reservation
+                .as_deref()
+                .map(DestinationScope::Reserved)
+                .or_else(|| created.as_deref().map(DestinationScope::Created))
+                .unwrap_or(DestinationScope::InPlace(&output_dir)),
         ),
         ExtractPreflight::CoreStaged(unconfined) => unconfined.status(),
     });
@@ -681,6 +709,7 @@ pub fn execute(
     drop(progress);
     drop(guard);
     let report = result?;
+    created.map(DropGuard::dismiss);
 
     formatter.format_extraction_result(&report)?;
 

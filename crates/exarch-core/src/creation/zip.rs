@@ -68,7 +68,8 @@ pub(crate) fn write_zip<W: Write + Seek, P: AsRef<Path>>(
             problem: crate::ConfigProblem::NotAtStart,
         });
     }
-    let mut zip = ZipWriter::new(out);
+    // Boxed: the writer holds several KiB, too much for a small thread stack.
+    let mut zip = Box::new(ZipWriter::new(out));
     let mut report = CreationReport::default();
     let start = std::time::Instant::now();
 

@@ -181,7 +181,7 @@ With `--allow-hardlinks`, a selection also affects hardlink targets. Under `--in
 > Only use `--allow-symlinks` and `--allow-hardlinks` with archives from trusted sources. These options can be exploited by malicious archives.
 
 > [!NOTE]
-> A TAR extracted into a destination that does not exist yet, under an existing parent directory, is read once and extracted atomically without `--atomic`: a refused archive leaves nothing behind and reports `writes: rolled_back`. A run that writes in place (ZIP, 7z, or an existing destination) keeps the entries it wrote, and removes the directories it created that are still empty; under `--sandbox` on Linux a refused ZIP or 7z can leave an empty destination.
+> A TAR extracted into a destination that does not exist yet, under an existing parent directory, is read once and extracted atomically without `--atomic`: a refused archive leaves nothing behind and reports `writes: rolled_back`. A run that writes in place (ZIP, 7z, or an existing destination) keeps the entries it wrote, and removes the directories it created that are still empty; under `--sandbox` on Linux, where the destination is created before confinement, a failed ZIP or 7z run removes it again if its parent already existed (the parent is then granted empty-directory removal), and can leave empty directories if parents were missing.
 
 > [!IMPORTANT]
 > `--atomic --force` rejects a destination that is itself a symlink (or, on Windows, a junction/reparse point) — pass the resolved target path instead. It also refuses `.`, `..`, any directory that contains the working directory or the archive, a filesystem root, and any use of `--include`, `--exclude`, `--strip-components` or `--flatten`. On Unix it also requires read permission on the destination's parent directory (used to pin it by file descriptor for the swap); the destination itself does not need to be readable.
@@ -270,7 +270,7 @@ exarch create --threads 4 archive.zip ./data
 | `--json` | | Output JSON format |
 
 > [!NOTE]
-> The text summary shows the symlink count only with `--verbose`. TAR keeps modification times before 1970; ZIP stores them as 1980-01-01. An existing output inside a source is not archived into itself; Windows and case-insensitive Linux mounts recognize it only under its exact spelling.
+> The text summary shows the symlink count only with `--verbose`. TAR keeps modification times before 1970; ZIP stores them as 1980-01-01. An existing output inside a source is not archived into itself, also when it is spelled in another case on a case-insensitive filesystem (on Linux only if the output is not hard-linked).
 
 > [!NOTE]
 > Two sources that would produce the same entry name (for example `create out.tar c1 c2` where both hold `same.txt`) are refused before anything is written. The archive is byte-identical across runs: sources are walked in file-name order and ZIP entries carry the source modification time. A source that changes while it is archived fails with `SourceChanged`, and FIFOs, sockets and devices are skipped.

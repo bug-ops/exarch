@@ -64,6 +64,9 @@ use sevenz_rust2::ArchiveEntry;
 use sevenz_rust2::ArchiveWriter;
 use sink_support::tar_archive;
 use sink_support::tar_entry;
+use sink_support::tar_file;
+use sink_support::tar_hardlink;
+use sink_support::tar_symlink;
 use sink_support::zip_archive;
 use sink_support::zip_dir;
 use sink_support::zip_file;
@@ -917,5 +920,37 @@ proptest! {
             let why = stripped_disagreement(&order);
             prop_assert!(why.is_none(), "{}", why.unwrap_or_default());
         }
+    }
+}
+
+/// Where the host folds names, a target spelled in another case than an archive
+/// symlink follows that symlink, in every entry order (#1613).
+#[test]
+fn a_hardlink_through_a_case_variant_of_a_symlink_is_judged_alike_in_every_order() {
+    let entries = [
+        tar_file("x/g", b"data"),
+        tar_symlink("x/a", "g"),
+        tar_hardlink("x/g", "x/g"),
+        tar_hardlink("x/g", "y/A"),
+    ];
+    let strip_one = config().with_path_rewrite(exarch_core::PathRewrite::Strip(
+        StripComponents::new(NonZeroU64::MIN, config().max_path_depth).unwrap(),
+    ));
+    // Every order of four entries, as the digits of a number in base four.
+    let orders = (0..256_usize)
+        .map(|code| [code / 64, code / 16 % 4, code / 4 % 4, code % 4])
+        .filter(|order| (0..4).all(|index| order.contains(&index)));
+    for order in orders {
+        let bytes = tar_archive(&order.map(|index| entries[index].clone()));
+
+        let views = link_views::run(link_views::Format::Tar, &bytes, &strip_one);
+
+        assert_eq!(
+            views.extract.is_ok(),
+            views.verify.is_empty(),
+            "{order:?}: extract {:?}, verify {:?}",
+            views.extract,
+            views.verify
+        );
     }
 }

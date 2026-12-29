@@ -377,7 +377,7 @@ impl<R: Read> TarArchive<R> {
 
         let mut report = ExtractionReport::new();
 
-        let mut hardlinks: SmallVec<[HardlinkInfo<T::Parent>; 8]> = SmallVec::new();
+        let mut hardlinks: SmallVec<HardlinkInfo<T::Parent>, 8> = SmallVec::new();
 
         let mut started: usize = 0;
 
@@ -2409,7 +2409,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_hardlink_collection_stack_allocation() {
-        // Test with 7 hardlinks - should stay on stack (SmallVec<[T; 8]>)
+        // Test with 7 hardlinks - should stay on stack (SmallVec<T, 8>)
         let mut builder = tar::Builder::new(Vec::new());
 
         // Add target file

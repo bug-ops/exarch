@@ -78,6 +78,7 @@ use crate::selection::EntryShape;
 use crate::selection::IncludeHits;
 use crate::selection::LandingClaims;
 use crate::selection::LandingName;
+use crate::selection::LeftOut;
 use crate::selection::SelectionRun;
 use crate::sink::resolved_link_target;
 use crate::types::SafePath;
@@ -440,6 +441,7 @@ impl Routing<'_> {
         let run = SelectionRun {
             selection: self.selection,
             hits: self.hits,
+            claims: Some(self.claims),
         };
         let routed = route_validated(run, original, entry.kind.shape(), dest, config, tree)?;
         if let Gated::Admit(landing) = &routed {
@@ -532,7 +534,9 @@ fn verify_entry(
     let allowlist_skipped = matches!(entry.kind, ManifestEntryKind::File { .. })
         && path_result.is_some_and(|path| !is_extension_allowed(path.as_path(), config));
     if allowlist_skipped && let Some(landing) = path_result {
-        routing.claims.note_left_out(landing.as_path());
+        routing
+            .claims
+            .note_left_out(landing.as_path(), LeftOut::Allowlist);
         if let Err(e) = tree.vet_unwritten_parents(&LandingName::of(landing), dest) {
             issues.push(VerificationIssue::from_error(&e, Some(entry.path.clone())));
         }

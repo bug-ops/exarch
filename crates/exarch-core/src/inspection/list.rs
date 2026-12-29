@@ -395,7 +395,7 @@ fn reserve_entry(
     }
     // Extraction only counts a directory, whatever data it carries.
     if kind == NodeKind::Directory {
-        return quota.reserve_count(config).map(|_| Reservation::Charged);
+        return quota.reserve_count(config).map(|_| Reservation::Directory);
     }
     match mode {
         ListMode::Strict => quota.reserve(size, config).map(|_| Reservation::Charged),
@@ -625,8 +625,26 @@ fn reaches_long_component(target: &Path, created: &HashSet<Cow<'_, OsStr>>) -> b
 enum Reservation {
     /// Count and size were charged to the quota.
     Charged,
-    /// The extension allowlist skips the file: only its count was charged.
+    /// A directory: only its count was charged.
+    Directory,
+    /// The selection or the extension allowlist leaves the entry out: only its
+    /// count was charged.
     Skipped,
+}
+
+impl Reservation {
+    /// Opens the integrity slot of an entry under the same charge.
+    fn open_slot(
+        self,
+        pass: &mut IntegrityPass<'_>,
+        size: u64,
+        compression: &EntryCompression,
+    ) -> Slot {
+        match self {
+            Self::Charged => pass.begin_entry(size, compression),
+            Self::Directory | Self::Skipped => pass.begin_counted(size, compression),
+        }
+    }
 }
 
 /// Lists an archive with an already validated config, decoding payloads when
@@ -824,7 +842,7 @@ fn scan_tar_entries<R: std::io::Read>(
             } = &mut *listing;
             let in_flight = progress.begin(&archive_entry.path)?;
             if let Some(pass) = pass_mode.integrity() {
-                let slot = pass.begin_entry(size, &archive_entry.compression);
+                let slot = reservation.open_slot(pass, size, &archive_entry.compression);
                 if entry_type == ManifestEntryType::File && size > 0 {
                     verify_tar_payload(pass, slot, entry, source, &archive_entry.path)?;
                 }
@@ -1199,7 +1217,8 @@ fn scan_zip_entries<R: Read + Seek>(
         let entry_type = convert_zip_entry_type(&entry, kind);
         let is_file = entry_type == ManifestEntryType::File;
         *stopped_at = Some(i);
-        reserve_entry(quota, entry.size(), config, list_mode, &path, kind, is_file)?;
+        let reservation =
+            reserve_entry(quota, entry.size(), config, list_mode, &path, kind, is_file)?;
         if !admit_path(
             &path,
             kind,
@@ -1233,11 +1252,7 @@ fn scan_zip_entries<R: Read + Seek>(
         } = &mut *listing;
         let in_flight = progress.begin(&path)?;
         let mut tracked = pass_mode.integrity().map(|pass| {
-            let slot = if entry_type == ManifestEntryType::Directory {
-                pass.begin_directory(size, &compression)
-            } else {
-                pass.begin_entry(size, &compression)
-            };
+            let slot = reservation.open_slot(pass, size, &compression);
             (pass, slot)
         });
         // Symlink targets are decoded below, through the target read.
@@ -1584,7 +1599,7 @@ fn list_sevenz_archive(
         let path = PathBuf::from(normalize_entry_name(&entry.name));
         let entry_type = kind.manifest_type();
         let is_file = entry_type == ManifestEntryType::File;
-        reserve_entry(
+        let reservation = reserve_entry(
             &mut quota,
             entry.size,
             config,
@@ -1622,7 +1637,7 @@ fn list_sevenz_archive(
         } = &mut *listing;
         let slot = pass_mode
             .integrity()
-            .map(|pass| pass.begin_entry(size, &compression));
+            .map(|pass| reservation.open_slot(pass, size, &compression));
         slots.push(slot);
         // A payload with a slot is announced from its block decode instead.
         if !is_decode_announced(header, index, slot.is_some()) {

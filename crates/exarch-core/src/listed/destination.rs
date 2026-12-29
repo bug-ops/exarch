@@ -12,13 +12,22 @@
 //! gives it there. A file at a directory landing is the one occupant the write
 //! phase still reports as an untyped I/O error.
 //!
+//! [`check`] judges every landing against the destination as it is before the
+//! run. Only the runs [`Redirects::admitted`] names pass where an earlier entry
+//! changes what a later path leads to; every other run keeps the refusal.
+//!
 //! [`DestinationProbe`] makes the same walk entry by entry, for a listing that
-//! failed before an in-place extraction.
+//! failed before an in-place extraction. That run is refused either way, so the
+//! probe leaves out any refusal an earlier entry may change: below a symlink
+//! the archive makes or a directory at it, and likewise through a destination
+//! symlink that dangles until an earlier entry creates the directory it names.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crate::Admit;
 use crate::ArchiveError;
 use crate::DestinationCheck;
 use crate::ExistingFiles;
@@ -46,9 +55,14 @@ use crate::inspection::LandingPath;
 use crate::inspection::LinkTarget;
 use crate::inspection::ManifestEntryKind;
 use crate::inspection::landing::push_with_parents;
+use crate::listed::redirect::Redirects;
 use crate::security::fs_view::Occupant;
 use crate::security::fs_view::ParentBlocker;
+use crate::security::fs_view::PathModel;
+use crate::security::fs_view::relative_below;
 use crate::selection::LandingName;
+use crate::selection::folded_path;
+use crate::selection::follow_links_within;
 use crate::types::DestDir;
 
 /// The directory an in-place extraction writes into, and what it does with a
@@ -307,9 +321,35 @@ impl<'a> Arrival<'a> {
     }
 }
 
-/// The state of one pre-check walk over the landings.
+/// What the landings the walk already passed create, under folded names.
+#[derive(Default)]
+struct Made {
+    directories: HashSet<PathBuf>,
+    /// The symlinks of the archive.
+    links: HashSet<PathBuf>,
+}
+
+impl Made {
+    fn note(&mut self, landing: &Landing<'_>) {
+        let path = folded_path(PathModel::Host, landing.path().as_path());
+        match Arrival::of(landing.kind()) {
+            Arrival::Directory => {
+                self.directories.insert(path);
+            }
+            Arrival::Symlink(_) => {
+                self.links.insert(path);
+            }
+            Arrival::File | Arrival::Hardlink => {}
+        }
+    }
+}
+
+/// The state of one walk over the landings.
 struct Visit<'r> {
     walker: DirWalker<'r>,
+    symlinks: Admit,
+    /// Kept by the probe of a failed listing only.
+    made: Option<Made>,
     root: &'r PinnedRoot,
     parents: ParentCache<'r>,
     check: DestinationCheck,
@@ -317,18 +357,54 @@ struct Visit<'r> {
 }
 
 impl Visit<'_> {
-    /// Inspects one landing; `entry` is the entry whose extraction creates it
-    /// and `by_symlink` tells that this entry is a symlink.
-    fn landing(&mut self, landing: &Landing<'_>, entry: &Path, by_symlink: bool) -> Result<()> {
-        let rel = landing.path().as_path();
-        match inspect(
+    /// Fails for a symlink entry at `rel` below a symlink of the destination:
+    /// the write phase makes no link below a symlink, even one it follows for
+    /// files.
+    fn refuse_link_below_link(&self, rel: &Path) -> Result<()> {
+        let mut parent = PathBuf::new();
+        for component in rel.parent().into_iter().flat_map(Path::components) {
+            parent.push(component);
+            let path = self.root.dest().as_path().join(&parent);
+            // A path that cannot be inspected is for the walk to report.
+            let Ok(found) = path.symlink_metadata() else {
+                break;
+            };
+            if found.is_symlink() {
+                return Err(ParentBlocker::Symlink.error(rel, &parent, OccupiedBy::Existing));
+            }
+        }
+        Ok(())
+    }
+
+    /// Inspects one landing written at `rel`; `entry` is where the entry whose
+    /// extraction creates it is written.
+    fn landing(&mut self, landing: &Landing<'_>, rel: &Path, entry: &Path) -> Result<()> {
+        let mut verdict = inspect(
             self.walker,
             self.root,
             &mut self.parents,
             landing,
+            rel,
             entry,
             self.check,
-        ) {
+        );
+        let directory = matches!(Arrival::of(landing.kind()), Arrival::Directory);
+        // Any other I/O failure says nothing about an earlier entry.
+        let refused = match &verdict {
+            Ok(Occupancy::Free) => false,
+            Err(ArchiveError::Io(error)) => matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+            Ok(Occupancy::Conflict(_)) | Err(_) => true,
+        };
+        if refused && self.is_superseded(rel, directory, self.symlinks) {
+            verdict = Ok(Occupancy::Free);
+        }
+        if let Some(made) = &mut self.made {
+            made.note(landing);
+        }
+        match verdict {
             Ok(Occupancy::Free) => {}
             Ok(Occupancy::Conflict(occupant)) => {
                 self.conflicts.push(match landing.kind() {
@@ -338,14 +414,58 @@ impl Visit<'_> {
             }
             Err(ArchiveError::Io(error))
                 if is_below_a_conflict(&error, !self.conflicts.is_empty()) => {}
-            // The write phase gives a symlink entry below a destination symlink
-            // the typed parent refusal, not the walker's escape.
-            Err(ArchiveError::SymlinkEscape { path }) if by_symlink => {
-                return Err(ParentBlocker::Symlink.error(entry, &path, OccupiedBy::Existing));
-            }
             Err(error) => return Err(error),
         }
         Ok(())
+    }
+
+    /// Whether an earlier landing changes what `rel` leads to, so what the
+    /// destination holds there now says nothing about the write phase.
+    /// `directory` tells that a directory arrives at `rel`, the only kind the
+    /// write phase puts onto a link; `followed` says whether the entry goes
+    /// through destination symlinks.
+    fn is_superseded(&self, rel: &Path, directory: bool, followed: Admit) -> bool {
+        let Some(made) = &self.made else {
+            return false;
+        };
+        let mut prefix = PathBuf::new();
+        let mut parts = rel.components().peekable();
+        while let Some(part) = parts.next() {
+            prefix.push(part);
+            if (directory || parts.peek().is_some())
+                && (made.links.contains(&folded_path(PathModel::Host, &prefix))
+                    || (followed.is_allowed() && self.is_completed_link(made, &prefix)))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `rel` is a symlink of the destination that dangles until an
+    /// earlier landing creates the directory it names inside the destination.
+    fn is_completed_link(&self, made: &Made, rel: &Path) -> bool {
+        let root = self.root.dest().as_path();
+        let target_of = |prefix: &Path| root.join(prefix).read_link().ok().map(Cow::Owned);
+        if target_of(rel).is_none() {
+            return false;
+        }
+        let Some(place) = follow_links_within(rel, target_of) else {
+            return false;
+        };
+        let place = if place.is_absolute() {
+            relative_below(&place, root)
+        } else {
+            Some(place.as_path())
+        };
+        place.is_some_and(|place| {
+            made.directories
+                .contains(&folded_path(PathModel::Host, place))
+                && matches!(
+                    root.join(place).symlink_metadata(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                )
+        })
     }
 }
 
@@ -367,34 +487,57 @@ pub(super) fn check(
     let Some(root) = open_destination(dest)? else {
         return Ok(());
     };
+    let landings: Vec<Landing<'_>> = manifest.landings(config).collect();
+    let walk = |redirects: &Redirects| walk(&landings, config, &root, dest, check, redirects);
+    let Err(refusal) = walk(&Redirects::default()) else {
+        return Ok(());
+    };
+    match Redirects::admitted(manifest, &landings, config, &root, check) {
+        Some(redirects) if walk(&redirects).is_ok() => Ok(()),
+        _ => Err(refusal),
+    }
+}
+
+/// Judges every landing where `redirects` has it written.
+fn walk(
+    landings: &[Landing<'_>],
+    config: &SecurityConfig,
+    root: &PinnedRoot,
+    dest: &Path,
+    check: DestinationCheck,
+    redirects: &Redirects,
+) -> Result<()> {
     let mut visit = Visit {
         walker: DirWalker::new(config),
-        root: &root,
+        symlinks: config.allowed.symlinks,
+        made: None,
+        root,
         parents: ParentCache::new(),
         check,
         conflicts: Vec::new(),
     };
     // `landings()` emits an entry's new parents just before the entry, so an
     // implied parent is vetted for the entry that follows it.
-    let mut implied: Vec<Landing<'_>> = Vec::new();
-    for landing in manifest.landings(config) {
-        if landing.path().as_path().is_empty() {
+    let mut implied: Vec<(&Landing<'_>, Cow<'_, Path>)> = Vec::new();
+    for landing in landings {
+        let Some(rel) = redirects.place(landing).filter(|rel| !rel.is_empty()) else {
             continue;
-        }
+        };
         if matches!(landing.kind(), LandingKind::ImplicitParent) {
-            implied.push(landing);
+            implied.push((landing, rel));
             continue;
         }
-        let entry = landing.path().as_path();
-        let by_symlink = matches!(Arrival::of(landing.kind()), Arrival::Symlink(_));
-        for parent in &implied {
-            visit.landing(parent, entry, by_symlink)?;
+        if matches!(Arrival::of(landing.kind()), Arrival::Symlink(_)) {
+            visit.refuse_link_below_link(&rel)?;
+        }
+        for (parent, parent_rel) in &implied {
+            visit.landing(parent, parent_rel, &rel)?;
         }
         implied.clear();
-        visit.landing(&landing, entry, by_symlink)?;
+        visit.landing(landing, &rel, &rel)?;
     }
-    for parent in implied {
-        visit.landing(&parent, parent.path().as_path(), false)?;
+    for (parent, parent_rel) in implied {
+        visit.landing(parent, &parent_rel, &parent_rel)?;
     }
     occupied(dest, visit.conflicts)
 }
@@ -445,6 +588,8 @@ impl<'r> DestinationProbe<'r> {
         Self {
             visit: Visit {
                 walker: DirWalker::new(config),
+                symlinks: config.allowed.symlinks,
+                made: Some(Made::default()),
                 root,
                 parents: ParentCache::new(),
                 check,
@@ -454,6 +599,11 @@ impl<'r> DestinationProbe<'r> {
             seen: HashSet::new(),
             judged: HashSet::new(),
         }
+    }
+
+    /// The destination directory, for a check run on it as it stands.
+    pub(crate) fn dest(&self) -> &DestDir {
+        self.visit.root.dest()
     }
 
     /// Whether something may be at `rel`, its last name not followed.
@@ -468,23 +618,33 @@ impl<'r> DestinationProbe<'r> {
         )
     }
 
-    /// The first symlink of the destination among the parents of `rel`.
-    fn symlinked_parent(&self, rel: &Path) -> Option<PathBuf> {
-        let mut parent = PathBuf::new();
-        for component in rel.parent()?.components() {
-            parent.push(component);
-            let path = self.visit.root.dest().as_path().join(&parent);
-            if path.symlink_metadata().ok()?.is_symlink() {
-                return Some(parent);
-            }
-        }
-        None
+    /// Whether the destination holds a symlink at `rel`.
+    pub(crate) fn is_symlink(&self, rel: &Path) -> bool {
+        rel.is_relative()
+            && self
+                .visit
+                .root
+                .dest()
+                .as_path()
+                .join(rel)
+                .symlink_metadata()
+                .is_ok_and(|status| status.is_symlink())
     }
 
     /// Fails where extraction refuses an entry it does not write, which would
     /// have gone to `landing`: a parent nothing can be written through.
     pub(crate) fn unwritten(&self, landing: &LandingName<'_>) -> Result<()> {
-        self.visit.walker.vet_unwritten(self.visit.root, landing)
+        let vetted = self.visit.walker.vet_unwritten(self.visit.root, landing);
+        vetted.or_else(|refusal| {
+            // Only the parents are vetted, and `vet_unwritten` follows a
+            // contained link whatever the policy.
+            let parent = landing.as_path().parent();
+            if parent.is_some_and(|parent| self.visit.is_superseded(parent, true, Admit::Allow)) {
+                Ok(())
+            } else {
+                Err(refusal)
+            }
+        })
     }
 
     /// Fails with the refusal the destination gives `entry`, which lands at
@@ -503,10 +663,8 @@ impl<'r> DestinationProbe<'r> {
         }
         let rel = landing.as_path().to_path_buf();
         let by_symlink = matches!(entry.kind, ManifestEntryKind::Symlink { .. });
-        // The write phase makes no link below a symlink, even one it follows
-        // for files.
-        if by_symlink && let Some(parent) = self.symlinked_parent(&rel) {
-            return Err(ParentBlocker::Symlink.error(&rel, &parent, OccupiedBy::Existing));
+        if by_symlink {
+            self.visit.refuse_link_below_link(&rel)?;
         }
         let later = if by_symlink
             && self.existing_files == ExistingFiles::Skip
@@ -534,7 +692,8 @@ impl<'r> DestinationProbe<'r> {
                 && matches!(landing.kind(), LandingKind::Entry(_))
                 && !self.judged.insert(landing.path().as_path().to_path_buf());
             if !kept && !repeat {
-                self.visit.landing(landing, &rel, by_symlink)?;
+                self.visit
+                    .landing(landing, landing.path().as_path(), &rel)?;
                 // Canonical, as extraction names its destination.
                 let dest = self.visit.root.dest().as_path();
                 occupied(dest, std::mem::take(&mut self.visit.conflicts))?;
@@ -560,10 +719,10 @@ fn inspect<'r>(
     root: &'r PinnedRoot,
     parents: &mut ParentCache<'r>,
     landing: &Landing<'_>,
+    rel: &Path,
     entry: &Path,
     check: DestinationCheck,
 ) -> Result<Occupancy> {
-    let rel = landing.path().as_path();
     let arrival = Arrival::of(landing.kind());
     let (parent, leaf) = parents.open(walker, root, rel)?;
     let Some(occupant) = parent.probe(leaf)? else {

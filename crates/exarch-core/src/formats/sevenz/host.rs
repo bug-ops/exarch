@@ -344,8 +344,6 @@ impl ExtractTarget for SevenZHostTarget<'_> {
 #[derive(Debug, Default)]
 struct EarlierLinks {
     landings: HashSet<PathBuf>,
-    /// A link lands below an earlier one, so where it ends up is not known.
-    nested: bool,
 }
 
 impl EarlierLinks {
@@ -356,22 +354,19 @@ impl EarlierLinks {
     }
 
     /// Whether a link of the archive may be at `rel` or above it.
+    ///
+    /// The write refuses a link below a symlink, so no link ever lands anywhere
+    /// but at its own path, and only paths through it are unknown.
     fn reach(&self, rel: &Path) -> bool {
         // Folding allocates, and most archives hold no link.
         !self.landings.is_empty()
-            && (self.nested
-                || Self::folded(rel)
-                    .ancestors()
-                    .any(|path| self.landings.contains(path)))
+            && Self::folded(rel)
+                .ancestors()
+                .any(|path| self.landings.contains(path))
     }
 
     fn insert(&mut self, rel: &Path) {
-        let landing = Self::folded(rel);
-        self.nested |= landing
-            .ancestors()
-            .skip(1)
-            .any(|parent| self.landings.contains(parent));
-        self.landings.insert(landing);
+        self.landings.insert(Self::folded(rel));
     }
 }
 

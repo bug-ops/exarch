@@ -86,6 +86,8 @@ fn zip_archive(entries: &[Entry<'_>]) -> Vec<u8> {
 }
 
 const UNIX_SYMLINK: u32 = 0x8000 | (0o120_777 << 16);
+/// The refusal of a host that cannot create symlinks.
+const NO_SYMLINKS: &str = "symlinks are not supported on this platform";
 
 fn sevenz_entry(name: &str, attributes: u32) -> sevenz_rust2::ArchiveEntry {
     let mut entry = sevenz_rust2::ArchiveEntry::new_file(name);
@@ -356,15 +358,12 @@ fn an_empty_seven_zip_link_target_yields_to_an_earlier_refused_name() {
         "symlinks not allowed",
     );
     // A host without symlinks refuses the link before it reads the target.
-    if cfg!(unix) {
-        assert_alike(
-            "a.7z",
-            &alone,
-            &links_allowed(),
-            skip,
-            "symlink target is empty",
-        );
-    }
+    let expected = if cfg!(unix) {
+        "symlink target is empty"
+    } else {
+        NO_SYMLINKS
+    };
+    assert_alike("a.7z", &alone, &links_allowed(), skip, expected);
 }
 
 /// No placement conflict precedes a later refusal of the 7z file table.
@@ -829,12 +828,12 @@ fn an_over_long_seven_zip_link_target_is_refused_where_extraction_refuses_it() {
         (SecurityConfig::default(), "zip bomb"),
         (links_allowed(), "zip bomb"),
         (roomy.clone(), "symlinks not allowed"),
-        (roomy.with_allow_symlinks(true), "too long"),
+        (
+            roomy.with_allow_symlinks(true),
+            if cfg!(unix) { "too long" } else { NO_SYMLINKS },
+        ),
     ] {
-        // A host without symlinks refuses an allowed link first (#1629).
-        if cfg!(unix) || config.allowed.symlinks == exarch_core::Admit::Refuse {
-            assert_alike("a.7z", &archive, &config, skip, expected);
-        }
+        assert_alike("a.7z", &archive, &config, skip, expected);
     }
 }
 
@@ -1151,5 +1150,291 @@ fn a_cancelled_listing_is_not_replaced_by_a_refusal() {
             .unwrap_err();
 
         assert!(error.is_cancelled(), "{name}: {error}");
+    }
+}
+
+#[cfg(unix)]
+fn dangling_link_to_c(out: &Path) {
+    std::os::unix::fs::symlink("c", out.join("s")).unwrap();
+}
+
+/// A destination link an earlier entry completes does not refuse what lies
+/// below it.
+#[cfg(unix)]
+#[test]
+fn a_completed_destination_link_is_left_to_the_write_phase() {
+    let config = small_files().with_allow_symlinks(true);
+    let below = [
+        Entry::Dir("c/"),
+        Entry::File("s/x.txt", 1),
+        Entry::File("big.txt", 200),
+    ];
+    let skipped = [
+        Entry::Dir("c/"),
+        Entry::File("s/x.bin", 1),
+        Entry::File("big.txt", 200),
+    ];
+    let txt = config.clone().try_add_allowed_extension("txt").unwrap();
+    for existing in [ExistingFiles::Skip, ExistingFiles::Overwrite] {
+        for (config, entries) in [(&config, &below), (&txt, &skipped)] {
+            assert_alike_into_under(
+                config,
+                "a.tar",
+                &tar_archive(entries),
+                existing,
+                dangling_link_to_c,
+                QUOTA,
+            );
+        }
+    }
+}
+
+/// Extraction follows a destination link for the parents of an entry it leaves
+/// out whether or not archive symlinks are allowed.
+#[cfg(unix)]
+#[test]
+fn a_left_out_entry_below_a_completed_destination_link_is_not_refused() {
+    let entries = [
+        Entry::Dir("c/"),
+        Entry::File("s/x.bin", 1),
+        Entry::File("big.txt", 200),
+    ];
+    let skipped = small_files().try_add_allowed_extension("txt").unwrap();
+    let excluded = small_files().try_add_exclude("s/x.bin").unwrap();
+    for existing in [ExistingFiles::Skip, ExistingFiles::Overwrite] {
+        for config in [&skipped, &excluded] {
+            for (name, bytes) in [
+                ("a.tar", tar_archive(&entries)),
+                ("a.zip", zip_archive(&entries)),
+            ] {
+                assert_alike_into_under(config, name, &bytes, existing, dangling_link_to_c, QUOTA);
+            }
+        }
+    }
+}
+
+/// A destination link that climbs above the destination is no completed link,
+/// though an earlier entry creates what its name ends in.
+#[cfg(unix)]
+#[test]
+fn a_destination_link_above_the_destination_is_not_completed() {
+    fn above(out: &Path) {
+        std::os::unix::fs::symlink("../c", out.join("s")).unwrap();
+    }
+    fn above_and_back(out: &Path) {
+        std::fs::create_dir(out.join("d")).unwrap();
+        std::os::unix::fs::symlink("d/../../c", out.join("s")).unwrap();
+    }
+    let written = [
+        Entry::Dir("c/"),
+        Entry::File("s/x.txt", 1),
+        Entry::File("big.txt", 200),
+    ];
+    let left_out = [
+        Entry::Dir("c/"),
+        Entry::File("s/x.bin", 1),
+        Entry::File("big.txt", 200),
+    ];
+    let config = small_files().with_allow_symlinks(true);
+    let skipped = config.clone().try_add_allowed_extension("txt").unwrap();
+    for (entries, config) in [(written, &config), (left_out, &skipped)] {
+        for occupy in [above, above_and_back] {
+            assert_alike_into_under(
+                config,
+                "a.tar",
+                &tar_archive(&entries),
+                ExistingFiles::Skip,
+                occupy,
+                "outside",
+            );
+        }
+    }
+}
+
+/// A written entry below that link needs symlinks allowed, so the listing still
+/// refuses it at the link.
+#[cfg(unix)]
+#[test]
+fn a_written_entry_below_a_destination_link_is_still_refused_at_the_link() {
+    let entries = [
+        Entry::Dir("c/"),
+        Entry::File("s/x.txt", 1),
+        Entry::File("big.txt", 200),
+    ];
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("a.tar");
+    std::fs::write(&archive, tar_archive(&entries)).unwrap();
+    dangling_link_to_c(dir.path());
+
+    let listed = ListRequest::new(&small_files())
+        .for_extraction_into(&archive, dir.path(), DecodeReuse::default())
+        .map(drop)
+        .unwrap_err();
+
+    assert!(listed.to_string().contains("symlink at s"), "{listed}");
+}
+
+/// A directory entry at an archive link reached through another archive link
+/// follows both.
+#[cfg(unix)]
+#[test]
+fn an_archive_link_chain_into_a_destination_directory_is_left_to_the_destination() {
+    let entries = [
+        Entry::Symlink("b/x", "../c"),
+        Entry::Symlink("a", "b"),
+        Entry::Dir("a/x/"),
+        Entry::File("big", 200),
+    ];
+    assert_alike_into_linked(
+        "a.tar",
+        &tar_archive(&entries),
+        ExistingFiles::Skip,
+        |out| std::fs::create_dir(out.join("c")).unwrap(),
+        QUOTA,
+    );
+}
+
+#[test]
+fn an_unselected_entry_below_a_destination_file_is_refused_first() {
+    let config = small_files().try_add_exclude("p/x.bin").unwrap();
+    let entries = [Entry::File("p/x.bin", 1), Entry::File("big.txt", 200)];
+    assert_alike_into_under(
+        &config,
+        "a.tar",
+        &tar_archive(&entries),
+        ExistingFiles::Skip,
+        |out| std::fs::write(out.join("p"), "held").unwrap(),
+        "existing file at p",
+    );
+}
+
+/// A link target only the destination can resolve keeps the listing's own
+/// error.
+#[cfg(unix)]
+#[test]
+fn a_link_target_through_a_destination_symlink_is_not_called_an_escape() {
+    fn nested(out: &Path) {
+        std::fs::create_dir_all(out.join("a/b/c")).unwrap();
+        std::os::unix::fs::symlink("a/b/c", out.join("x")).unwrap();
+    }
+    let entries = [Entry::Symlink("t", "x/../../y"), Entry::File("big", 200)];
+    assert_alike_into_linked(
+        "a.tar",
+        &tar_archive(&entries),
+        ExistingFiles::Skip,
+        nested,
+        QUOTA,
+    );
+    let escaping = [Entry::Symlink("t", "../../y"), Entry::File("big", 200)];
+    assert_alike_into_linked(
+        "a.tar",
+        &tar_archive(&escaping),
+        ExistingFiles::Skip,
+        nested,
+        "outside",
+    );
+    let hardlinks = small_files().with_allow_hardlinks(true);
+    // A hardlink target starts at the destination, not beside the link.
+    for (link, target, expected) in [
+        ("t", "x/../../y", QUOTA),
+        ("t", "../y", "outside"),
+        ("d/h", "x/../../y", QUOTA),
+        ("x/h", "../y", "outside"),
+    ] {
+        let entries = [Entry::Hardlink(link, target), Entry::File("big", 200)];
+        assert_alike_into_under(
+            &hardlinks,
+            "a.tar",
+            &tar_archive(&entries),
+            ExistingFiles::Skip,
+            nested,
+            expected,
+        );
+    }
+}
+
+/// A target only the destination can walk is not called unresolvable.
+#[cfg(unix)]
+#[test]
+fn a_link_target_only_the_destination_resolves_is_not_called_unresolvable() {
+    fn nested(out: &Path) {
+        std::fs::create_dir_all(out.join("a/b/c")).unwrap();
+        std::fs::create_dir(out.join("d")).unwrap();
+        std::os::unix::fs::symlink("a/b/c", out.join("x")).unwrap();
+    }
+    let hardlinks = small_files().with_allow_hardlinks(true);
+    let symlinks = small_files().with_allow_symlinks(true);
+    for target in ["x/../q", "d/../q"] {
+        for (config, link) in [
+            (&symlinks, Entry::Symlink("t", target)),
+            (&hardlinks, Entry::Hardlink("t", target)),
+        ] {
+            assert_alike_into_under(
+                config,
+                "a.tar",
+                &tar_archive(&[link, Entry::File("big", 200)]),
+                ExistingFiles::Skip,
+                nested,
+                QUOTA,
+            );
+        }
+    }
+    for target in ["gone/../q", "d/gone/../q"] {
+        assert_alike_into_linked(
+            "a.tar",
+            &tar_archive(&[Entry::Symlink("t", target), Entry::File("big", 200)]),
+            ExistingFiles::Skip,
+            nested,
+            "cannot be resolved",
+        );
+    }
+}
+
+/// The destination is not asked about an unselected entry below an archive link
+/// that replaces what stands there.
+#[cfg(unix)]
+#[test]
+fn an_unselected_entry_below_a_replacing_archive_link_is_not_refused() {
+    let config = small_files()
+        .with_allow_symlinks(true)
+        .try_add_exclude("a/x.bin")
+        .unwrap();
+    let entries = [
+        Entry::Dir("d/"),
+        Entry::Symlink("a", "d"),
+        Entry::File("a/x.bin", 1),
+        Entry::File("big.txt", 200),
+    ];
+
+    assert_alike_into_under(
+        &config,
+        "a.tar",
+        &tar_archive(&entries),
+        ExistingFiles::Overwrite,
+        file_at_a,
+        QUOTA,
+    );
+}
+
+/// The entry the listing stops in is left out, so only the parents of its
+/// landing are vetted, before the count it exceeds.
+#[test]
+fn the_left_out_entry_the_listing_stops_in_is_refused_by_its_parents_first() {
+    fn file_at_p(out: &Path) {
+        std::fs::write(out.join("p"), b"old").unwrap();
+    }
+    let one_file = SecurityConfig::default().with_max_file_count(NonZeroUsize::MIN);
+    let excluded = one_file.clone().try_add_exclude("p/x.bin").unwrap();
+    let skipped = one_file.try_add_allowed_extension("txt").unwrap();
+    let entries = [Entry::File("a.txt", 1), Entry::File("p/x.bin", 1)];
+    for config in [&excluded, &skipped] {
+        assert_alike_into_under(
+            config,
+            "a.tar",
+            &tar_archive(&entries),
+            ExistingFiles::Skip,
+            file_at_p,
+            "existing file at p",
+        );
     }
 }

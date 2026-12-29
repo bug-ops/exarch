@@ -1,6 +1,6 @@
-//! #1597: extraction on a small thread stack returns instead of crashing the
-//! process. Each case runs in a child process, so a stack overflow fails one
-//! test with a message.
+//! #1597, #1614: extraction and ZIP creation on a small thread stack return
+//! instead of crashing the process. Each case runs in a child process, so a
+//! stack overflow fails one test with a message.
 
 #![cfg(unix)]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
@@ -10,11 +10,14 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;
 
+use exarch_core::CreationConfig;
 use exarch_core::SecurityConfig;
+use exarch_core::create_archive;
 use exarch_core::extract_archive;
 use tempfile::TempDir;
 
 const ARCHIVE: &str = "EXARCH_SMALL_STACK_ARCHIVE";
+const SOURCE: &str = "EXARCH_SMALL_STACK_SOURCE";
 const STACK: &str = "EXARCH_SMALL_STACK_BYTES";
 const CONTENT: &[u8] = b"data";
 
@@ -63,6 +66,15 @@ fn archive_bytes(name: &str) -> Vec<u8> {
     }
 }
 
+fn on_stack_of(bytes: &str, work: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(bytes.parse().unwrap())
+        .spawn(work)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// The body of the child: extracts on a thread of the requested size.
 #[test]
 fn child_extracts_on_a_small_stack() {
@@ -70,15 +82,42 @@ fn child_extracts_on_a_small_stack() {
         return;
     };
     let out = Path::new(&archive).with_file_name("out");
-    std::thread::Builder::new()
-        .stack_size(bytes.parse().unwrap())
-        .spawn(move || {
-            extract_archive(&archive, &out, &SecurityConfig::default()).unwrap();
-            assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), CONTENT);
-        })
-        .unwrap()
-        .join()
+    on_stack_of(&bytes, move || {
+        extract_archive(&archive, &out, &SecurityConfig::default()).unwrap();
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), CONTENT);
+    });
+}
+
+/// The body of the child: creates an archive on a thread of the requested size.
+#[test]
+fn child_creates_on_a_small_stack() {
+    let (Ok(archive), Ok(source), Ok(bytes)) = (
+        std::env::var(ARCHIVE),
+        std::env::var(SOURCE),
+        std::env::var(STACK),
+    ) else {
+        return;
+    };
+    on_stack_of(&bytes, move || {
+        let report = create_archive(&archive, &[&source], &CreationConfig::default()).unwrap();
+        assert_eq!(report.files_added, 1);
+    });
+}
+
+#[track_caller]
+fn assert_child_succeeds(child: &str, envs: &[(&str, &Path)], what: &str, kib: usize) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([child, "--exact", "--nocapture"])
+        .envs(envs.iter().copied())
+        .env(STACK, (kib * 1024).to_string())
+        .output()
         .unwrap();
+    assert!(
+        output.status.success(),
+        "{what} on {kib} KiB: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[track_caller]
@@ -86,17 +125,11 @@ fn assert_extracts_on(name: &str, kib: usize) {
     let dir = TempDir::new().unwrap();
     let archive = dir.path().join(name);
     std::fs::write(&archive, archive_bytes(name)).unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["child_extracts_on_a_small_stack", "--exact", "--nocapture"])
-        .env(ARCHIVE, &archive)
-        .env(STACK, (kib * 1024).to_string())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{name} on {kib} KiB: {}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
+    assert_child_succeeds(
+        "child_extracts_on_a_small_stack",
+        &[(ARCHIVE, &archive)],
+        name,
+        kib,
     );
 }
 
@@ -113,4 +146,23 @@ fn zip_extracts_on_a_192_kib_stack() {
 #[test]
 fn sevenz_extracts_on_a_384_kib_stack() {
     assert_extracts_on("a.7z", 384);
+}
+
+/// Guards against a large frame or stack buffer on the creation path. The #1614
+/// overflow itself shows only with the inlining of the Python extension on
+/// glibc aarch64; unoptimized frames need the larger stack.
+#[test]
+fn zip_is_created_on_a_small_stack() {
+    let kib = if cfg!(debug_assertions) { 512 } else { 128 };
+    let dir = TempDir::new().unwrap();
+    let source = dir.path().join("src");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("a.txt"), CONTENT).unwrap();
+    let archive = dir.path().join("out.zip");
+    assert_child_succeeds(
+        "child_creates_on_a_small_stack",
+        &[(ARCHIVE, &archive), (SOURCE, &source)],
+        "zip creation",
+        kib,
+    );
 }

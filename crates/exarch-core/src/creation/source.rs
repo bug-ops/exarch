@@ -150,6 +150,11 @@ impl SourceStat {
         self.0.st_gid
     }
 
+    /// The number of hard links.
+    pub(crate) fn links(&self) -> u64 {
+        link_count(self.0.st_nlink)
+    }
+
     /// The modification time in whole seconds since the epoch, negative before
     /// it.
     pub(crate) fn mtime(&self) -> i64 {
@@ -180,6 +185,11 @@ impl SourceStat {
 #[cfg(unix)]
 fn widen<T: TryInto<i64>>(value: T) -> i64 {
     value.try_into().unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn link_count<T: TryInto<u64>>(links: T) -> u64 {
+    links.try_into().unwrap_or_default()
 }
 
 #[cfg(unix)]

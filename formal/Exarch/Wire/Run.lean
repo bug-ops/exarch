@@ -101,6 +101,10 @@ inductive Outside where
   /-- A name or link target beyond ASCII: how it folds against the banned names is not
   modelled. -/
   | nonAscii
+  /-- A NUL byte in a name or link target. -/
+  | nulByte
+  /-- An entry name deeper than the default `max_path_depth`. -/
+  | pathDepth
 
 /-- Wire text of the reason. -/
 def Outside.token : Outside → String
@@ -110,6 +114,14 @@ def Outside.token : Outside → String
   | .emptyName => "empty_name (path validation, 032 out of scope)"
   | .bannedComponent => "banned_component (path validation, 032 out of scope)"
   | .nonAscii => "non_ascii_name (name folding, 032 out of scope)"
+  | .nulByte => "nul_byte (path validation, 032 out of scope)"
+  | .pathDepth => "path_depth (path validation, 032 out of scope)"
+
+/-- The default `max_path_depth` of `exarch-core`. -/
+def maxPathDepth : Nat := 32
+
+/-- A text with a NUL character. -/
+def hasNul (s : String) : Bool := s.toList.contains '\x00'
 
 /-- A path text that starts at the root. -/
 def isAbsolute (s : String) : Bool := s.toList.head? == some '/'
@@ -124,6 +136,7 @@ def isNonAscii (s : String) : Bool := s.toList.any (fun c => c.toNat > 127)
 /-- Why a link target lies outside the domain. -/
 def targetOutside (t : String) : Option Outside :=
   if t.isEmpty then some .emptyTarget
+  else if hasNul t then some .nulByte
   else if isAbsolute t then some .absoluteTarget
   else if isBanned t then some .bannedComponent
   else if isNonAscii t then some .nonAscii
@@ -133,6 +146,8 @@ def targetOutside (t : String) : Option Outside :=
 it (022 FR-013). -/
 def entryOutside (e : Entry) : Option Outside :=
   if e.name.isEmpty then some .emptyName
+  else if hasNul e.name then some .nulByte
+  else if (normComps e.name).length > maxPathDepth then some .pathDepth
   else if isAbsolute e.name then some .absoluteName
   else if isBanned e.name then some .bannedComponent
   else if isNonAscii e.name then some .nonAscii

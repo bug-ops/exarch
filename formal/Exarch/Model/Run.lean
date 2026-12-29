@@ -256,12 +256,9 @@ def splitName (s : String) : List String := (splitOn '/' s.toList).map String.of
 /-- The normal components of a name: empty and `.` dropped (022 FR-013). -/
 def normComps (s : String) : Path := (splitName s).filter (fun c => c != "" && c != ".")
 
-/-- A name holds a `..` component. -/
+/-- A name or link target holds a `..` component, leading or inner; the link resolution of spec 001
+a target with one needs is not modelled (#1459, #1479). -/
 def hasDotDot (s : String) : Bool := (splitName s).contains ".."
-
-/-- A link target has a `..` component anywhere, leading or inner: the link resolution of spec 001
-it needs is not modelled (#1459, #1479). -/
-def targetDotDot (s : String) : Bool := (splitName s).contains ".."
 
 /-- Bytes of a path. -/
 def pathBytes (p : Path) : List UInt8 := (String.intercalate "/" p).toUTF8.toList
@@ -408,10 +405,10 @@ where
       | .file c => placed cfg s i p (.file c)
       | .dir => placed cfg s i p (.dir .named)
       | .symlink t =>
-        if targetDotDot t then .error (failAt s i (.unmodeled .linkTargetDotDot))
+        if hasDotDot t then .error (failAt s i (.unmodeled .linkTargetDotDot))
         else placed cfg s i p (.symlink t)
       | .hardlink t =>
-        if targetDotDot t then .error (failAt s i (.unmodeled .linkTargetDotDot)) else
+        if hasDotDot t then .error (failAt s i (.unmodeled .linkTargetDotDot)) else
         .ok { s with disp := s.disp ++ [.extract p], pending := s.pending ++ [⟨i, p, t⟩] }
 
 /-- The first pass over all entries. -/
@@ -503,11 +500,29 @@ def linksThroughSymlink (cfg : Config) (pre : List Slot) (es : List Entry) (q : 
             | none => false)
       | .file _ | .dir | .symlink _ => false))
 
+/-- The landings of the file entries the selection leaves out. -/
+def leftOutLandings (cfg : Config) (es : List Entry) : List Path :=
+  es.filterMap (fun e =>
+    match e.kind with
+    | .file _ =>
+      if hasDotDot e.name || selected cfg (normComps e.name) then none
+      else landing cfg.rewrite e.kind (normComps e.name)
+    | .dir | .symlink _ | .hardlink _ => none)
+
+/-- The halt of a hardlink whose landing `q` the run made nothing at and no admitted file entry
+claims: a left-out file landing there counts as not extracted (022 FR-032). A left-out landing at
+or below an archive symlink may lead to `q`, which needs link resolution. -/
+def nothingMade (cfg : Config) (es : List Entry) (q : Path) : Halt :=
+  let left := leftOutLandings cfg es
+  if left.contains q then .refused .hardlinkTargetNotExtracted
+  else if left.any (throughSymlink (symlinkLandings cfg [] es)) then .unmodeled .linkInPath
+  else .refused .hardlinkTargetAbsent
+
 /-- Materializes one hardlink. -/
 def link (cfg : Config) (es : List Entry) (s : St) (h : Pending) :
     Except Fail St :=
   let fail := fun x => Except.error (Fail.mk x (some h.index) s true [])
-  if targetDotDot h.target then fail (.unmodeled .linkTargetDotDot)
+  if hasDotDot h.target then fail (.unmodeled .linkTargetDotDot)
   else
     let cs := normComps h.target
     let notExtracted := fail (.refused .hardlinkTargetNotExtracted)
@@ -526,13 +541,13 @@ def link (cfg : Config) (es : List Entry) (s : St) (h : Pending) :
               let d := if s'.duplicate > s.duplicate then Disp.skip .duplicate else Disp.extract h.landing
               .ok { s' with disp := s.disp.set h.index d }
           | some ⟨_, .file _, false⟩ =>
-            if claimants cfg es q > 0 then notExtracted else fail (.refused .hardlinkTargetAbsent)
+            if claimants cfg es q > 0 then notExtracted else fail (nothingMade cfg es q)
           | some ⟨_, .dir _, true⟩ => fail (.refused .hardlinkTargetDirectory)
           | some ⟨_, .dir _, false⟩ =>
             if namesDirectory cfg es q then fail (.refused .hardlinkTargetDirectory)
-            else if claimants cfg es q > 0 then notExtracted else fail (.refused .hardlinkTargetAbsent)
+            else if claimants cfg es q > 0 then notExtracted else fail (nothingMade cfg es q)
           | some _ => fail (.unmodeled .linkInPath)
-          | none => fail (.refused .hardlinkTargetAbsent)
+          | none => fail (nothingMade cfg es q)
 
 /-- The hardlink pass: the links are materialized in archive order. -/
 def pass2 (cfg : Config) (es : List Entry) : List Pending → St → Except Fail St

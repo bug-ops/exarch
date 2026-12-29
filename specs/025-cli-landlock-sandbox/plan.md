@@ -28,7 +28,7 @@ One module `exarch-cli/src/sandbox.rs`, compiled for Linux only, exposing `confi
 | Decision | Choice | Rationale | Alternatives Considered |
 |----------|--------|-----------|-------------------------|
 | Crate | `landlock` under `[target.'cfg(target_os = "linux")'.dependencies]` | Maintained, best-effort ABI negotiation, encapsulates the syscalls | Hand-written syscalls (needs `unsafe`) |
-| Grant set | Destination subtree (or the reserved stage): all handled rights except EXECUTE, IOCTL_DEV and the special-node rights; staged extract also `MAKE_DIR` and `REMOVE_DIR` on the destination's parent (user-approved, spec FR-005); archive: READ_FILE; no READ_DIR | The walk uses `O_PATH` (not mediated); `realpath` and `lstat` are not mediated | Broad read on `/` |
+| Grant set | Destination subtree (or the reserved stage): all handled rights except EXECUTE, IOCTL_DEV and the special-node rights; staged extract also `MAKE_DIR` and `REMOVE_DIR` on the destination's parent (user-approved, spec FR-005); in-place ZIP or 7z into a destination the CLI creates under an existing parent also `REMOVE_DIR` on that parent (user-approved, spec FR-005); archive: READ_FILE; no READ_DIR | The walk uses `O_PATH` (not mediated); `realpath` and `lstat` are not mediated | Broad read on `/` |
 | Position | After `password::read`, `preflight`, `interrupt::prepare` and the reserve or create of the destination; before the signal thread starts | Threads spawned later inherit the domain; a password source never widens the grant | Confine first |
 | TSYNC | Best-effort `AllThreads` | Covers threads that exist before confinement on ABI v8 | Skip |
 | ABI floor | v2 | REFER is needed for link and rename inside the destination | v1 |

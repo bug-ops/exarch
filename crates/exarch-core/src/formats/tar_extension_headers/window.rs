@@ -321,6 +321,10 @@ mod tests {
 
     use super::*;
     use crate::ArchiveError;
+    use crate::testkit::raw_tar::Magic;
+    use crate::testkit::raw_tar::RawHeader;
+    use crate::testkit::raw_tar::TypeFlag;
+    use crate::testkit::raw_tar::number;
 
     fn check_window(
         window: &MetadataWindow<'_>,
@@ -530,14 +534,13 @@ mod tests {
     #[test]
     fn a_vertical_tab_in_an_extension_header_size_is_refused() {
         let body = b"18 path=long/name\n";
-        let mut extension = pax_extension(body);
-        extension[SIZE_FIELD.start] = 0x0b;
-        let sum: u32 = extension[..BLOCK]
-            .iter()
-            .enumerate()
-            .map(|(i, &b)| u32::from(if CHECKSUM_FIELD.contains(&i) { b' ' } else { b }))
-            .sum();
-        extension[CHECKSUM_FIELD].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let mut size = number(body.len() as u64);
+        size[0] = 0x0b;
+        let header = RawHeader::new(b"", TypeFlag::PaxLocal)
+            .magic(Magic::Gnu)
+            .size_field(size)
+            .finish();
+        let extension = padded([header.to_vec(), body.to_vec()].concat());
         let bytes = [extension, header_block(b'0', 0)].concat();
         let window = MetadataWindow::new(0, &bytes);
         assert_refused(
@@ -548,28 +551,14 @@ mod tests {
         );
     }
 
-    fn octal_field(value: u64) -> Vec<u8> {
-        format!("{value:011o}\0").into_bytes()
-    }
-
     /// An old GNU sparse header whose four slots are all used, so a chain may
     /// follow when `extended`.
     fn sparse_header(extended: bool) -> Vec<u8> {
-        let mut header = Header::new_gnu();
-        header.set_entry_type(tar::EntryType::new(b'S'));
-        header.set_size(2048);
-        let mut bytes = header.as_bytes().to_vec();
-        for index in 0..4u64 {
-            let at = 386 + usize::try_from(index).unwrap() * 24;
-            bytes[at..at + 12].copy_from_slice(&octal_field(index * 1024));
-            bytes[at + 12..at + 24].copy_from_slice(&octal_field(512));
-        }
-        bytes[482] = u8::from(extended);
-        bytes[483..495].copy_from_slice(&octal_field(3584));
-        bytes[CHECKSUM_FIELD].fill(b' ');
-        let sum: u32 = bytes.iter().map(|&b| u32::from(b)).sum();
-        bytes[CHECKSUM_FIELD].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-        bytes
+        let slots = [(0, 512), (1024, 512), (2048, 512), (3072, 512)];
+        RawHeader::sparse(b"", 2048, 3584, &slots)
+            .extended(u8::from(extended))
+            .finish()
+            .to_vec()
     }
 
     fn chain_block() -> Vec<u8> {

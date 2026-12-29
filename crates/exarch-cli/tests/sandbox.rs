@@ -264,6 +264,102 @@ fn test_sandbox_creates_a_missing_destination_like_the_unsandboxed_run() {
     assert_eq!(plain["files_extracted"], boxed["files_extracted"]);
 }
 
+/// The parent of a bare relative destination is the working directory, not a
+/// missing one.
+#[test]
+fn test_sandbox_accepts_a_bare_relative_destination() {
+    let dir = TempDir::new().unwrap();
+    let archive = archive_in(&dir, &[Member::File("a")]);
+
+    cargo_bin_cmd!("exarch")
+        .current_dir(dir.path())
+        .args(["extract", "--sandbox", "best-effort"])
+        .arg(&archive)
+        .arg("out")
+        .assert()
+        .success();
+
+    assert!(dir.path().join("out/a").is_file());
+}
+
+/// A TAR, a ZIP and a 7z that extract cleanly, written into `dir`.
+fn one_archive_per_format(dir: &Path) -> [PathBuf; 3] {
+    let tar = dir.join("ok.tar");
+    write_tar(&tar, &[Member::File("a")]);
+
+    let zip_path = dir.join("ok.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+    zip.start_file("a", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.finish().unwrap();
+
+    let sevenz_path = dir.join("ok.7z");
+    let mut sevenz = sevenz_rust2::ArchiveWriter::create(&sevenz_path).unwrap();
+    sevenz
+        .push_archive_entry(
+            sevenz_rust2::ArchiveEntry::new_file("a"),
+            Some(std::io::Cursor::new(b"x")),
+        )
+        .unwrap();
+    sevenz.finish().unwrap();
+
+    [tar, zip_path, sevenz_path]
+}
+
+/// #1633: a missing parent is refused before anything is created, on every
+/// platform, while the unsandboxed run still creates it.
+#[test]
+fn test_sandbox_refuses_a_destination_with_a_missing_parent_and_creates_nothing() {
+    let dir = TempDir::new().unwrap();
+    let writes: [&[&str]; 4] = [&[], &["--force"], &["--atomic"], &["--atomic", "--force"]];
+
+    for archive in one_archive_per_format(dir.path()) {
+        for write in writes {
+            let out = dir.path().join("missing/a/out");
+            let flags = [write, &["--sandbox", "best-effort"]].concat();
+
+            let (code, json) = extract_json(&archive, &out, &flags);
+
+            let case = format!("{} {write:?}: {json}", archive.display());
+            assert_eq!(code, 1, "{case}");
+            assert_eq!(json["error"]["kind"], "IoError", "{case}");
+            assert_eq!(json["error"]["step"], "create", "{case}");
+            assert_eq!(json["error"]["io_kind"], "NotFound", "{case}");
+            assert!(
+                json["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("--sandbox")),
+                "{case}"
+            );
+            assert!(!dir.path().join("missing").exists(), "{case}");
+        }
+
+        let name = archive.extension().unwrap();
+        let out = dir.path().join(name).join("out");
+        let (code, json) = extract_json(&archive, &out, &["--sandbox", "off"]);
+        assert_eq!(code, 0, "{json}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_sandbox_require_refuses_a_destination_with_a_missing_parent() {
+    if !kernel_enforces() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+
+    for archive in one_archive_per_format(dir.path()) {
+        let out = dir.path().join("missing/out");
+
+        let (code, json) = extract_json(&archive, &out, &["--sandbox", "require"]);
+
+        assert_eq!(code, 1, "{json}");
+        assert_eq!(json["error"]["step"], "create", "{json}");
+        assert!(!dir.path().join("missing").exists(), "{json}");
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 #[test]
 fn test_sandbox_blocks_a_create_outside_the_destination_with_eacces() {

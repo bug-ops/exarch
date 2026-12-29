@@ -6,8 +6,9 @@
 //! admitted, each under conditions that leave the write phase nothing to
 //! refuse:
 //!
-//! - a dangling destination symlink that a directory entry completes before any
-//!   entry reaches it, in an archive of directories and files only;
+//! - a dangling destination symlink that a directory, an entry or one created
+//!   as a parent, completes before any entry reaches it, in an archive of
+//!   directories and files only;
 //! - a directory entry at an archive symlink to `.`, which names the directory
 //!   holding the link.
 //!
@@ -21,8 +22,10 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crate::ArchiveEntry;
 use crate::DestinationCheck;
 use crate::SecurityConfig;
+use crate::SkipKind;
 use crate::formats::pinned_dir::PinnedRoot;
 use crate::inspection::ArchiveManifest;
 use crate::inspection::Disposition;
@@ -38,7 +41,7 @@ use crate::selection::folded_path;
 pub(super) struct Redirects {
     /// The completed destination links, each with the directory it names.
     links: HashMap<PathBuf, PathBuf>,
-    /// The folded archive links to `.`; a directory landing there adds nothing.
+    /// The archive links to `.`; a directory landing there adds nothing.
     own_directory: HashSet<PathBuf>,
 }
 
@@ -49,7 +52,7 @@ impl Redirects {
         // Most walks redirect nothing, and then no name is looked at.
         if !self.own_directory.is_empty()
             && is_directory(landing)
-            && self.own_directory.contains(&folded(rel))
+            && self.own_directory.contains(rel)
         {
             return None;
         }
@@ -103,18 +106,21 @@ impl Redirects {
     }
 
     fn at_own_directory_links(landings: &[Landing<'_>], root: &PinnedRoot) -> Option<Self> {
+        // Folded names widen what is refused; only the exact name is the link,
+        // as a case-sensitive volume tells the two apart.
+        let mut folded_links = HashSet::new();
         let mut own_directory = HashSet::new();
         let mut lookup = SymlinkLookup::new(root);
         for landing in landings {
             let rel = landing.path().as_path();
             let path = folded(rel);
-            let at_or_below = path.ancestors().any(|link| own_directory.contains(link));
+            let at_or_below = path.ancestors().any(|link| folded_links.contains(link));
             let is_link = matches!(
                 landing.kind(),
                 LandingKind::Entry(entry)
                     if matches!(entry.kind, ManifestEntryKind::Symlink { .. })
             );
-            if at_or_below && !(is_directory(landing) && own_directory.contains(&path)) {
+            if at_or_below && !(is_directory(landing) && own_directory.contains(rel)) {
                 return None;
             }
             // A destination link elsewhere could give two landings one file.
@@ -122,7 +128,8 @@ impl Redirects {
                 return None;
             }
             if is_link {
-                own_directory.insert(path);
+                folded_links.insert(path);
+                own_directory.insert(rel.to_path_buf());
             }
         }
         Some(Self {
@@ -146,13 +153,15 @@ impl Redirects {
                 }
             } else if lookup.is_symlink(rel).ok()? {
                 let place = completed_place(root, rel)?;
-                if !is_directory(landing) || !directories.contains(&folded(&place)) {
+                // Exact: on a case-sensitive volume another spelling makes
+                // another directory.
+                if !is_directory(landing) || !directories.contains(&place) {
                     return None;
                 }
                 links.insert(rel.to_path_buf(), place);
             }
-            if matches!(landing.kind(), LandingKind::Entry(_)) && is_directory(landing) {
-                directories.insert(folded(rel));
+            if is_directory(landing) {
+                directories.insert(rel.to_path_buf());
             }
         }
         (!links.is_empty()).then_some(Self {
@@ -197,18 +206,29 @@ fn is_directory(landing: &Landing<'_>) -> bool {
     }
 }
 
-/// Whether extraction writes every entry, each under the name the archive
-/// gives it, so nothing is skipped or renamed behind the pre-check.
+/// The path `entry` is written under by its own name, as stripping leaves it.
+pub(super) fn entry_name(manifest: &ArchiveManifest, entry: &ArchiveEntry) -> Option<PathBuf> {
+    let name = manifest
+        .selection()
+        .lexical_landing(&entry.path, entry.kind.shape().node_kind())?;
+    Some(
+        name.components()
+            .filter(|component| !matches!(component, Component::CurDir))
+            .collect(),
+    )
+}
+
+/// Whether extraction writes every entry stripping does not remove, each under
+/// the name the archive gives it or what stripping leaves of it, so nothing
+/// else is skipped or renamed behind the pre-check.
 fn every_entry_keeps_its_name(manifest: &ArchiveManifest, config: &SecurityConfig) -> bool {
     manifest
         .dispositions(config)
         .all(|(entry, disposition)| match disposition {
-            Disposition::Extract(landing) => entry
-                .path
-                .components()
-                .filter(|component| !matches!(component, Component::CurDir))
-                .eq(landing.as_path().components()),
-            Disposition::Skip(_) | Disposition::Refuse => false,
+            Disposition::Extract(landing) => entry_name(manifest, entry)
+                .is_some_and(|name| name.components().eq(landing.as_path().components())),
+            Disposition::Skip(kind) => kind == SkipKind::StrippedAway,
+            Disposition::Refuse => false,
         })
 }
 
@@ -258,13 +278,22 @@ impl<'a> SymlinkLookup<'a> {
 }
 
 /// The directory the destination symlink `link` names, when its target is made
-/// of plain names from the link's own directory, passes no symlink, and nothing
-/// is there yet.
+/// of plain names and `.` from the link's own directory, passes no symlink, and
+/// nothing is there yet.
 fn completed_place(root: &PinnedRoot, link: &Path) -> Option<PathBuf> {
-    let target = root.dest().as_path().join(link).read_link().ok()?;
-    if !target
+    let target: PathBuf = root
+        .dest()
+        .as_path()
+        .join(link)
+        .read_link()
+        .ok()?
         .components()
-        .all(|component| matches!(component, Component::Normal(_)))
+        .filter(|component| !matches!(component, Component::CurDir))
+        .collect();
+    if target.is_empty()
+        || !target
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
     {
         return None;
     }

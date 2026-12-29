@@ -1,14 +1,19 @@
-//! #1556: a hardlink whose target the extension allowlist left out is refused
-//! as that, on every surface, and not as an archive missing its target.
+//! #1556: a hardlink whose target the run left out, by the extension allowlist
+//! or the selection, is refused as that, on every surface, and not as an
+//! archive missing its target.
 
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
 
+use exarch_core::EntrySelection;
 use exarch_core::ErrorCode;
 use exarch_core::Extension;
 use exarch_core::ExtensionFilter;
 use exarch_core::ExtractRequest;
+use exarch_core::PathRewrite;
 use exarch_core::SecurityConfig;
+use exarch_core::StripComponents;
+use std::num::NonZeroU64;
 use tempfile::TempDir;
 
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
@@ -23,6 +28,7 @@ use link_views::config;
 use link_views::refusal;
 use link_views::run;
 use sink_support::tar_archive;
+use sink_support::tar_dir;
 use sink_support::tar_file;
 use sink_support::tar_hardlink;
 
@@ -81,21 +87,87 @@ fn an_occupant_at_a_left_out_target_does_not_change_the_reason() {
     }
 }
 
+/// Every view refuses the archive for a left-out target, naming `why`.
+#[track_caller]
+fn assert_left_out(entries: &[Vec<u8>], config: &SecurityConfig, why: &str) {
+    let views = run(Format::Tar, &tar_archive(entries), config);
+
+    views.assert_refused(why, &LEFT_OUT);
+    let error = views.extract.as_ref().unwrap_err();
+    assert!(error.to_string().contains(why), "{error}");
+}
+
+/// A stripped hardlink or directory the selection leaves out is named as such,
+/// like a file (#1632).
+#[test]
+fn a_stripped_unselected_hardlink_or_directory_names_the_selection() {
+    let hardlink = [
+        tar_file("x/f", b"data"),
+        tar_hardlink("a/d/h1", "x/f"),
+        tar_hardlink("b/h2", "b/d/h1"),
+    ];
+    let directory = [
+        tar_dir("a/d/"),
+        tar_file("x/f", b"data"),
+        tar_hardlink("b/h2", "b/d"),
+    ];
+
+    for (entries, excluded) in [(hardlink, "a/d/h1"), (directory, "a/d")] {
+        let strip = StripComponents::new(NonZeroU64::MIN, config().max_path_depth).unwrap();
+        let config = config()
+            .with_selection(EntrySelection::default().with_rewrite(PathRewrite::Strip(strip)))
+            .try_add_exclude(excluded)
+            .unwrap();
+
+        assert_left_out(&entries, &config, "selection");
+    }
+}
+
+/// An unselected directory landing where the allowlist skipped the target does
+/// not hide the allowlist.
+#[test]
+fn the_allowlist_is_named_over_an_unselected_entry_at_the_same_landing() {
+    let entries = [
+        tar_dir("a/x/"),
+        tar_file("b/x", b"data"),
+        tar_hardlink("c/h.txt", "b/x"),
+    ];
+    let strip = StripComponents::new(NonZeroU64::MIN, config().max_path_depth).unwrap();
+    let config = txt_only()
+        .with_selection(EntrySelection::default().with_rewrite(PathRewrite::Strip(strip)))
+        .try_add_exclude("a/x")
+        .unwrap();
+
+    assert_left_out(&entries, &config, "extension");
+}
+
 /// Extraction on a host without symlinks refuses the archive link first.
 #[cfg(unix)]
 mod through_archive_links {
     use super::*;
-    use sink_support::tar_dir;
     use sink_support::tar_symlink;
 
-    /// Every view refuses the archive for a left-out target, naming `why`.
-    #[track_caller]
-    fn assert_left_out(entries: &[Vec<u8>], config: &SecurityConfig, why: &str) {
-        let views = run(Format::Tar, &tar_archive(entries), config);
+    /// A hardlink, symlink or directory left out behind an archive link is
+    /// named for the selection, like a file (#1632).
+    #[test]
+    fn a_link_through_a_symlink_to_an_unselected_link_or_directory_names_the_selection() {
+        for (left_out, excluded) in [
+            (tar_hardlink("d/h1", "d/f"), "d/h1"),
+            (tar_symlink("d/l", "f"), "d/l"),
+            (tar_dir("d/sub/"), "d/sub"),
+        ] {
+            let target = excluded.replacen('d', "s", 1);
+            let entries = [
+                tar_dir("d/"),
+                tar_file("d/f", b"data"),
+                left_out,
+                tar_symlink("s", "d"),
+                tar_hardlink("h2", &target),
+            ];
+            let config = config().try_add_exclude(excluded).unwrap();
 
-        views.assert_refused(why, &LEFT_OUT);
-        let error = views.extract.as_ref().unwrap_err();
-        assert!(error.to_string().contains(why), "{error}");
+            assert_left_out(&entries, &config, "selection");
+        }
     }
 
     /// The selection is named for a target it leaves out behind an archive link

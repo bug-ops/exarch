@@ -43,6 +43,19 @@ def deepFile (depth : Nat) : String :=
 #guard unmodeled keep (deepFile 33) == some true
 #guard unmodeled keep (deepFile 32) == some false
 
+/-- One `kind` link entry `l` whose target is `prelude` and then `depth` components, after a
+traversal entry that ends the run before it reaches the link. -/
+def deepLink (kind prelude : String) (depth : Nat) : String :=
+  "[{\"name\":\"../x\",\"kind\":\"file\",\"content\":\"x\"}," ++
+  "{\"name\":\"l\",\"kind\":\"" ++ kind ++ "\",\"target\":\"" ++
+  prelude ++ String.intercalate "/" (List.replicate depth "a") ++ "\"}]"
+
+-- Only a symlink target has a depth limit, and its `..` components do not count.
+#guard unmodeled keep (deepLink "symlink" "" 33) == some true
+#guard unmodeled keep (deepLink "symlink" "" 32) == some false
+#guard unmodeled keep (deepLink "symlink" "../" 32) == some false
+#guard unmodeled keep (deepLink "hardlink" "" 33) == some false
+
 -- Inside the domain: a plain file, a `..` name, and a landing that a strip empties.
 #guard unmodeled keep "[{\"name\":\"a\",\"kind\":\"file\",\"content\":\"x\"}]" == some false
 #guard unmodeled keep "[{\"name\":\"../a\",\"kind\":\"file\",\"content\":\"x\"}]" == some false

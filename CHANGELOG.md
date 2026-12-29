@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A hardlink whose target the extension allowlist leaves out is `SecurityViolation` (`Violation::HardlinkTargetExtensionSkipped`), not `InvalidArchive` (#1628).
 - `verify` checks the compression ratio of ZIP symlink data and can fail an archive it passed before (#1628).
 - A hardlink whose target the selection or allowlist leaves out is refused as left out, not as a nonexistent target (`InvalidArchive`), also when a file stands there in the destination (#1638).
+- `exarch-cli`: `extract --sandbox best-effort|require` refuses a destination whose parent directory is missing, before anything is created (#1633).
+- A hardlink to a hardlink, symlink or directory the selection leaves out, reached through an archive symlink or a stripped prefix, is `SecurityViolation`, not `InvalidArchive` (#1632).
+- The destination check refuses a directory or own-directory link that completes a dangling destination link when it is spelled in another case, also where extraction succeeded on a case-insensitive volume (#1634).
 
 ### Added
 
@@ -45,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependencies: `smallvec` 2.0, `rpassword` 8.0 (#1638).
 - TAR creation stores the modification time of symbolic links (#1638).
 - `exarch-cli`: a refused ZIP or 7z under `--sandbox` removes the destination it created; the parent is granted `REMOVE_DIR` for that (#1638).
+- Reduce the cost of collision tracking under a rewriting selection (#1593).
+- The destination check passes more runs that extraction completes (#1634).
+- CI creates a ZIP on a 128 KiB thread stack with a release wheel on glibc aarch64 (#1636).
 
 ### Fixed
 
@@ -69,6 +75,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows: cleanup after a failed run removes only the directories it made (#1638).
 - ZIP creation works on a 128 KiB thread stack in the Python extension on glibc aarch64 (#1638).
 - `create` leaves its previous output out when spelled in another case on Windows and case-insensitive Linux mounts (#1638).
+- `extract --force` and `check_destination` refuse, before anything is written, a symlink below an archive symlink and an occupant where an entry is written through an archive link that replaces a file (#1631).
+- A failed listing for extraction into a destination judges a link target against the destination and the earlier archive entries together (#1637).
+- The Lean oracle answers `unmodeled` for a symlink target deeper than `max_path_depth` (#1630).
 
 ## [0.15.0] - 2026-12-24
 

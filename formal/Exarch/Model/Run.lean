@@ -500,17 +500,14 @@ def linksThroughSymlink (cfg : Config) (pre : List Slot) (es : List Entry) (q : 
             | none => false)
       | .file _ | .dir | .symlink _ => false))
 
-/-- The landings of the file entries the selection leaves out. -/
+/-- The landings of the entries the selection leaves out, of every kind. -/
 def leftOutLandings (cfg : Config) (es : List Entry) : List Path :=
   es.filterMap (fun e =>
-    match e.kind with
-    | .file _ =>
-      if hasDotDot e.name || selected cfg (normComps e.name) then none
-      else landing cfg.rewrite e.kind (normComps e.name)
-    | .dir | .symlink _ | .hardlink _ => none)
+    if hasDotDot e.name || selected cfg (normComps e.name) then none
+    else landing cfg.rewrite e.kind (normComps e.name))
 
 /-- The halt of a hardlink whose landing `q` the run made nothing at and no admitted file entry
-claims: a left-out file landing there counts as not extracted (022 FR-032). A left-out landing at
+claims: a left-out entry landing there counts as not extracted (022 FR-032). A left-out landing at
 or below an archive symlink may lead to `q`, which needs link resolution. -/
 def nothingMade (cfg : Config) (es : List Entry) (q : Path) : Halt :=
   let left := leftOutLandings cfg es

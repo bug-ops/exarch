@@ -1597,20 +1597,29 @@ fn hardlink_target_regressions() -> Vec<RunCase> {
 }
 
 /// #1619: a target that a left-out file lands on is not extracted, also under a
-/// strip and over a file of the destination.
+/// strip and over a file of the destination; #1632: the same for a left-out
+/// hardlink, directory or symlink.
 fn left_out_target_regressions() -> Vec<RunCase> {
-    [Vec::new(), vec![pf("b")]]
-        .into_iter()
-        .map(|pre| {
-            with(
-                case(Existing::Refuse, Repeats::KeepFirst, Rewrite::Strip(1)),
-                &[],
-                &["a/b"],
-                pre,
-                vec![f("a/b"), h("b/h", "c/b")],
-            )
-        })
-        .collect()
+    let strip = |excluded, pre, entries| {
+        with(
+            case(Existing::Refuse, Repeats::KeepFirst, Rewrite::Strip(1)),
+            &[],
+            &[excluded],
+            pre,
+            entries,
+        )
+    };
+    vec![
+        strip("a/b", Vec::new(), vec![f("a/b"), h("b/h", "c/b")]),
+        strip("a/b", vec![pf("b")], vec![f("a/b"), h("b/h", "c/b")]),
+        strip(
+            "a/d/h1",
+            Vec::new(),
+            vec![f("x/f"), h("a/d/h1", "x/f"), h("b/h2", "b/d/h1")],
+        ),
+        strip("a/d", Vec::new(), vec![d("a/d/"), h("b/h", "b/d")]),
+        strip("a/l", Vec::new(), vec![s("a/l", "y"), h("b/h", "b/l")]),
+    ]
 }
 
 /// Shapes behind #1517 and #1527: what a hardlink under a strip says when the

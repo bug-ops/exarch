@@ -676,6 +676,63 @@ jobs:
           flags: exarch-python
           fail_ci_if_error: false
 
+  # ZIP creation on a 128 KiB thread stack (#1614): only a release wheel on
+  # glibc aarch64 tells a fitting stack from an overflowing one.
+  test-python-small-stack:
+    name: Test Python Small Stack (aarch64)
+    needs: [changes, format]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    if: |
+      always() &&
+      needs.changes.result == 'success' &&
+      (needs.format.result == 'success' || needs.format.result == 'skipped') &&
+      (needs.changes.outputs.python == 'true' ||
+      github.ref == 'refs/heads/main' ||
+      github.ref == 'refs/heads/develop')
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "python-small-stack"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.13.7
+
+      - name: Install dependencies
+        run: |
+          cd crates/exarch-python
+          uv export --locked --no-emit-project --only-group dev -o "$RUNNER_TEMP/python-dev-requirements.txt"
+          uv pip install --system --require-hashes --no-build -r "$RUNNER_TEMP/python-dev-requirements.txt"
+
+      - name: Build and install a release wheel
+        run: |
+          cd crates/exarch-python
+          maturin build --release --features abi3
+          uv pip install --system ../../target/wheels/*.whl
+
+      - name: Create a ZIP on a 128 KiB thread stack
+        env:
+          EXARCH_SMALL_STACK: '1'
+        run: |
+          cd crates/exarch-python
+          pytest tests/test_small_stack.py -v
+
   # Test Node.js bindings with coverage
   test-node:
     name: Test Node.js Bindings (Node ${{ matrix.node-version }})
@@ -1076,7 +1133,7 @@ jobs:
   # All checks passed
   ci-success:
     name: CI Success
-    needs: [pin-check, lockfile-cooldown, format, clippy, documentation, security, test, test-release, test-python, test-node, test-node-runtimes, msrv, msrv-statements, wasm, bench-build, fuzz-build, skills]
+    needs: [pin-check, lockfile-cooldown, format, clippy, documentation, security, test, test-release, test-python, test-python-small-stack, test-node, test-node-runtimes, msrv, msrv-statements, wasm, bench-build, fuzz-build, skills]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -1093,6 +1150,7 @@ jobs:
             "${{ needs.test.result }}"
             "${{ needs.test-release.result }}"
             "${{ needs.test-python.result }}"
+            "${{ needs.test-python-small-stack.result }}"
             "${{ needs.test-node.result }}"
             "${{ needs.test-node-runtimes.result }}"
             "${{ needs.msrv.result }}"

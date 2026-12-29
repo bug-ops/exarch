@@ -167,7 +167,7 @@ exarch extract --atomic --force archive.tar.gz /var/www/current
 | `--preserve-permissions` | false | Set archive file modes exactly instead of reducing them by the umask |
 | `--mark-propagation` | never | Copy the archive file's download-origin mark (macOS quarantine attribute, Windows Mark-of-the-Web) onto extracted files: `never` copies nothing, `when-marked` copies it when the archive bears one. A no-op on Linux |
 | `--repeated-paths` | keep-first | How an archive that names one path twice is handled (also accepted by `list` and `verify`): `keep-first` keeps the first copy and lets `--force` decide each repeat; `refuse` rejects the archive (`extract`, `list`) or reports it (`verify`) instead. With `--atomic` nothing is left behind |
-| `--sandbox` | off | Confine the process with Linux Landlock (Linux 5.19 or newer; also accepted by `list` and `verify`): `off`, `best-effort` (reports the outcome) or `require` (fails with `SandboxNotEnforced` unless fully enforced). Not combinable with `--atomic` |
+| `--sandbox` | off | Confine the process with Linux Landlock (Linux 5.19 or newer; also accepted by `list` and `verify`): `off`, `best-effort` (reports the outcome) or `require` (fails with `SandboxNotEnforced` unless fully enforced). Not combinable with `--atomic`. Unless `off`, the parent of the output directory must exist |
 | `--force` | false | Overwrite existing files |
 | `--atomic` | false | Extract atomically: write to a temp directory and rename into place on success, cleaning up on failure. The destination must be missing or empty (a non-empty one is refused with `OutputExists`). Combined with `--force`, the existing destination is renamed aside first, the new content renamed into its place second, and only once that swap succeeds is the old destination removed — a failure at any point leaves either the old or the new content in place under the destination name. |
 | `--include` | — | Act only on entries matching the pattern (repeatable; a component, a `tmp*` prefix, a `*.rs` suffix or a relative path); a pattern that matches no entry is an error. Also accepted by `list` and `verify` |
@@ -181,7 +181,7 @@ With `--allow-hardlinks`, a selection also affects hardlink targets. Under `--in
 > Only use `--allow-symlinks` and `--allow-hardlinks` with archives from trusted sources. These options can be exploited by malicious archives.
 
 > [!NOTE]
-> A TAR extracted into a destination that does not exist yet, under an existing parent directory, is read once and extracted atomically without `--atomic`: a refused archive leaves nothing behind and reports `writes: rolled_back`. A run that writes in place (ZIP, 7z, or an existing destination) keeps the entries it wrote, and removes the directories it created that are still empty; under `--sandbox` on Linux, where the destination is created before confinement, a failed ZIP or 7z run removes it again if its parent already existed (the parent is then granted empty-directory removal), and can leave empty directories if parents were missing.
+> A TAR extracted into a destination that does not exist yet, under an existing parent directory, is read once and extracted atomically without `--atomic`: a refused archive leaves nothing behind and reports `writes: rolled_back`. A run that writes in place (ZIP, 7z, or an existing destination) keeps the entries it wrote, and removes the directories it created that are still empty; under `--sandbox` on Linux, where the destination is created before confinement, a failed ZIP or 7z run removes it again (the parent is granted empty-directory removal).
 
 > [!IMPORTANT]
 > `--atomic --force` rejects a destination that is itself a symlink (or, on Windows, a junction/reparse point) — pass the resolved target path instead. It also refuses `.`, `..`, any directory that contains the working directory or the archive, a filesystem root, and any use of `--include`, `--exclude`, `--strip-components` or `--flatten`. On Unix it also requires read permission on the destination's parent directory (used to pin it by file descriptor for the swap); the destination itself does not need to be readable.
@@ -200,6 +200,8 @@ exarch extract --sandbox require archive.tar.gz out/
 ```
 
 `--sandbox` restricts the process with Linux Landlock so that a bug in a parser cannot write outside the destination. `best-effort` never fails the run and reports what the kernel enforced; `require` stops with `SandboxNotEnforced` (exit 1) before any entry is read unless the confinement is complete, and always does off Linux. Full enforcement needs Landlock ABI v3 (Linux 6.2); Linux 5.19 enforces part of it. `--json` adds a top-level `sandbox` object that says what was enforced. `create` does not accept the flag.
+
+With either mode, `extract` needs the parent of the output directory to exist, on every platform and for every format; a missing one is refused before anything is created (`mkdir -p` it first, or leave `--sandbox` off).
 
 ## Encrypted Archives
 

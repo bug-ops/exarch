@@ -368,7 +368,8 @@ impl ListedArchive {
     ///
     /// [`ArchiveError::DestinationOccupied`](crate::ArchiveError::DestinationOccupied)
     /// for an occupied landing; the typed symlink refusal the write phase gives
-    /// for a symlink among the parents or at a landing; the I/O error of a path
+    /// for a symlink among the parents or at a landing, or for a symlink entry
+    /// below a symlink the archive makes; the I/O error of a path
     /// that could not be inspected, which is never reported as a refusal; or
     /// [`ConfigProblem::NotADirectory`](crate::ConfigProblem::NotADirectory)
     /// when `dest` exists and is not a directory. A destination that does not

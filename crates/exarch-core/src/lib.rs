@@ -50,6 +50,7 @@ mod inspection;
 mod limit;
 mod listed;
 mod mark;
+mod path_index;
 mod path_text;
 mod pattern;
 mod reader;

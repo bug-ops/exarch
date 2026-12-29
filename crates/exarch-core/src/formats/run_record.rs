@@ -67,9 +67,11 @@ use std::path::PathBuf;
 
 use super::file_identity::FileIdentity;
 use super::file_identity::IdentityKey;
+use super::pinned_dir::EntryStatus;
 use super::pinned_dir::Leaf;
 use super::pinned_dir::VettedDir;
 use crate::ExistingFiles;
+use crate::security::fs_view::Occupant;
 
 /// The most landings a run records (4 Mi keys).
 const RECORD_CAP: usize = 4 * 1024 * 1024;
@@ -268,25 +270,17 @@ impl Trail {
         self.crossed
     }
 
-    /// Whether the entry `leaf` of `dir` is the file `file`, opened at
+    /// Whether the entry with `identity` at `rel` is the file `file`, opened at
     /// `file_rel`, or one of the symlinks on the way to it, so a hardlink
     /// there is over its own target.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the entry's identity cannot be read.
     pub(crate) fn passes(
         &self,
-        dir: &VettedDir,
-        leaf: Leaf<'_>,
+        identity: FileIdentity,
         rel: &Path,
         (file, file_rel): (&File, &Path),
-    ) -> io::Result<bool> {
-        let Some(identity) = dir.identity(leaf)? else {
-            return Ok(false);
-        };
+    ) -> bool {
         let key = key_for(identity, rel);
-        Ok(key == key_for(FileIdentity::of_file(file), file_rel) || self.followed.contains(&key))
+        key == key_for(FileIdentity::of_file(file), file_rel) || self.followed.contains(&key)
     }
 }
 
@@ -560,25 +554,31 @@ impl RunRecord {
         }
     }
 
-    /// The hardlink that copied from, or through, the entry `leaf` of `dir`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the entry's identity cannot be read.
-    pub(crate) fn source_of(
-        &self,
-        dir: &VettedDir,
-        leaf: Leaf<'_>,
-        rel: &Path,
-    ) -> io::Result<Option<LinkSource>> {
+    /// The hardlink that copied from, or through, the entry with `identity` at
+    /// `rel`.
+    pub(crate) fn source_of(&self, identity: FileIdentity, rel: &Path) -> Option<LinkSource> {
         let marks = self.marks.borrow();
-        let Some(marks) = marks.as_ref() else {
-            return Ok(None);
+        marks
+            .as_ref()?
+            .sources
+            .get(&key_for(identity, rel))
+            .cloned()
+    }
+
+    /// Marks the entry `held` at `rel`, which an entry was skipped over, unless
+    /// it is a directory or the run did not make it. Returns whether it marked.
+    pub(crate) fn mark_skipped(&self, held: &EntryStatus, rel: &Path) -> bool {
+        if held.occupant == Occupant::Directory
+            || self.maker_of(Some(held.identity), rel) == Maker::Foreign
+        {
+            return false;
+        }
+        let mut marks = self.marks.borrow_mut();
+        let Some(marks) = marks.as_mut() else {
+            return false;
         };
-        let Some(identity) = dir.identity(leaf)? else {
-            return Ok(None);
-        };
-        Ok(marks.sources.get(&key_for(identity, rel)).cloned())
+        marks.mark(held.identity, rel);
+        true
     }
 
     fn is_saturated(&self) -> bool {
@@ -619,13 +619,23 @@ impl RunRecord {
         if created.completeness == Completeness::Saturated {
             return Maker::Unknown;
         }
+        drop(created);
+        dir.identity(leaf)
+            .map_or(Maker::Unknown, |identity| self.maker_of(identity, rel))
+    }
+
+    /// [`maker`](Self::maker) of an occupant whose `identity` was read.
+    fn maker_of(&self, identity: Option<FileIdentity>, rel: &Path) -> Maker {
+        let created = self.created.borrow();
+        if created.completeness == Completeness::Saturated {
+            return Maker::Unknown;
+        }
         // A held key proves the run made the occupant even in a lossy record,
         // so `Run` is exactly `created_here`; lossiness only withdraws
         // "foreign".
-        match dir.identity(leaf) {
-            Err(_) => Maker::Unknown,
-            Ok(None) => Maker::Foreign,
-            Ok(Some(identity)) => match key_for(identity, rel) {
+        match identity {
+            None => Maker::Foreign,
+            Some(identity) => match key_for(identity, rel) {
                 key if created.keys.contains(&key) => Maker::Run,
                 _ if created.completeness == Completeness::Lossy => Maker::Unknown,
                 LandingKey::Identity(_) => Maker::Foreign,

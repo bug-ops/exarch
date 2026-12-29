@@ -34,6 +34,11 @@
 //! is granted `REMOVE_DIR` only, so a confined process can, beneath the
 //! destination's parent and at any depth, remove empty directories.
 //!
+//! A sandboxed `extract` refuses a destination whose parent is missing
+//! ([`require_parent`]), in every format, before anything is created: removing
+//! missing parents again after a failed run would need a grant on the deepest
+//! existing directory, which covers its whole subtree.
+//!
 //! Nothing is granted on the temporary directory: `--decode-reuse temp-file`
 //! cannot create its spool there, and core then decodes again instead of
 //! reusing, so the result is the same and only the optimisation is lost.
@@ -57,11 +62,14 @@
 )]
 
 use std::fmt;
+use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroU8;
 use std::path::Path;
 use std::path::PathBuf;
 
+use exarch_core::ArchiveError;
+use exarch_core::DestinationStep;
 use exarch_core::StagingReservation;
 use serde::Serialize;
 
@@ -86,7 +94,8 @@ pub struct SandboxArgs {
     /// Confine the process with Linux Landlock so a bug cannot write outside
     /// the destination: `off` (default), `best-effort` (report the outcome)
     /// or `require` (fail unless fully enforced). Linux 5.19 or newer; not
-    /// combinable with `--atomic`
+    /// combinable with `--atomic`. With any mode but `off`, `extract` needs
+    /// the parent of the output directory to exist, on every platform
     #[arg(
         id = "sandbox",
         long = "sandbox",
@@ -334,6 +343,42 @@ impl DirectoryId {
     }
 }
 
+/// The directory `path` is created in: `.` for a bare name, `None` for a root.
+fn parent_of(path: &Path) -> Option<&Path> {
+    let parent = path.parent()?;
+    Some(if parent.is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })
+}
+
+/// Refuses, for a run with `--sandbox`, a destination whose parent does not
+/// exist. The rule follows the flag and not what the host can enforce, so a
+/// command behaves the same on every platform.
+///
+/// A parent that exists but is unusable (a file, no search permission) is left
+/// to the run, which reports it as an unsandboxed one does.
+///
+/// # Errors
+///
+/// `DestinationNotAccessible` at the `create` step, with `NotFound`.
+pub fn require_parent(output_dir: &Path) -> Result<(), ArchiveError> {
+    let missing =
+        parent_of(output_dir).is_some_and(|parent| matches!(parent.try_exists(), Ok(false)));
+    (!missing).ok_or_else(|| ArchiveError::DestinationNotAccessible {
+        path: output_dir.to_path_buf(),
+        step: DestinationStep::Create,
+        error: io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{} does not create missing parent directories; create them first",
+                Flag::Sandbox.long()
+            ),
+        ),
+    })
+}
+
 /// A destination the run created in an existing parent. Its confinement may
 /// remove it again, so a failed run leaves nothing, as an unsandboxed one does.
 #[derive(Debug)]
@@ -348,12 +393,7 @@ impl CreatedDestination {
     /// `None` when it cannot be identified and so must not be removed.
     #[must_use]
     pub fn record(output_dir: &Path) -> Option<Self> {
-        let parent = output_dir.parent()?;
-        let parent = if parent.is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
+        let parent = parent_of(output_dir)?;
         Some(Self {
             identity: DirectoryId::of(output_dir)?,
             path: output_dir.to_path_buf(),

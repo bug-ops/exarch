@@ -53,6 +53,21 @@ def linked (c : String) : Except Fail St → Bool
   | .ok s => holdsFile s ["h"] c
   | .error _ => false
 
+/-- `Skip` with one component stripped, `excluded` left out. -/
+def strip1Without (excluded : String) : Config :=
+  match Exarch.Pattern.parse excluded.toList with
+  | .ok shape => { strip1 with excludes := [shape] }
+  | .error _ => strip1
+
+-- A left-out entry of any kind makes its landing not extracted, not absent (022 FR-032).
+#guard refusedAt .hardlinkTargetNotExtracted 2
+  (run (strip1Without "a/d/h1") []
+    [⟨"x/f", .file "F"⟩, ⟨"a/d/h1", .hardlink "x/f"⟩, ⟨"b/h2", .hardlink "b/d/h1"⟩])
+#guard refusedAt .hardlinkTargetNotExtracted 1
+  (run (strip1Without "a/d") [] [⟨"a/d/", .dir⟩, ⟨"b/h", .hardlink "b/d"⟩])
+#guard refusedAt .hardlinkTargetNotExtracted 1
+  (run (strip1Without "a/l") [] [⟨"a/l", .symlink "y"⟩, ⟨"b/h", .hardlink "b/l"⟩])
+
 -- #1527 A: a directory the archive implies, already in the destination (022 FR-032).
 #guard refusedAt .hardlinkTargetDirectory 0
   (run strip1 [⟨["a"], .dir .named, false⟩, ⟨["a", "b"], .file "B", false⟩]

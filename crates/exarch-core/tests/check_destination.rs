@@ -12,6 +12,10 @@
 mod sink_support;
 
 use std::assert_matches;
+#[cfg(unix)]
+use std::io::Cursor;
+#[cfg(unix)]
+use std::num::NonZero;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -23,6 +27,8 @@ use exarch_core::DecodeReuse;
 use exarch_core::DestinationCheck;
 #[cfg(unix)]
 use exarch_core::Disposition;
+#[cfg(unix)]
+use exarch_core::EntrySelection;
 use exarch_core::ExistingFiles;
 use exarch_core::ExtractRequest;
 use exarch_core::ExtractionOptions;
@@ -31,6 +37,10 @@ use exarch_core::ListedArchive;
 #[cfg(unix)]
 use exarch_core::ManifestEntryKind;
 use exarch_core::SecurityConfig;
+#[cfg(unix)]
+use exarch_core::SkipKind;
+#[cfg(unix)]
+use exarch_core::StripComponents;
 #[cfg(unix)]
 use proptest::prelude::*;
 use sink_support::tar_archive;
@@ -529,15 +539,77 @@ fn assert_extractable(
     occupy: fn(&Path),
 ) {
     let config = SecurityConfig::default().with_allow_symlinks(true);
-    let (_dir, archive, listed) = listed(entries, &config);
+    assert_extractable_with(&config, entries, check, existing, occupy);
+}
+
+#[cfg(unix)]
+#[track_caller]
+fn assert_extractable_with(
+    config: &SecurityConfig,
+    entries: &[Vec<u8>],
+    check: DestinationCheck,
+    existing: ExistingFiles,
+    occupy: fn(&Path),
+) {
+    let (_dir, archive, listed) = listed(entries, config);
     let dest = TempDir::new().unwrap();
     occupy(dest.path());
 
     listed.check_destination(dest.path(), check).unwrap();
-    ExtractRequest::new(&config)
+    ExtractRequest::new(config)
         .with_options(ExtractionOptions::default().with_existing_files(existing))
         .extract(&archive, dest.path())
         .unwrap();
+}
+
+/// The check passes in both modes, and each extraction succeeds.
+#[cfg(unix)]
+#[track_caller]
+fn assert_extractable_in_both_modes(
+    config: &SecurityConfig,
+    entries: &[Vec<u8>],
+    occupy: fn(&Path),
+) {
+    for (check, existing) in [
+        (DestinationCheck::Vacant, ExistingFiles::Refuse),
+        (DestinationCheck::Replaceable, ExistingFiles::Overwrite),
+    ] {
+        assert_extractable_with(config, entries, check, existing, occupy);
+    }
+}
+
+/// The check refuses before anything is written, with the refusal extraction
+/// itself gives.
+#[cfg(unix)]
+#[track_caller]
+fn assert_refused_like_extraction(entries: &[Vec<u8>], occupy: fn(&Path)) {
+    let config = SecurityConfig::default().with_allow_symlinks(true);
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("a.tar");
+    std::fs::write(&archive, tar_archive(entries)).unwrap();
+    let dest = TempDir::new().unwrap();
+    occupy(dest.path());
+    std::fs::write(dest.path().join("notes.txt"), b"old").unwrap();
+
+    let checked = ListRequest::new(&config)
+        .for_extraction(&archive, DecodeReuse::default())
+        .and_then(|listed| listed.check_destination(dest.path(), DestinationCheck::Replaceable));
+
+    let Err(refusal) = checked else {
+        panic!("the check passed a symlink below a symlink");
+    };
+    assert_eq!(
+        std::fs::read(dest.path().join("notes.txt")).unwrap(),
+        b"old"
+    );
+    let written = ExtractRequest::new(&config)
+        .with_options(ExtractionOptions::default().with_existing_files(ExistingFiles::Overwrite))
+        .extract(&archive, dest.path())
+        .unwrap_err();
+    assert!(
+        written.to_string().contains(&refusal.to_string()),
+        "check: {refusal}; extraction: {written}"
+    );
 }
 
 #[cfg(unix)]
@@ -551,6 +623,8 @@ fn a_dangling_destination_link_an_earlier_entry_completes_passes() {
     for entries in [
         [tar_dir("c/"), tar_dir("s/")],
         [tar_dir("c/"), tar_file("s/x", b"x")],
+        // No `c/` entry: extraction creates `c` as the parent of the file.
+        [tar_file("c/a.txt", b"x"), tar_file("s/x", b"x")],
     ] {
         assert_extractable(
             &entries,
@@ -564,6 +638,123 @@ fn a_dangling_destination_link_an_earlier_entry_completes_passes() {
             ExistingFiles::Overwrite,
             dangling_link_to_c,
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_completed_link_may_be_spelled_from_its_own_directory() {
+    let config = SecurityConfig::default().with_allow_symlinks(true);
+    assert_extractable_in_both_modes(&config, &[tar_dir("c/"), tar_file("s/x", b"x")], |dest| {
+        std::os::unix::fs::symlink("./c", dest.join("s")).unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stripped_archive_completes_a_dangling_destination_link() {
+    let strip = StripComponents::new(NonZero::new(1).unwrap(), NonZero::new(32).unwrap()).unwrap();
+    let config = SecurityConfig::default()
+        .with_allow_symlinks(true)
+        .with_selection(EntrySelection::default().with_strip(Some(strip)));
+
+    for entries in [
+        vec![tar_dir("p/c/"), tar_file("p/s/x", b"x")],
+        vec![
+            tar_dir("p/"),
+            tar_file("p/c/a", b"x"),
+            tar_file("p/s/x", b"x"),
+        ],
+        vec![tar_file("n", b"x"), tar_dir("p/c/"), tar_dir("p/s/")],
+    ] {
+        assert_extractable_in_both_modes(&config, &entries, dangling_link_to_c);
+    }
+}
+
+/// On a case-sensitive volume `C` is not the directory `s` leads to, and `S`
+/// is not the link the archive makes.
+#[cfg(unix)]
+#[test]
+fn a_completion_or_own_directory_link_in_another_case_is_refused_up_front() {
+    let config = SecurityConfig::default().with_allow_symlinks(true);
+    let cases: [(_, fn(&Path)); 2] = [
+        (
+            vec![
+                tar_file("notes.txt", b"new"),
+                tar_dir("C/"),
+                tar_file("s/x", b"x"),
+            ],
+            dangling_link_to_c,
+        ),
+        (
+            vec![
+                tar_file("notes.txt", b"new"),
+                tar_symlink("s", "."),
+                tar_dir("S/"),
+            ],
+            |dest| std::fs::write(dest.join("S"), b"old").unwrap(),
+        ),
+    ];
+    for (entries, occupy) in cases {
+        let (_dir, _, listed) = listed(&entries, &config);
+        let dest = TempDir::new().unwrap();
+        occupy(dest.path());
+        std::fs::write(dest.path().join("notes.txt"), b"old").unwrap();
+
+        listed
+            .check_destination(dest.path(), DestinationCheck::Replaceable)
+            .unwrap_err();
+    }
+}
+
+/// An entry of a 7z archive written as one solid block: a directory has no
+/// data.
+#[cfg(unix)]
+fn solid_sevenz(names: &[&str]) -> Vec<u8> {
+    let mut writer = sevenz_rust2::ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    let (entries, readers) = names
+        .iter()
+        .map(|name| {
+            let (entry, data): (_, &[u8]) = if name.ends_with('/') {
+                let dir = name.trim_end_matches('/');
+                (sevenz_rust2::ArchiveEntry::new_directory(dir), b"")
+            } else {
+                (sevenz_rust2::ArchiveEntry::new_file(name), b"x")
+            };
+            (entry, sevenz_rust2::SourceReader::from(Cursor::new(data)))
+        })
+        .unzip();
+    writer.push_archive_entries(entries, readers).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+/// The check follows the listing order, so a solid block must write a
+/// directory listed between two of its files between them.
+#[cfg(unix)]
+#[test]
+fn a_solid_sevenz_completes_a_dangling_destination_link_in_listing_order() {
+    let config = SecurityConfig::default()
+        .with_allow_symlinks(true)
+        .with_allow_solid_archives(true);
+    for names in [["n", "c/", "s/x"], ["c/a", "n", "s/x"]] {
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("a.7z");
+        std::fs::write(&archive, solid_sevenz(&names)).unwrap();
+        let listed = ListRequest::new(&config)
+            .for_extraction(&archive, DecodeReuse::default())
+            .unwrap();
+        let dest = TempDir::new().unwrap();
+        dangling_link_to_c(dest.path());
+
+        listed
+            .check_destination(dest.path(), DestinationCheck::Replaceable)
+            .unwrap();
+        ExtractRequest::new(&config)
+            .with_options(
+                ExtractionOptions::default().with_existing_files(ExistingFiles::Overwrite),
+            )
+            .extract(&archive, dest.path())
+            .unwrap();
     }
 }
 
@@ -630,7 +821,6 @@ fn a_dangling_destination_link_passes_only_a_directory_completed_by_one() {
 #[cfg(unix)]
 #[test]
 fn a_symlink_below_a_destination_link_is_refused_as_extraction_refuses_it() {
-    let config = SecurityConfig::default().with_allow_symlinks(true);
     let destination_link: [fn(&Path); 2] = [dangling_link_to_c, |dest| {
         std::fs::create_dir(dest.join("c")).unwrap();
         dangling_link_to_c(dest);
@@ -642,37 +832,238 @@ fn a_symlink_below_a_destination_link_is_refused_as_extraction_refuses_it() {
         .flat_map(|link| destination_link.map(|occupy| (link, occupy)))
     {
         let entries = [tar_dir("c/"), tar_file("notes.txt", b"new"), link.clone()];
-        let dir = TempDir::new().unwrap();
-        let archive = dir.path().join("a.tar");
-        std::fs::write(&archive, tar_archive(&entries)).unwrap();
+        assert_refused_like_extraction(&entries, occupy);
+    }
+}
+
+/// The write phase makes no link below a symlink of the archive either.
+#[cfg(unix)]
+#[test]
+fn a_symlink_below_an_archive_symlink_is_refused_as_extraction_refuses_it() {
+    let notes = || tar_file("notes.txt", b"new");
+    let cases = [
+        vec![
+            tar_dir("d/"),
+            tar_symlink("s", "d"),
+            notes(),
+            tar_symlink("s/l", "x"),
+        ],
+        vec![tar_symlink("s", "."), notes(), tar_symlink("s/l", "x")],
+        // The link replaces the file only under `Overwrite`.
+        vec![
+            tar_dir("d/"),
+            tar_file("s", b"x"),
+            tar_symlink("s", "d"),
+            notes(),
+            tar_symlink("s/l", "x"),
+        ],
+        vec![
+            tar_dir("d/sub/"),
+            tar_symlink("a/s", "../d"),
+            notes(),
+            tar_symlink("a/s/sub/l", "x"),
+        ],
+    ];
+    for entries in cases {
+        assert_refused_like_extraction(&entries, |_| {});
+    }
+    // Only the destination has `d`, so the listing alone refuses `s/x` first,
+    // which extraction writes.
+    assert_refused_like_extraction(
+        &[
+            tar_symlink("s", "d"),
+            tar_file("s/x", b"x"),
+            notes(),
+            tar_symlink("s/l", "x"),
+        ],
+        |dest| std::fs::create_dir(dest.join("d")).unwrap(),
+    );
+}
+
+/// An overwrite run puts the link in the place of the file and writes below it,
+/// which a listing that keeps the file never lands. The check names where the
+/// entry lands, extraction the path through the link that is not there yet.
+#[cfg(unix)]
+#[test]
+fn what_is_written_through_a_link_that_replaced_a_file_is_checked() {
+    let config = SecurityConfig::default().with_allow_symlinks(true);
+    let cases: [(_, fn(&Path)); 2] = [
+        (tar_file("s/x", b"x"), |dest| {
+            std::fs::create_dir_all(dest.join("d/x")).unwrap();
+        }),
+        (tar_dir("s/x/"), |dest| {
+            std::fs::create_dir(dest.join("d")).unwrap();
+            std::fs::write(dest.join("d/x"), b"old").unwrap();
+        }),
+    ];
+    for (below, occupy) in cases {
+        let entries = [
+            tar_dir("d/"),
+            tar_file("s", b"x"),
+            tar_symlink("s", "d"),
+            tar_file("notes.txt", b"new"),
+            below,
+        ];
+        let (_dir, archive, listed) = listed(&entries, &config);
         let dest = TempDir::new().unwrap();
-        occupy(dest.path());
         std::fs::write(dest.path().join("notes.txt"), b"old").unwrap();
+        occupy(dest.path());
 
-        let checked = ListRequest::new(&config)
-            .for_extraction(&archive, DecodeReuse::default())
-            .and_then(|listed| {
-                listed.check_destination(dest.path(), DestinationCheck::Replaceable)
-            });
+        let refused = listed
+            .check_destination(dest.path(), DestinationCheck::Replaceable)
+            .unwrap_err();
 
-        let Err(refusal) = checked else {
-            panic!("the check passed a symlink below a symlink");
-        };
+        assert!(refused.to_string().contains("d/x"), "{refused}");
         assert_eq!(
             std::fs::read(dest.path().join("notes.txt")).unwrap(),
             b"old"
         );
-        let written = ExtractRequest::new(&config)
+        ExtractRequest::new(&config)
             .with_options(
                 ExtractionOptions::default().with_existing_files(ExistingFiles::Overwrite),
             )
             .extract(&archive, dest.path())
             .unwrap_err();
-        assert!(
-            written.to_string().contains(&refusal.to_string()),
-            "check: {refusal}; extraction: {written}"
+    }
+}
+
+/// An overwrite run puts a directory at `d/l` through the link `s`, so only the
+/// tree of a skip-existing run has the link `d/l` that `d/l/y` is below. Both
+/// runs fail after writing.
+#[cfg(unix)]
+#[test]
+fn a_link_below_a_link_only_a_skip_existing_run_makes_is_refused() {
+    let config = SecurityConfig::default().with_allow_symlinks(true);
+    let (_dir, archive, listed) = listed(
+        &[
+            tar_dir("d/"),
+            tar_file("s", b"x"),
+            tar_symlink("s", "d"),
+            tar_dir("s/l/"),
+            tar_symlink("d/l", "x"),
+            tar_symlink("d/l/y", "z"),
+        ],
+        &config,
+    );
+    let dest = TempDir::new().unwrap();
+
+    listed
+        .check_destination(dest.path(), DestinationCheck::Replaceable)
+        .unwrap_err();
+
+    for existing in [ExistingFiles::Skip, ExistingFiles::Overwrite] {
+        let dest = TempDir::new().unwrap();
+        ExtractRequest::new(&config)
+            .with_options(ExtractionOptions::default().with_existing_files(existing))
+            .extract(&archive, dest.path())
+            .unwrap_err();
+    }
+}
+
+/// A skip-existing run leaves the directory where the link would go, so a link
+/// below it is one below a directory.
+#[cfg(unix)]
+#[test]
+fn a_link_below_a_directory_a_later_link_does_not_replace_passes() {
+    let config = SecurityConfig::default().with_allow_symlinks(true);
+    assert_extractable_with(
+        &config,
+        &[
+            tar_dir("d/"),
+            tar_dir("s/"),
+            tar_symlink("s", "d"),
+            tar_symlink("s/l", "x"),
+        ],
+        DestinationCheck::Replaceable,
+        ExistingFiles::Skip,
+        |_| {},
+    );
+}
+
+/// Fails unless the check and an extraction into a destination `occupy` set up
+/// agree on whether the run succeeds.
+#[cfg(unix)]
+fn assert_agrees_with_extraction(entries: &[Vec<u8>], occupy: impl Fn(&Path)) {
+    let config = SecurityConfig::default().with_allow_symlinks(true);
+    let (_dir, archive, listed) = listed(entries, &config);
+    let dest = TempDir::new().unwrap();
+    occupy(dest.path());
+
+    let checked = listed.check_destination(dest.path(), DestinationCheck::Replaceable);
+    let extracted = ExtractRequest::new(&config)
+        .with_options(ExtractionOptions::default().with_existing_files(ExistingFiles::Overwrite))
+        .extract(&archive, dest.path());
+
+    assert_eq!(
+        checked.is_ok(),
+        extracted.is_ok(),
+        "check: {checked:?}; extraction: {extracted:?}"
+    );
+}
+
+/// `lib` is below the link `Lib` only on a volume that folds case.
+#[cfg(unix)]
+#[test]
+fn a_link_below_another_case_of_an_archive_link_is_judged_by_the_volume() {
+    assert_agrees_with_extraction(
+        &[tar_symlink("Lib", "."), tar_symlink("lib/x", "d")],
+        |_| {},
+    );
+    assert_agrees_with_extraction(
+        &[
+            tar_dir("d/"),
+            tar_file("S", b"x"),
+            tar_symlink("S", "d"),
+            tar_file("s/x", b"x"),
+        ],
+        |dest| std::fs::create_dir_all(dest.join("d/x")).unwrap(),
+    );
+}
+
+/// The directory lands where the run has already put the link, not on the file
+/// the destination holds there now.
+#[cfg(unix)]
+#[test]
+fn an_overwrite_landing_at_a_listed_path_is_not_judged_again() {
+    assert_agrees_with_extraction(
+        &[tar_file("s", b"x"), tar_symlink("s", "."), tar_dir("s/s/")],
+        |dest| std::fs::write(dest.join("s"), b"old").unwrap(),
+    );
+}
+
+/// The check looks where the entry itself is written, so it agrees with
+/// extraction on a volume that keeps `S` apart from the link `s` and on one
+/// that does not.
+#[cfg(unix)]
+#[test]
+fn an_entry_through_another_case_of_an_archive_link_is_judged_as_extraction_writes_it() {
+    let config = SecurityConfig::default().with_allow_symlinks(true);
+    let entries = [
+        tar_file("notes.txt", b"new"),
+        tar_symlink("s", "."),
+        tar_file("S/x", b"x"),
+    ];
+    let (_dir, archive, listed) = listed(&entries, &config);
+    let dest = TempDir::new().unwrap();
+    std::fs::write(dest.path().join("notes.txt"), b"old").unwrap();
+    std::fs::write(dest.path().join("S"), b"old").unwrap();
+
+    let checked = listed.check_destination(dest.path(), DestinationCheck::Replaceable);
+    if checked.is_err() {
+        assert_eq!(
+            std::fs::read(dest.path().join("notes.txt")).unwrap(),
+            b"old"
         );
     }
+    let extracted = ExtractRequest::new(&config)
+        .with_options(ExtractionOptions::default().with_existing_files(ExistingFiles::Overwrite))
+        .extract(&archive, dest.path());
+
+    assert_eq!(
+        checked.is_ok(),
+        extracted.is_ok(),
+        "check: {checked:?}; extraction: {extracted:?}"
+    );
 }
 
 /// Each run reaches the link before its directory is there, or writes
@@ -715,24 +1106,50 @@ fn name() -> impl Strategy<Value = &'static str> {
     ])
 }
 
+/// An archive entry before the prefix a stripped run takes away is put on it.
 #[cfg(unix)]
-fn entry() -> impl Strategy<Value = Vec<u8>> {
+#[derive(Debug, Clone, Copy)]
+enum Planned {
+    Dir(&'static str),
+    File(&'static str),
+    Symlink(&'static str, &'static str),
+    Hardlink(&'static str, &'static str),
+}
+
+#[cfg(unix)]
+impl Planned {
+    fn tar(self, prefix: &str) -> Vec<u8> {
+        let under = |name: &str| format!("{prefix}{name}");
+        match self {
+            Self::Dir(name) => tar_dir(&under(name)),
+            Self::File(name) => tar_file(&under(name), b"x"),
+            // A symlink target is written as it is; a hardlink target is
+            // stripped like a name.
+            Self::Symlink(name, to) => tar_symlink(&under(name), to),
+            Self::Hardlink(name, to) => tar_hardlink(&under(name), &under(to)),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn entry() -> impl Strategy<Value = Planned> {
     let target = prop::sample::select(vec![".", ".", "c", "t", "x", "n", "c/x"]);
     prop_oneof![
-        5 => name().prop_map(tar_dir),
-        4 => name().prop_map(|name| tar_file(name, b"x")),
-        2 => (name(), target.clone()).prop_map(|(name, to)| tar_symlink(name, to)),
-        1 => (name(), target).prop_map(|(name, to)| tar_hardlink(name, to)),
+        5 => name().prop_map(Planned::Dir),
+        4 => name().prop_map(Planned::File),
+        1 => Just(Planned::File("c/a")),
+        2 => (name(), target.clone()).prop_map(|(name, to)| Planned::Symlink(name, to)),
+        1 => (name(), target).prop_map(|(name, to)| Planned::Hardlink(name, to)),
     ]
 }
 
 /// Entries that start a run off the way an admitted one does.
 #[cfg(unix)]
-fn opening() -> impl Strategy<Value = Vec<Vec<u8>>> {
+fn opening() -> impl Strategy<Value = Vec<Planned>> {
     prop::sample::select(vec![
         Vec::new(),
-        vec![tar_dir("c")],
-        vec![tar_symlink("c", "."), tar_dir("c")],
+        vec![Planned::Dir("c")],
+        vec![Planned::Symlink("c", "."), Planned::Dir("c")],
     ])
 }
 
@@ -759,34 +1176,48 @@ proptest! {
         rest in prop::collection::vec(entry(), 1..5),
         dangling in any::<bool>(),
         overwrite in any::<bool>(),
+        dotted in any::<bool>(),
+        stripped in any::<bool>(),
     ) {
-        let config = SecurityConfig::default()
+        let mut config = SecurityConfig::default()
             .with_allow_symlinks(true)
             .with_allow_hardlinks(true);
+        let prefix = if stripped {
+            let strip = StripComponents::new(NonZero::new(1).unwrap(), NonZero::new(32).unwrap())
+                .unwrap();
+            config = config.with_selection(EntrySelection::default().with_strip(Some(strip)));
+            "p/"
+        } else {
+            ""
+        };
         let (check, existing) = if overwrite {
             (DestinationCheck::Replaceable, ExistingFiles::Overwrite)
         } else {
             (DestinationCheck::Vacant, ExistingFiles::Refuse)
         };
         entries.extend(rest);
+        let bytes: Vec<_> = entries.iter().map(|planned| planned.tar(prefix)).collect();
         let dir = TempDir::new().unwrap();
         let archive = dir.path().join("a.tar");
-        std::fs::write(&archive, tar_archive(&entries)).unwrap();
+        std::fs::write(&archive, tar_archive(&bytes)).unwrap();
         let Ok(listed) = ListRequest::new(&config).for_extraction(&archive, DecodeReuse::default())
         else {
             return Ok(());
         };
         let dest = TempDir::new().unwrap();
         if dangling {
-            dangling_link_to_c(dest.path());
+            let target = if dotted { "./c" } else { "c" };
+            std::os::unix::fs::symlink(target, dest.path().join("s")).unwrap();
         } else {
             std::fs::write(dest.path().join("c"), b"old").unwrap();
         }
         // The check judges only the entries the listing has extraction write.
-        let complete = listed
-            .manifest()
-            .dispositions(&config)
-            .all(|(_, disposition)| matches!(disposition, Disposition::Extract(_)));
+        let complete = listed.manifest().dispositions(&config).all(|(_, disposition)| {
+            matches!(
+                disposition,
+                Disposition::Extract(_) | Disposition::Skip(SkipKind::StrippedAway)
+            )
+        });
         let refused = listed
             .manifest()
             .landing_paths(&config)
@@ -799,6 +1230,10 @@ proptest! {
             .with_options(ExtractionOptions::default().with_existing_files(existing))
             .extract(&archive, dest.path());
 
-        prop_assert!(outcome.is_ok(), "{dangling} {overwrite} {:?} {:?}", listed.manifest().entries().iter().map(|e| (e.path.clone(), format!("{:?}", e.kind))).collect::<Vec<_>>(), outcome.err().map(|e| e.to_string()));
+        prop_assert!(
+            outcome.is_ok(),
+            "{dangling} {overwrite} {dotted} {stripped} {entries:?} {:?}",
+            outcome.err().map(|e| e.to_string())
+        );
     }
 }

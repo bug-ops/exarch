@@ -2073,6 +2073,66 @@ fn test_force_still_refuses_a_non_directory_at_an_implied_parent_before_writing(
     assert_eq!(std::fs::read(out.join("a")).expect("kept"), b"file");
 }
 
+/// A link below a link of the archive itself is refused before `--force`
+/// overwrites anything (#1631).
+#[cfg(unix)]
+#[test]
+fn test_force_refuses_a_link_below_an_archive_link_before_writing() {
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let archive = temp.path().join("l.tar");
+    tar_entries_archive(
+        &archive,
+        &[
+            ("d/", tar::EntryType::Directory, ""),
+            ("s", tar::EntryType::Symlink, "d"),
+            ("notes.txt", tar::EntryType::Regular, ""),
+            ("s/l", tar::EntryType::Symlink, "x"),
+        ],
+    );
+    let out = temp.path().join("out");
+    std::fs::create_dir(&out).expect("create destination");
+    std::fs::write(out.join("notes.txt"), "old").expect("occupant file");
+
+    exarch_cmd()
+        .args(["extract", "--allow-symlinks", "--force"])
+        .arg(&archive)
+        .arg(&out)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("s/l"));
+
+    assert_eq!(std::fs::read(out.join("notes.txt")).expect("kept"), b"old");
+    assert!(!out.join("d").exists(), "nothing may be written first");
+}
+
+/// The directory a dangling destination link leads to may be one extraction
+/// creates as the parent of a file, as the library extracts it (#1634).
+#[cfg(unix)]
+#[test]
+fn test_extract_completes_a_dangling_link_through_an_implied_parent() {
+    let temp = TempDir::new().expect("failed to create temp dir");
+    let archive = temp.path().join("c.tar");
+    tar_entries_archive(
+        &archive,
+        &[
+            ("c/a.txt", tar::EntryType::Regular, ""),
+            ("s/x", tar::EntryType::Regular, ""),
+        ],
+    );
+    let out = temp.path().join("out");
+    std::fs::create_dir(&out).expect("create destination");
+    std::os::unix::fs::symlink("c", out.join("s")).expect("dangling link");
+
+    exarch_cmd()
+        .args(["extract", "--allow-symlinks"])
+        .arg(&archive)
+        .arg(&out)
+        .assert()
+        .success();
+
+    assert_eq!(std::fs::read(out.join("c/x")).expect("written"), b"x");
+}
+
 /// Under `--force` a symlink sitting at a file landing is refused, never
 /// replaced and never written through to its target.
 #[cfg(unix)]

@@ -61,7 +61,6 @@ use crate::formats::pinned_dir::PinnedRoot;
 use crate::formats::pinned_dir::TempFileGuard;
 use crate::formats::pinned_dir::TempLeaf;
 use crate::formats::pinned_dir::VettedDir;
-use crate::formats::run_record::Maker;
 use crate::formats::short_name;
 use crate::formats::source_fault::ReadFaults;
 use crate::formats::tar::sparse_expand::SparseExpand;
@@ -484,15 +483,12 @@ pub(crate) fn mark_skipped_over(
     rel: &Path,
 ) -> Result<bool> {
     let record = root.created();
-    let marked = record.tracks_collisions()
-        && dir
-            .probe(leaf)?
-            .is_some_and(|held| held != Occupant::Directory)
-        && record.maker(dir, leaf, rel) != Maker::Foreign;
-    if marked {
-        record.mark_collision(dir, leaf, rel)?;
+    if !record.tracks_collisions() {
+        return Ok(false);
     }
-    Ok(marked)
+    Ok(dir
+        .status(leaf)?
+        .is_some_and(|held| record.mark_skipped(&held, rel)))
 }
 
 /// Counts one written file and its bytes, and reports the bytes to `progress`

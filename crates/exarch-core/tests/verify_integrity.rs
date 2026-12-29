@@ -1195,3 +1195,44 @@ fn zip_entry_dropped_for_its_path_is_an_integrity_gap() {
     let plain = verify(&path, VerificationOptions::default());
     assert!(plain.integrity_gaps().is_none());
 }
+
+#[test]
+fn files_left_out_are_not_charged_to_the_size_limits() {
+    let dir = TempDir::new().unwrap();
+    let big = vec![b'x'; 100];
+    let entries: &[(&str, &[u8])] = &[("big.bin", big.as_slice()), ("a.txt", b"abc")];
+    let archives = [
+        write(&dir, "a.tar", &tar_fixtures::plain(entries)),
+        write(&dir, "a.zip", &zip_fixtures::stored(entries)),
+        write(
+            &dir,
+            "a.7z",
+            &sevenz_fixtures::solid(entries, vec![sevenz_fixtures::copy()]),
+        ),
+    ];
+    let left_out = [
+        solid_config().try_add_exclude("big.bin").unwrap(),
+        solid_config().try_add_allowed_extension("txt").unwrap(),
+    ];
+    let limits: [fn(SecurityConfig) -> SecurityConfig; 2] = [
+        |config| config.with_max_file_size(exarch_core::non_zero!(10)),
+        |config| config.with_max_total_size(exarch_core::non_zero!(10)),
+    ];
+    for path in &archives {
+        for config in &left_out {
+            for limit in limits {
+                let report = VerifyRequest::new(&limit(config.clone()))
+                    .with_options(default_integrity())
+                    .verify(path)
+                    .unwrap();
+                assert_eq!(
+                    (report.status(), report.integrity_status()),
+                    (VerificationStatus::Pass, IntegrityStatus::Pass),
+                    "{}: {:?}",
+                    path.display(),
+                    report.issues()
+                );
+            }
+        }
+    }
+}

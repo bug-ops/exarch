@@ -39,3 +39,15 @@ ecosystem = "crates"
 name = "sevenz-rust2"
 version = "0.30.0"
 reason = "needed by lzma-rust2 0.27 on the maintainer decision; cooldown ends 2026-12-29"
+
+[[exception]]
+ecosystem = "crates"
+name = "smallvec"
+version = "2.0.0"
+reason = "taken on the maintainer decision (#1590); cooldown ends 2027-01-01"
+
+[[exception]]
+ecosystem = "crates"
+name = "rpassword"
+version = "8.0.0"
+reason = "taken on the maintainer decision (#1590); cooldown ends 2026-12-31"

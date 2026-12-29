@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 /// The positions, in the list, of the patterns that share one key.
-type Owners = SmallVec<[usize; 1]>;
+type Owners = SmallVec<usize, 1>;
 
 type KeyMap = HashMap<Box<[u8]>, Owners>;
 

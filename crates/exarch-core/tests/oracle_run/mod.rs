@@ -1592,7 +1592,25 @@ fn hardlink_target_regressions() -> Vec<RunCase> {
     ]
     .into_iter()
     .chain(hardlink_collision_regressions())
+    .chain(left_out_target_regressions())
     .collect()
+}
+
+/// #1619: a target that a left-out file lands on is not extracted, also under a
+/// strip and over a file of the destination.
+fn left_out_target_regressions() -> Vec<RunCase> {
+    [Vec::new(), vec![pf("b")]]
+        .into_iter()
+        .map(|pre| {
+            with(
+                case(Existing::Refuse, Repeats::KeepFirst, Rewrite::Strip(1)),
+                &[],
+                &["a/b"],
+                pre,
+                vec![f("a/b"), h("b/h", "c/b")],
+            )
+        })
+        .collect()
 }
 
 /// Shapes behind #1517 and #1527: what a hardlink under a strip says when the
@@ -1644,12 +1662,24 @@ fn hardlink_collision_regressions() -> Vec<RunCase> {
 /// FR-006): the open issues and the spec points no text decides. Each is
 /// narrow to its sub-case; the tokens are the model's, byte for byte.
 pub fn open_issue_shapes() -> Vec<(RunCase, &'static str)> {
+    use Existing::Refuse as RefuseFiles;
     use Existing::Skip;
     use Repeats::KeepFirst;
     use Rewrite::Keep;
     let base = |rewrite| case(Skip, KeepFirst, rewrite);
     let dotdot = "link_target_dot_dot (#1459, #1479)";
     vec![
+        // #1619: a hardlink that reaches a left-out file through a link.
+        (
+            with(
+                case(RefuseFiles, KeepFirst, Keep),
+                &[],
+                &["a/b"],
+                Vec::new(),
+                vec![f("a/b"), s("a", "c"), d("c/"), h("b", "c/b")],
+            ),
+            "link_in_path (001 resolution, 032 out of scope)",
+        ),
         (
             with(
                 base(Keep),

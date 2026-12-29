@@ -29,6 +29,9 @@ use crate::creation::source::SourceStat;
 use crate::destination_state::parent_or_cwd;
 use crate::formats::file_identity::FileIdentity;
 use crate::formats::file_identity::IdentityCheck;
+#[cfg(windows)]
+use crate::formats::file_identity::entry_identity_of;
+use crate::formats::file_identity::identity_of;
 use crate::request::Durability;
 use crate::request::OutputPolicy;
 
@@ -109,14 +112,14 @@ fn default_creation_mode(_: &mut Builder<'_, '_>) {}
 /// Archive paths that creation must not add to the archive: the staged file
 /// and the target it will replace.
 ///
-/// Matched by path: the entry's file name first, then its canonical parent. The
-/// name comparison is case-sensitive. An existing target is also recognized
-/// under another spelling its filesystem treats as the same name (case on
-/// macOS): the names must fold to one [`PathModel::Host`] key and the two
-/// entries must have the same identity, so a hard link of the target under a
-/// different name is still archived. Where there is no identity (Windows) or no
-/// folding (Linux, also on a case-insensitive mount), only the exact name
-/// matches.
+/// Matched by path: the entry's file name first, then its parent, by canonical
+/// path or else by identity. The name comparison is case-sensitive. An existing
+/// target is also recognized under another spelling its filesystem treats as
+/// the same name: the names must fold to one key and the two entries must have
+/// the same identity. Where the host folds no names (Linux), a case-insensitive
+/// mount may still, so the entry must also be the file's only link; a hard link
+/// of the target under a different name is therefore always archived, and a
+/// hard-linked target is not recognized under another spelling there.
 #[derive(Debug)]
 pub(crate) struct ExcludedOutput {
     parent: PathBuf,
@@ -134,18 +137,53 @@ struct ReplacedTarget {
 impl ReplacedTarget {
     fn at(target: &Path, name: &OsStr) -> Self {
         Self {
-            name_key: PathModel::Host.name_key(name).into_owned(),
+            name_key: respelling_model().name_key(name).into_owned(),
             identity: entry_identity(target),
         }
     }
 
     fn may_be_spelled(&self, name: &OsStr) -> bool {
-        PathModel::Host.name_key(name) == self.name_key.as_os_str()
+        respelling_model().name_key(name) == self.name_key.as_os_str()
     }
 
     fn is_entry(&self, path: &Path) -> bool {
-        entry_identity(path).check(self.identity) == IdentityCheck::Same
+        is_respelled_target(
+            entry_identity(path).check(self.identity),
+            PathModel::Host.folds_names(),
+            || has_one_link(path),
+        )
     }
+}
+
+/// The model whose folding decides whether two names may be one entry: the
+/// host's, or the portable one where the host folds nothing but a mount may.
+const fn respelling_model() -> PathModel {
+    if PathModel::Host.folds_names() {
+        PathModel::Host
+    } else {
+        PathModel::Portable
+    }
+}
+
+/// Whether an entry whose name folds to the target's is the target. On a host
+/// that folds no names two such names can be two hard links of one file, so
+/// only a single link proves them one entry.
+fn is_respelled_target(
+    identity: IdentityCheck,
+    host_folds_names: bool,
+    single_link: impl FnOnce() -> bool,
+) -> bool {
+    identity == IdentityCheck::Same && (host_folds_names || single_link())
+}
+
+#[cfg(unix)]
+fn has_one_link(path: &Path) -> bool {
+    SourceStat::lstat(path).is_ok_and(|stat| stat.links() == 1)
+}
+
+#[cfg(not(unix))]
+const fn has_one_link(_: &Path) -> bool {
+    false
 }
 
 /// The identity of the entry at `path` itself, not of what it links to.
@@ -154,9 +192,25 @@ fn entry_identity(path: &Path) -> FileIdentity {
     SourceStat::lstat(path).map_or(FileIdentity::Unknown, |stat| stat.identity())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn entry_identity(path: &Path) -> FileIdentity {
+    entry_identity_of(path).unwrap_or(FileIdentity::Unknown)
+}
+
+#[cfg(not(any(unix, windows)))]
 const fn entry_identity(_: &Path) -> FileIdentity {
     FileIdentity::Unknown
+}
+
+/// Whether two paths name one directory, by canonical text or by identity (a
+/// case-insensitive mount keeps the spelling it was given).
+fn is_same_directory(path: &Path, canonical: &Path) -> bool {
+    fs::canonicalize(path).is_ok_and(|path| {
+        path == canonical
+            || identity_of(&path)
+                .and_then(|found| Ok(found.check(identity_of(canonical)?)))
+                .is_ok_and(|check| check == IdentityCheck::Same)
+    })
 }
 
 impl ExcludedOutput {
@@ -186,7 +240,7 @@ impl ExcludedOutput {
             .parent()
             .filter(|parent| !parent.is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::canonicalize(parent).is_ok_and(|parent| parent == self.parent)
+        is_same_directory(parent, &self.parent)
             && respelled.is_none_or(|replaced| replaced.is_entry(path))
     }
 }
@@ -464,7 +518,7 @@ mod tests {
         staged.commit(durability).map(drop)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn a_replaced_target_is_excluded_under_its_on_disk_spelling_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -479,6 +533,44 @@ mod tests {
 
         assert!(excluded.excludes(&on_disk));
         assert!(!excluded.excludes(&dir.path().join("kept.tar")));
+    }
+
+    /// The parts of the case-insensitive mount rule that a case-sensitive
+    /// filesystem can show.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_hard_link_of_the_target_under_another_case_stays_in_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("out.tar");
+        let other = dir.path().join("OUT.TAR");
+        fs::write(&target, b"previous").unwrap();
+        let replaced = ReplacedTarget::at(&target, OsStr::new("out.tar"));
+        assert!(replaced.may_be_spelled(OsStr::new("OUT.TAR")));
+        assert!(replaced.is_entry(&target));
+
+        if fs::hard_link(&target, &other).is_err() {
+            return;
+        }
+        let mut out = staged(dir.path(), "out.tar", OutputPolicy::Replace).unwrap();
+        let excluded = out.parts().1;
+
+        assert!(excluded.excludes(&target));
+        assert!(!excluded.excludes(&other));
+    }
+
+    #[test]
+    fn a_folded_name_is_the_target_only_with_the_same_identity_and_one_entry() {
+        use IdentityCheck::Different;
+        use IdentityCheck::Same;
+        use IdentityCheck::Unknown;
+
+        assert!(is_respelled_target(Same, true, || false));
+        assert!(is_respelled_target(Same, false, || true));
+        assert!(!is_respelled_target(Same, false, || false));
+        for identity in [Different, Unknown] {
+            assert!(!is_respelled_target(identity, true, || true));
+            assert!(!is_respelled_target(identity, false, || true));
+        }
     }
 
     #[test]

@@ -407,9 +407,10 @@ impl<'c> IntegrityPass<'c> {
         self.open_slot(quota_ok, size, compression)
     }
 
-    /// [`begin_entry`](Self::begin_entry) for a directory, which extraction
-    /// counts and charges no bytes, whatever data it carries.
-    pub(crate) fn begin_directory(&mut self, size: u64, compression: &EntryCompression) -> Slot {
+    /// [`begin_entry`](Self::begin_entry) for an entry extraction counts and
+    /// charges no bytes: a directory, whatever data it carries, and an entry
+    /// the selection or the extension allowlist leaves out.
+    pub(crate) fn begin_counted(&mut self, size: u64, compression: &EntryCompression) -> Slot {
         let quota_ok = self.quota.reserve_count(self.config).is_ok();
         self.open_slot(quota_ok, size, compression)
     }
@@ -850,7 +851,7 @@ mod tests {
         let config = SecurityConfig::default().with_max_file_count(crate::non_zero!(1));
         let mut pass = IntegrityPass::new(&config, DecompressionBudget::DEFAULT);
 
-        let directory = pass.begin_directory(8, &EntryCompression::Unknown);
+        let directory = pass.begin_counted(8, &EntryCompression::Unknown);
         let file = pass.begin_entry(1, &EntryCompression::Unknown);
 
         assert!(pass.is_admitted(directory));

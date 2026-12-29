@@ -167,11 +167,29 @@ pub(crate) fn identity_of(path: &Path) -> io::Result<FileIdentity> {
 ///
 /// The I/O error of the lookup.
 #[cfg(windows)]
+pub(crate) fn identity_of(path: &Path) -> io::Result<FileIdentity> {
+    identity_by_handle(path, 0)
+}
+
+/// [`identity_of`] for the entry itself: a reparse point is not followed.
+///
+/// # Errors
+///
+/// The I/O error of the lookup.
+#[cfg(windows)]
+pub(crate) fn entry_identity_of(path: &Path) -> io::Result<FileIdentity> {
+    identity_by_handle(
+        path,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+}
+
+#[cfg(windows)]
 #[expect(
     clippy::disallowed_methods,
     reason = "opens an entry for its attributes only; nothing is written or created"
 )]
-pub(crate) fn identity_of(path: &Path) -> io::Result<FileIdentity> {
+fn identity_by_handle(path: &Path, flags: u32) -> io::Result<FileIdentity> {
     use std::os::windows::fs::OpenOptionsExt;
 
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
@@ -183,7 +201,7 @@ pub(crate) fn identity_of(path: &Path) -> io::Result<FileIdentity> {
     let file = std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | flags)
         .open(path)?;
     Ok(FileIdentity::of_file(&file))
 }

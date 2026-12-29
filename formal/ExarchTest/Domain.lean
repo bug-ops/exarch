@@ -32,6 +32,16 @@ def keep : String := "{\"mode\":\"keep\"}"
 #guard unmodeled keep "[{\"name\":\"a\",\"kind\":\"symlink\",\"target\":\"\"}]" == some true
 #guard unmodeled keep "[{\"name\":\"/a\",\"kind\":\"file\",\"content\":\"x\"}]" == some true
 #guard unmodeled keep "[{\"name\":\".\",\"kind\":\"file\",\"content\":\"x\"}]" == some true
+#guard unmodeled keep "[{\"name\":\"a\\u0000b\",\"kind\":\"file\",\"content\":\"x\"}]" == some true
+#guard unmodeled keep "[{\"name\":\"a\",\"kind\":\"symlink\",\"target\":\"b\\u0000\"}]" == some true
+
+/-- One file entry named `a/a/…` with `depth` components. -/
+def deepFile (depth : Nat) : String :=
+  "[{\"name\":\"" ++ String.intercalate "/" (List.replicate depth "a") ++
+  "\",\"kind\":\"file\",\"content\":\"x\"}]"
+
+#guard unmodeled keep (deepFile 33) == some true
+#guard unmodeled keep (deepFile 32) == some false
 
 -- Inside the domain: a plain file, a `..` name, and a landing that a strip empties.
 #guard unmodeled keep "[{\"name\":\"a\",\"kind\":\"file\",\"content\":\"x\"}]" == some false

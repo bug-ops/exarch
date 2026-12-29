@@ -7,6 +7,7 @@
 use exarch_core::ErrorCode;
 use exarch_core::Extension;
 use exarch_core::ExtensionFilter;
+use exarch_core::ExtractRequest;
 use exarch_core::SecurityConfig;
 use tempfile::TempDir;
 
@@ -17,7 +18,9 @@ mod sink_support;
 
 use link_views::Format;
 use link_views::Refusal;
+use link_views::cause;
 use link_views::config;
+use link_views::refusal;
 use link_views::run;
 use sink_support::tar_archive;
 use sink_support::tar_file;
@@ -43,27 +46,99 @@ fn a_link_to_an_allowlist_skipped_file_is_refused_alike_everywhere() {
     views.assert_refused("skipped target", &LEFT_OUT);
     let error = views.extract.as_ref().unwrap_err();
     assert!(error.to_string().contains("extension"), "{error}");
-    assert_occupant_is_not_left_out();
 }
 
-/// What already stands at the skipped place is not reported as left out.
-fn assert_occupant_is_not_left_out() {
+/// What already stands at the left-out place does not change the reason
+/// (#1619).
+#[test]
+fn an_occupant_at_a_left_out_target_does_not_change_the_reason() {
     let bytes = tar_archive(&[tar_file("f", b"data"), tar_hardlink("h.txt", "f")]);
+    let excluded = config().try_add_exclude("f").unwrap();
     let dir = TempDir::new().unwrap();
     let archive = dir.path().join("a.tar");
     std::fs::write(&archive, &bytes).unwrap();
-    for (name, is_dir) in [("file", false), ("dir", true)] {
-        let out = dir.path().join(name);
-        std::fs::create_dir(&out).unwrap();
-        if is_dir {
-            std::fs::create_dir(out.join("f")).unwrap();
-        } else {
-            std::fs::write(out.join("f"), b"mine").unwrap();
+    for (name, config, why) in [
+        ("skipped", txt_only(), "extension"),
+        ("excluded", excluded, "selection"),
+    ] {
+        for occupant_is_dir in [false, true] {
+            let out = dir.path().join(format!("{name}-{occupant_is_dir}"));
+            std::fs::create_dir(&out).unwrap();
+            if occupant_is_dir {
+                std::fs::create_dir(out.join("f")).unwrap();
+            } else {
+                std::fs::write(out.join("f"), b"mine").unwrap();
+            }
+
+            let error = ExtractRequest::new(&config)
+                .extract(&archive, &out)
+                .unwrap_err();
+
+            assert_eq!(refusal(cause(&error)), LEFT_OUT, "{why}: {error}");
+            assert!(error.to_string().contains(why), "{error}");
+            assert!(!out.join("h.txt").exists(), "{why}");
         }
-        let outcome = exarch_core::ExtractRequest::new(&txt_only()).extract(&archive, &out);
-        if let Err(error) = outcome {
-            assert!(!error.to_string().contains("extension"), "{name}: {error}");
-        }
-        assert!(!out.join("h.txt").exists() || !is_dir, "{name}");
+    }
+}
+
+/// Extraction on a host without symlinks refuses the archive link first.
+#[cfg(unix)]
+mod through_archive_links {
+    use super::*;
+    use sink_support::tar_dir;
+    use sink_support::tar_symlink;
+
+    /// Every view refuses the archive for a left-out target, naming `why`.
+    #[track_caller]
+    fn assert_left_out(entries: &[Vec<u8>], config: &SecurityConfig, why: &str) {
+        let views = run(Format::Tar, &tar_archive(entries), config);
+
+        views.assert_refused(why, &LEFT_OUT);
+        let error = views.extract.as_ref().unwrap_err();
+        assert!(error.to_string().contains(why), "{error}");
+    }
+
+    /// The selection is named for a target it leaves out behind an archive link
+    /// (#1619).
+    #[test]
+    fn a_link_through_a_symlink_to_an_unselected_file_names_the_selection() {
+        let entries = [
+            tar_dir("d/"),
+            tar_file("d/f.txt", b"data"),
+            tar_symlink("s", "d"),
+            tar_hardlink("h.txt", "s/f.txt"),
+        ];
+        let config = config().try_add_exclude("d/f.txt").unwrap();
+
+        assert_left_out(&entries, &config, "selection");
+    }
+
+    /// A target skipped under one spelling of an archive link is found under
+    /// the other (#1619).
+    #[test]
+    fn a_link_to_a_file_skipped_behind_a_symlink_names_the_allowlist() {
+        let entries = [
+            tar_dir("d/"),
+            tar_symlink("s", "d"),
+            tar_file("s/f", b"data"),
+            tar_hardlink("h.txt", "d/f"),
+        ];
+
+        assert_left_out(&entries, &txt_only(), "extension");
+    }
+
+    /// A file left out under an archive link's own spelling is found by the
+    /// real place of a target (#1619).
+    #[test]
+    fn a_link_to_a_file_unselected_behind_a_symlink_names_the_selection() {
+        let entries = [
+            tar_file("a/b", b"data"),
+            tar_symlink("a", "c"),
+            tar_dir("c/"),
+            tar_hardlink("b", "c/b"),
+        ];
+        let config = config().try_add_exclude("a/b").unwrap();
+
+        assert_left_out(&entries, &config, "selection");
     }
 }

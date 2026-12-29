@@ -59,8 +59,7 @@ impl PreparedJob {
     pub(crate) fn compress(mut self) -> Result<PreparedZipFile> {
         #[cfg(test)]
         assert!(self.name != tests::PANIC_NAME, "injected compression panic");
-        let mut builder = ZipFileBuilder::new(&self.name, self.options)
-            .map_err(|e| zip_error("failed to start prepared zip entry", &e))?;
+        let mut builder = start_builder(&self.name, self.options)?;
         let mut buffer = vec![0u8; COPY_BUFFER];
         loop {
             let read = match self.reader.read(&mut buffer) {
@@ -81,6 +80,15 @@ impl PreparedJob {
             .finish()
             .map_err(|e| zip_error("failed to finish prepared zip entry", &e))
     }
+}
+
+/// Kept out of line and boxed: the builder and its constructor's frame are too
+/// large to sit on top of the caller's on a small thread stack (#1614).
+#[inline(never)]
+fn start_builder(name: &str, options: SimpleFileOptions) -> Result<Box<ZipFileBuilder>> {
+    ZipFileBuilder::new(name, options)
+        .map(Box::new)
+        .map_err(|e| zip_error("failed to start prepared zip entry", &e))
 }
 
 pub(crate) fn zip_error(context: &'static str, error: &zip::result::ZipError) -> ArchiveError {

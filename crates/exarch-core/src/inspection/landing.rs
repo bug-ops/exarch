@@ -7,6 +7,7 @@
 //! module derives the landing from the same validation and projection that
 //! `verify` and the sink use.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
@@ -48,8 +49,8 @@ use crate::security::EntrySize;
 use crate::security::context::ValidationContext;
 use crate::security::fs_view::CollisionRecording;
 use crate::security::fs_view::Conflict;
-use crate::security::fs_view::FsView as _;
-use crate::security::fs_view::LinkBase;
+use crate::security::fs_view::FsView;
+use crate::security::fs_view::HostFs;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::ModelRoot;
 use crate::security::fs_view::Node;
@@ -78,7 +79,9 @@ use crate::selection::Collisions;
 use crate::selection::EntryShape;
 use crate::selection::LandingClaims;
 use crate::selection::LandingName;
+use crate::selection::LeftOut;
 use crate::selection::SelectionRun;
+use crate::selection::follow_links;
 use crate::sink::place_error;
 use crate::sink::resolved_link_target;
 use crate::types::SafePath;
@@ -723,22 +726,25 @@ impl ArchiveManifest {
         // occupies is a duplicate, not a path to resolve.
         let mut judged: Vec<Judged> = Vec::with_capacity(self.entries().len());
         for entry in self.entries() {
-            judged.push(match first_pass(entry, selection, config, &root, &tree) {
-                Ok(FirstPass::Hardlink(unvetted, checked)) => {
-                    let plan = HardlinkPlan::from(checked);
-                    state.claims.claim_hardlink(
-                        unvetted.as_path(),
-                        plan.extracted().map(HardlinkTarget::as_path),
-                    );
-                    Judged::Deferred(unvetted.into_owned(), plan)
-                }
-                Ok(FirstPass::Place(unvetted)) => Judged::Done(
-                    vet(&unvetted, config, &root, &tree)
-                        .and_then(|safe| land(entry, &safe, config, &root, &mut tree, &mut state)),
-                ),
-                Ok(FirstPass::Skip(kind)) => Judged::Done(Ok(Disposition::Skip(kind))),
-                Err(error) => Judged::Done(Err(error)),
-            });
+            judged.push(
+                match first_pass(entry, selection, &state.claims, config, &root, &tree) {
+                    Ok(FirstPass::Hardlink(unvetted, checked)) => {
+                        let plan = HardlinkPlan::from(checked);
+                        state.claims.claim_hardlink(
+                            unvetted.as_path(),
+                            plan.extracted().map(HardlinkTarget::as_path),
+                        );
+                        Judged::Deferred(unvetted.into_owned(), plan)
+                    }
+                    Ok(FirstPass::Place(unvetted)) => {
+                        Judged::Done(vet(&unvetted, config, &root, &tree).and_then(|safe| {
+                            land(entry, &safe, config, &root, &mut tree, &mut state)
+                        }))
+                    }
+                    Ok(FirstPass::Skip(kind)) => Judged::Done(Ok(Disposition::Skip(kind))),
+                    Err(error) => Judged::Done(Err(error)),
+                },
+            );
         }
         for deferred in &judged {
             if let Judged::Deferred(unvetted, plan) = deferred {
@@ -815,9 +821,22 @@ impl ArchiveManifest {
         for (index, entry) in self.entries().iter().enumerate() {
             let size = self.declared_size(index, entry);
             let shape = entry.kind.shape();
-            let unvetted = match screen(&entry.path, shape, selection, config, &root, &tree) {
+            let unvetted = match screen(
+                &entry.path,
+                shape,
+                selection,
+                Some(&state.claims),
+                config,
+                &root,
+                &tree,
+            ) {
                 Ok(Gated::Admit(unvetted)) => unvetted,
-                Ok(Gated::Skip(_)) => continue,
+                Ok(Gated::Skip(_)) => match destination.as_deref().and_then(|probe| {
+                    left_out_parents_refusal(probe, &entry.path, shape, selection, config)
+                }) {
+                    Some(refusal) => return Some(refusal),
+                    None => continue,
+                },
                 Err(error) => return Some(error),
             };
             // Extraction checks a symlink's ratio before its policy and target.
@@ -829,14 +848,19 @@ impl ArchiveManifest {
             match check_link_target(entry, &unvetted, selection, config, &root, &tree) {
                 Ok(None) => {}
                 Ok(Some(_)) => continue,
-                Err(error) => return Some(error),
-            }
-            if matches!(
-                entry.kind,
-                ManifestEntryKind::Symlink {
-                    target: LinkTarget::Unread
+                Err(error) => {
+                    return target_refusal(
+                        destination.as_deref(),
+                        entry,
+                        &unvetted,
+                        error,
+                        selection,
+                        config,
+                        &tree,
+                    );
                 }
-            ) {
+            }
+            if is_unread_symlink(&entry.kind) {
                 return None;
             }
             let safe = match vet(&unvetted, config, &root, &tree) {
@@ -852,50 +876,29 @@ impl ArchiveManifest {
                     );
                 }
             };
-            // A directory's ratio, and a file's once its name passed the
-            // extension filter, is checked before the repeat is judged.
-            let ratio_checked = match entry.kind {
-                ManifestEntryKind::Directory => true,
-                ManifestEntryKind::File { .. } => is_extension_allowed(safe.as_path(), config),
-                ManifestEntryKind::Symlink { .. } | ManifestEntryKind::Hardlink { .. } => false,
-            };
-            if ratio_checked && let Err(error) = size.check_ratio(config) {
+            if checks_ratio_before_repeat(&entry.kind, safe.as_path(), config)
+                && let Err(error) = size.check_ratio(config)
+            {
                 return Some(error);
             }
-            if let Some(held) = tree.node_at(safe.as_path()) {
-                match repeat_over(&entry.kind, held, existing, config) {
-                    Repeat::Judged => {}
-                    Repeat::Skipped => continue,
-                    // A file the extension filter drops is never written.
-                    Repeat::KeptSymlink
-                        if matches!(entry.kind, ManifestEntryKind::File { .. })
-                            && !is_extension_allowed(safe.as_path(), config) => {}
-                    Repeat::KeptSymlink => {
-                        return Some(replaces_symlink(safe.as_path(), OccupiedBy::Archive));
-                    }
-                    Repeat::Unknown => return None,
+            match repeat_over(&entry.kind, safe.as_path(), &tree, existing, config) {
+                Repeat::Judged => {}
+                Repeat::Skipped => continue,
+                Repeat::KeptSymlink => {
+                    return Some(replaces_symlink(safe.as_path(), OccupiedBy::Archive));
                 }
+                Repeat::Unknown => return None,
             }
-            match land(entry, &safe, config, &root, &mut tree, &mut state) {
-                Ok(disposition) => {
-                    if let Some(probe) = destination.as_deref_mut()
-                        && let ControlFlow::Break(outcome) =
-                            ask_destination(probe, disposition, &safe, entry, &tree)
-                    {
-                        return outcome;
-                    }
-                }
-                Err(ArchiveError::QuotaExceeded { .. }) => return None,
-                Err(error) => {
-                    return refusal_below(
-                        safe.as_path(),
-                        shape,
-                        error,
-                        &root,
-                        &tree,
-                        destination.as_deref(),
-                    );
-                }
+            if let ControlFlow::Break(outcome) = place_and_ask(
+                entry,
+                &safe,
+                config,
+                &root,
+                &mut tree,
+                &mut state,
+                destination.as_deref_mut(),
+            ) {
+                return outcome;
             }
         }
         let (unlisted, stopped_on) = unlisted?;
@@ -996,6 +999,55 @@ impl UnlistedEntry {
     }
 }
 
+/// Whether extraction checks the ratio of an entry of `kind` at `rel` before it
+/// judges a repeat: a directory, and a file whose name passed the extension
+/// filter.
+fn checks_ratio_before_repeat(
+    kind: &ManifestEntryKind,
+    rel: &Path,
+    config: &SecurityConfig,
+) -> bool {
+    match kind {
+        ManifestEntryKind::Directory => true,
+        ManifestEntryKind::File { .. } => is_extension_allowed(rel, config),
+        ManifestEntryKind::Symlink { .. } | ManifestEntryKind::Hardlink { .. } => false,
+    }
+}
+
+/// Places `entry` at `safe` and asks the destination about it; `Break` ends
+/// the first pass with its refusal, or with none.
+fn place_and_ask(
+    entry: &ArchiveEntry,
+    safe: &SafePath,
+    config: &SecurityConfig,
+    root: &VirtualRoot,
+    tree: &mut VirtualTree,
+    state: &mut JudgeRun,
+    destination: Option<&mut DestinationProbe<'_>>,
+) -> ControlFlow<Option<ArchiveError>> {
+    match land(entry, safe, config, root, tree, state) {
+        Ok(disposition) => destination.map_or(ControlFlow::Continue(()), |probe| {
+            ask_destination(probe, disposition, safe, entry, tree)
+        }),
+        Err(ArchiveError::QuotaExceeded { .. }) => ControlFlow::Break(None),
+        Err(error) => ControlFlow::Break(refusal_below(
+            safe.as_path(),
+            entry.kind.shape(),
+            error,
+            root,
+            tree,
+            destination.as_deref(),
+        )),
+    }
+}
+
+/// Whether extraction would write the entry the listing stopped on.
+enum Unlisted {
+    Written,
+    /// The selection or the extension allowlist leaves it out.
+    LeftOut,
+}
+
 /// The name, compression ratio and link policy checks extraction makes on
 /// `entry` before it charges its quota or reads its target; `stopped_on` is
 /// the error the listing stopped on inside it.
@@ -1006,10 +1058,18 @@ fn judge_unlisted(
     config: &SecurityConfig,
     root: &VirtualRoot,
     tree: &VirtualTree,
-) -> Result<()> {
-    let Gated::Admit(unvetted) = screen(&entry.path, entry.shape, selection, config, root, tree)?
+) -> Result<Unlisted> {
+    let Gated::Admit(unvetted) = screen(
+        &entry.path,
+        entry.shape,
+        selection,
+        None,
+        config,
+        root,
+        tree,
+    )?
     else {
-        return Ok(());
+        return Ok(Unlisted::LeftOut);
     };
     check_entry_name_limits(
         PathModel::Host,
@@ -1020,21 +1080,23 @@ fn judge_unlisted(
     match entry.shape {
         EntryShape::Link(LinkKind::Symlink) => {
             entry.size.check_ratio(config)?;
-            require_symlinks_allowed(config)
+            require_symlinks_allowed(config)?;
         }
-        EntryShape::Link(LinkKind::Hardlink) => require_hardlinks_allowed(config),
+        EntryShape::Link(LinkKind::Hardlink) => require_hardlinks_allowed(config)?,
+        EntryShape::File if !is_extension_allowed(unvetted.as_path(), config) => {
+            return Ok(Unlisted::LeftOut);
+        }
         // Extraction reserves a file's quota before its ratio, so a quota
         // refusal of the listing stands.
         EntryShape::File | EntryShape::Directory
-            if !matches!(stopped_on, ArchiveError::QuotaExceeded { .. })
-                && (entry.shape == EntryShape::Directory
-                    || is_extension_allowed(unvetted.as_path(), config)) =>
+            if !matches!(stopped_on, ArchiveError::QuotaExceeded { .. }) =>
         {
             vet(&unvetted, config, root, tree)?;
-            entry.size.check_ratio(config)
+            entry.size.check_ratio(config)?;
         }
-        EntryShape::Directory | EntryShape::File => Ok(()),
+        EntryShape::Directory | EntryShape::File => {}
     }
+    Ok(Unlisted::Written)
 }
 
 /// What the destination says about `entry`, disposed of as `disposition`.
@@ -1086,7 +1148,19 @@ fn unlisted_refusal(
     tree: &VirtualTree,
     destination: Option<&DestinationProbe<'_>>,
 ) -> Option<ArchiveError> {
-    let error = judge_unlisted(entry, stopped_on, selection, config, root, tree).err()?;
+    let error = match judge_unlisted(entry, stopped_on, selection, config, root, tree) {
+        Ok(Unlisted::Written) => return None,
+        Ok(Unlisted::LeftOut) => {
+            return left_out_parents_refusal(
+                destination?,
+                &entry.path,
+                entry.shape,
+                selection,
+                config,
+            );
+        }
+        Err(error) => error,
+    };
     let landing = selection.lexical_landing(
         &entry.path,
         NodeKind::directory_if(entry.shape == EntryShape::Directory),
@@ -1111,17 +1185,108 @@ fn refusal_below(
             None if shape == EntryShape::Directory => rel.to_path_buf(),
             None => return false,
         };
-        let Some(Node::Symlink(target)) = tree.node_at(&link) else {
+        if archive_link_target(tree, &link).is_none() {
             return false;
-        };
-        tree.resolve_link_target(&link, target, LinkBase::LinkDirectory, root)
-            .is_ok_and(|place| {
-                place
-                    .strip_prefix(root.as_path())
-                    .is_ok_and(|place| probe.holds(place))
-            })
+        }
+        let place = follow_links(&link, |prefix| archive_link_target(tree, prefix));
+        place.strip_prefix(root.as_path()).map_or_else(
+            |_| place.is_relative() && probe.holds(&place),
+            |place| probe.holds(place),
+        )
     });
     (!unknown).then_some(error)
+}
+
+/// Whether `kind` is a symlink whose target the listing did not read.
+fn is_unread_symlink(kind: &ManifestEntryKind) -> bool {
+    matches!(
+        kind,
+        ManifestEntryKind::Symlink {
+            target: LinkTarget::Unread
+        }
+    )
+}
+
+/// The target of the archive symlink at `rel`.
+fn archive_link_target<'t>(tree: &'t VirtualTree, rel: &Path) -> Option<Cow<'t, Path>> {
+    match tree.node_at(rel) {
+        Some(Node::Symlink(target)) => Some(Cow::Borrowed(target)),
+        _ => None,
+    }
+}
+
+/// The refusal `error` of `entry`'s link target, unless it rests on what the
+/// tree of the archive lacks; the listing's own error stands then.
+fn target_refusal(
+    destination: Option<&DestinationProbe<'_>>,
+    entry: &ArchiveEntry,
+    link: &Unvetted<'_, Resolved>,
+    error: ArchiveError,
+    selection: &EntrySelection,
+    config: &SecurityConfig,
+    tree: &VirtualTree,
+) -> Option<ArchiveError> {
+    let unknown = destination.is_some_and(|probe| match error {
+        ArchiveError::SecurityViolation {
+            kind: Violation::LinkTargetUnresolvable(_),
+        } => check_link_target(entry, link, selection, config, probe.dest(), &HostFs).is_ok(),
+        _ => target_runs_through_destination(probe, entry, link, &error, tree),
+    });
+    (!unknown).then_some(error)
+}
+
+/// Whether the refusal of `entry`'s link target as an escape comes from a
+/// target that runs through a symlink of the destination, which the tree of
+/// the archive does not hold.
+fn target_runs_through_destination(
+    probe: &DestinationProbe<'_>,
+    entry: &ArchiveEntry,
+    link: &Unvetted<'_, Resolved>,
+    error: &ArchiveError,
+    tree: &VirtualTree,
+) -> bool {
+    if !matches!(
+        error,
+        ArchiveError::SymlinkEscape { .. } | ArchiveError::HardlinkEscape { .. }
+    ) {
+        return false;
+    }
+    let (ManifestEntryKind::Symlink { target } | ManifestEntryKind::Hardlink { target }) =
+        &entry.kind
+    else {
+        return false;
+    };
+    let Some(target) = target.path().filter(|target| target.is_relative()) else {
+        return false;
+    };
+    // A symlink target starts beside the link, a hardlink target at the root.
+    let beside = match entry.kind {
+        ManifestEntryKind::Symlink { .. } => link.as_path().parent(),
+        _ => None,
+    };
+    let walked = beside.map_or_else(|| target.to_path_buf(), |parent| parent.join(target));
+    let mut through = false;
+    follow_links(&walked, |prefix| {
+        through |= probe.is_symlink(prefix);
+        archive_link_target(tree, prefix)
+    });
+    through
+}
+
+/// The refusal extraction raises for the parents of an entry it leaves out: a
+/// file or an unusable symlink of the destination among them, unless an earlier
+/// entry changes that place.
+fn left_out_parents_refusal(
+    probe: &DestinationProbe<'_>,
+    path: &Path,
+    shape: EntryShape,
+    selection: &EntrySelection,
+    config: &SecurityConfig,
+) -> Option<ArchiveError> {
+    let original = SafePath::<Resolved>::original_name(path, config, PathModel::Host).ok()?;
+    let name = LandingName::of_unvetted(&original);
+    let landing = selection.landing_if_selected(&name, shape)?;
+    probe.unwritten(&landing).err()
 }
 
 /// What the first pass can say about an entry that lands on a path an earlier
@@ -1139,10 +1304,14 @@ enum Repeat {
 
 fn repeat_over(
     arriving: &ManifestEntryKind,
-    held: &Node,
+    path: &Path,
+    tree: &VirtualTree,
     existing: Option<ExistingFiles>,
     config: &SecurityConfig,
 ) -> Repeat {
+    let Some(held) = tree.node_at(path) else {
+        return Repeat::Judged;
+    };
     let unchanged = match (arriving, held) {
         (ManifestEntryKind::Directory, Node::Dir)
         | (ManifestEntryKind::File { .. }, Node::File) => true,
@@ -1161,7 +1330,14 @@ fn repeat_over(
         // would refuse it.
         Some(ExistingFiles::Skip) if held == Occupant::Directory && !directory => Repeat::Skipped,
         Some(ExistingFiles::Overwrite) if held == Occupant::Symlink && !directory => {
-            Repeat::KeptSymlink
+            // A file the extension filter drops is never written.
+            if matches!(arriving, ManifestEntryKind::File { .. })
+                && !is_extension_allowed(path, config)
+            {
+                Repeat::Judged
+            } else {
+                Repeat::KeptSymlink
+            }
         }
         // Overwrite replaces only a file, by a symlink, as the tree does.
         Some(ExistingFiles::Skip | ExistingFiles::Refuse | ExistingFiles::Overwrite) => {
@@ -1252,12 +1428,21 @@ enum FirstPass<'a> {
 fn first_pass<'a>(
     entry: &'a ArchiveEntry,
     selection: &EntrySelection,
+    claims: &LandingClaims,
     config: &SecurityConfig,
     root: &VirtualRoot,
     tree: &VirtualTree,
 ) -> Result<FirstPass<'a>> {
     let shape = entry.kind.shape();
-    let unvetted = match screen(&entry.path, shape, selection, config, root, tree)? {
+    let unvetted = match screen(
+        &entry.path,
+        shape,
+        selection,
+        Some(claims),
+        config,
+        root,
+        tree,
+    )? {
         Gated::Admit(unvetted) => unvetted,
         Gated::Skip(kind) => return Ok(FirstPass::Skip(kind)),
     };
@@ -1281,6 +1466,7 @@ fn screen<'a>(
     path: &'a Path,
     shape: EntryShape,
     selection: &EntrySelection,
+    claims: Option<&LandingClaims>,
     config: &SecurityConfig,
     root: &VirtualRoot,
     tree: &VirtualTree,
@@ -1289,6 +1475,7 @@ fn screen<'a>(
     let run = SelectionRun {
         selection,
         hits: None,
+        claims,
     };
     route_validated(run, original, shape, root, config, tree)
 }
@@ -1305,9 +1492,10 @@ fn recorded_hardlink_target<'a>(
 /// Judges the target of a link entry before its landing is vetted, as
 /// extraction does, so the first refusal agrees: a symlink's policy and target,
 /// and whether a hardlink's target resolves inside the destination against the
-/// entries before it. Extraction vets the target at the link's own position, so
-/// a `..` or a symlink hop through an entry that comes later does not resolve
-/// there yet, even though the link itself is created last.
+/// entries before it, which `view` holds. Extraction vets the target at the
+/// link's own position, so a `..` or a symlink hop through an entry that comes
+/// later does not resolve there yet, even though the link itself is created
+/// last.
 ///
 /// A hardlink's checked target is returned for the caller to settle once every
 /// entry has landed.
@@ -1317,13 +1505,13 @@ fn recorded_hardlink_target<'a>(
 /// whose target passes is then refused where the host cannot create symlinks,
 /// so a bad target is reported before the missing host support, as in
 /// extraction.
-pub(crate) fn check_link_target(
+pub(crate) fn check_link_target<V: FsView>(
     entry: &ArchiveEntry,
     link: &Unvetted<'_, Resolved>,
     selection: &EntrySelection,
     config: &SecurityConfig,
-    root: &VirtualRoot,
-    tree: &VirtualTree,
+    root: &V::Root,
+    view: &V,
 ) -> Result<Option<LinkedTarget>> {
     require_stored_target(entry)?;
     match &entry.kind {
@@ -1339,7 +1527,7 @@ pub(crate) fn check_link_target(
                 mapping,
                 root,
                 config,
-                tree,
+                view,
             )
             .map(Some)
         }
@@ -1352,7 +1540,7 @@ pub(crate) fn check_link_target(
                         recorded,
                         root,
                         config,
-                        tree,
+                        view,
                     )?;
                 }
                 Err(UnusableTarget::Unread) => {}
@@ -1390,7 +1578,9 @@ fn land(
     let is_file = matches!(entry.kind, ManifestEntryKind::File { .. });
     if is_file && !is_extension_allowed(safe.as_path(), config) {
         tree.vet_unwritten_parents(&LandingName::of(safe), root)?;
-        state.claims.note_left_out(safe.as_path());
+        state
+            .claims
+            .note_left_out(safe.as_path(), LeftOut::Allowlist);
         return Ok(Disposition::Skip(SkipKind::ExtensionNotAllowed));
     }
     claim_landing(entry, safe.as_path(), &state.claims, tree);

@@ -47,6 +47,7 @@ use crate::selection::EntryShape;
 use crate::selection::IncludeHits;
 use crate::selection::LandingClaims;
 use crate::selection::LandingName;
+use crate::selection::LeftOut;
 use crate::selection::OpenedKind;
 use crate::selection::Placement;
 use crate::selection::SelectionRun;
@@ -292,6 +293,11 @@ pub(crate) fn route_validated<'a, V: FsView, P: ParentCheck>(
             let name = LandingName::of_unvetted(&original);
             if let Some(landing) = run.selection.landing_if_selected(&name, shape) {
                 view.vet_unwritten_parents(&landing, root)?;
+                if shape == EntryShape::File
+                    && let Some(claims) = run.claims
+                {
+                    claims.note_left_out(landing.as_path(), LeftOut::Selection);
+                }
             }
             Ok(Gated::Skip(kind))
         }
@@ -447,7 +453,8 @@ impl<'a> ValidatorCore<'a> {
         if !is_extension_allowed(safe_path.as_path(), self.config) {
             view.vet_unwritten_parents(&LandingName::of(&safe_path), root)?;
             self.charge_skipped()?;
-            self.claims.note_left_out(safe_path.as_path());
+            self.claims
+                .note_left_out(safe_path.as_path(), LeftOut::Allowlist);
             return Ok(Gated::Skip(SkipKind::ExtensionNotAllowed));
         }
         self.claims.claim(safe_path.as_path());
@@ -656,6 +663,7 @@ impl<'a> ValidatorCore<'a> {
         let run = SelectionRun {
             selection: &self.config.selection,
             hits: Some(&self.include_hits),
+            claims: Some(&self.claims),
         };
         let routed = route_validated(run, original, shape, root, self.config, view)?;
         match &routed {

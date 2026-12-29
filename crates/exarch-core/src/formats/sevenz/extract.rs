@@ -229,7 +229,8 @@ fn run_pre_pass(
                 validate_entry_compression(&entry.compression, Uncompressed(entry.size), config)?;
                 require_symlinks_allowed(config)?;
                 if name_only == Some(index) {
-                    return Ok(());
+                    // As `pre.symlink` refuses it before it judges the target.
+                    return common::require_symlink_creation();
                 }
                 pre.symlink(&safe_path, header.file(index))?;
                 pre.reserve_symlink(entry.size)?;

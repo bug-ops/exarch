@@ -100,8 +100,15 @@ fn create_tar_internal_with_progress<W: Write, P: AsRef<Path>>(
             EntryType::Directory { stat } => {
                 add_directory_to_tar(&mut builder, stat, &entry.archive_path, config, &mut report)?;
             }
-            EntryType::Symlink { target } => {
-                add_symlink_to_tar(&mut builder, &entry.archive_path, target, &mut report)?;
+            EntryType::Symlink { target, stat } => {
+                add_symlink_to_tar(
+                    &mut builder,
+                    &entry.archive_path,
+                    target,
+                    stat,
+                    config,
+                    &mut report,
+                )?;
             }
         }
         guard.complete();
@@ -201,12 +208,20 @@ fn add_symlink_to_tar<W: Write>(
     builder: &mut Builder<W>,
     link_path: &Path,
     target: &Path,
+    stat: &SourceStat,
+    config: &CreationConfig,
     report: &mut CreationReport,
 ) -> Result<()> {
     let mut header = Header::new_gnu();
     header.set_entry_type(tar::EntryType::Symlink);
     header.set_size(0);
-    header.set_cksum();
+
+    let pre_epoch_mtime = if config.permissions.preserves() {
+        set_mtime(&mut header, stat.mtime())
+    } else {
+        None
+    };
+    append_mtime_record(builder, pre_epoch_mtime)?;
 
     builder.append_link(&mut header, link_path, target)?;
 
@@ -220,6 +235,8 @@ fn add_symlink_to_tar<W: Write>(
     _builder: &mut Builder<W>,
     link_path: &Path,
     _target: &Path,
+    _stat: &SourceStat,
+    _config: &CreationConfig,
     report: &mut CreationReport,
 ) -> Result<()> {
     // On non-Unix platforms, skip symlinks

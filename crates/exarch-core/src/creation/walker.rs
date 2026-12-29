@@ -464,7 +464,10 @@ fn classify(
     }
     let entry_type = if seen.is_symlink() {
         let target = read_link(path, parent).map_err(|e| source_error(path, e))?;
-        EntryType::Symlink { target }
+        EntryType::Symlink {
+            target,
+            stat: Box::new(*seen),
+        }
     } else if seen.is_dir() {
         EntryType::Directory {
             stat: Box::new(*seen),
@@ -632,6 +635,8 @@ pub(crate) enum EntryType {
     Symlink {
         /// Target of the symlink.
         target: PathBuf,
+        /// The walk's `lstat` of the link itself, for its modification time.
+        stat: Box<SourceStat>,
     },
 }
 
@@ -1201,7 +1206,7 @@ mod tests {
             } else {
                 assert_matches!(
                     &link.entry_type,
-                    EntryType::Symlink { target } if target == Path::new("z")
+                    EntryType::Symlink { target, .. } if target == Path::new("z")
                 );
             }
         }
@@ -1527,11 +1532,12 @@ mod tests {
             archive_path: ArchiveEntryName::from_relative(Path::new("link")).unwrap(),
             entry_type: EntryType::Symlink {
                 target: PathBuf::from("target.txt"),
+                stat: Box::new(SourceStat::stat(Path::new(".")).unwrap()),
             },
         };
 
         match &entry.entry_type {
-            EntryType::Symlink { target } => {
+            EntryType::Symlink { target, .. } => {
                 assert_eq!(target, Path::new("target.txt"));
             }
             _ => panic!("expected symlink"),
@@ -1748,7 +1754,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_matches!(
             &entries[0].entry_type,
-            EntryType::Symlink { target } if *target == target_path
+            EntryType::Symlink { target, .. } if *target == target_path
         );
         assert!(
             entries[0]
@@ -1777,7 +1783,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_matches!(
             &entries[0].entry_type,
-            EntryType::Symlink { target } if *target == missing_target
+            EntryType::Symlink { target, .. } if *target == missing_target
         );
         assert!(
             entries[0]
@@ -1808,7 +1814,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_matches!(
             &entries[0].entry_type,
-            EntryType::Symlink { target } if *target == target_dir
+            EntryType::Symlink { target, .. } if *target == target_dir
         );
         assert!(
             entries[0]

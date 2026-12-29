@@ -211,6 +211,79 @@ fn a_destination_below_a_file_reports_the_create_step_like_the_unsandboxed_run()
     }
 }
 
+/// A ZIP and a 7z that the listing refuses, written into `dir`.
+fn refused_listed_archives(dir: &Path) -> [PathBuf; 2] {
+    let zip_path = dir.join("bad.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+    zip.start_file("../escape", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.finish().unwrap();
+
+    let sevenz_path = dir.join("bad.7z");
+    let mut sevenz = sevenz_rust2::ArchiveWriter::create(&sevenz_path).unwrap();
+    sevenz
+        .push_archive_entry(
+            sevenz_rust2::ArchiveEntry::new_file("../escape"),
+            Some(std::io::Cursor::new(b"x")),
+        )
+        .unwrap();
+    sevenz.finish().unwrap();
+
+    [zip_path, sevenz_path]
+}
+
+#[test]
+fn a_refused_zip_or_7z_leaves_no_destination_it_created() {
+    if !kernel_enforces() {
+        return;
+    }
+    let work = TempDir::new().unwrap();
+    for archive in refused_listed_archives(work.path()) {
+        let plain = extract(&archive, work.path(), "plain", &[]);
+        assert!(!plain.destination_exists, "the unsandboxed run discards");
+
+        for mode in MODES {
+            // A bare name has an empty parent; a trailing `/` must not matter.
+            for name in [mode.to_owned(), format!("{mode}/")] {
+                let output = cargo_bin_cmd!("exarch")
+                    .current_dir(work.path())
+                    .args(["extract", "--json", "--sandbox", mode])
+                    .arg(&archive)
+                    .arg(&name)
+                    .output()
+                    .unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+                assert_eq!(output.status.code(), Some(plain.code), "{name}: {json}");
+                assert_eq!(
+                    json["error"]["kind"].as_str(),
+                    plain.kind.as_deref(),
+                    "{archive:?} {name}: {json}"
+                );
+                assert_eq!(json["sandbox"]["status"], "enforced", "{json}");
+                assert!(!work.path().join(mode).exists(), "{name}: {json}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refused_zip_keeps_a_destination_that_already_existed() {
+    if !kernel_enforces() {
+        return;
+    }
+    let work = TempDir::new().unwrap();
+    let [archive, _] = refused_listed_archives(work.path());
+    for mode in MODES {
+        std::fs::create_dir(work.path().join(mode)).unwrap();
+
+        let boxed = extract(&archive, work.path(), mode, &["--sandbox", mode]);
+
+        assert_ne!(boxed.code, 0, "{mode}");
+        assert!(boxed.destination_exists, "{mode}");
+    }
+}
+
 #[cfg(feature = "test-hooks")]
 #[test]
 fn a_forced_exit_while_stalled_leaves_what_the_unsandboxed_forced_exit_leaves() {

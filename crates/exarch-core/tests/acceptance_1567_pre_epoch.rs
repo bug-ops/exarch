@@ -4,6 +4,8 @@
 #![expect(clippy::disallowed_methods, reason = "integration test fixture setup")]
 
 use std::fs::File;
+#[cfg(unix)]
+use std::fs::FileTimes;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -49,4 +51,56 @@ fn a_file_dated_before_1970_keeps_its_time() {
 #[test]
 fn a_long_named_file_dated_before_1970_keeps_its_time_and_name() {
     assert_keeps_time(&"n".repeat(150));
+}
+
+/// #1623: a link keeps its own time, not its target's.
+#[cfg(unix)]
+#[track_caller]
+fn assert_link_keeps_time(target: &str, time: SystemTime) {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join(target), b"x\n").unwrap();
+    let link = dir.path().join("ln");
+    std::os::unix::fs::symlink(target, &link).unwrap();
+    std::fs::set_times_nofollow(&link, FileTimes::new().set_modified(time)).unwrap();
+    let archive = dir.path().join("t.tar");
+    create_archive(&archive, &[&link], &CreationConfig::default()).unwrap();
+
+    let manifest = list_archive(
+        &archive,
+        &SecurityConfig::default().with_allow_symlinks(true),
+    )
+    .unwrap();
+    assert_eq!(manifest.entries()[0].modified, Some(time));
+    assert_eq!(manifest.entries()[0].path.as_os_str(), "ln");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_keeps_its_time() {
+    assert_link_keeps_time("short", UNIX_EPOCH + Duration::from_hours(277_777));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_dated_before_1970_keeps_its_time() {
+    assert_link_keeps_time("short", before_epoch());
+    assert_link_keeps_time(&"n".repeat(150), before_epoch());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_has_no_time_when_permissions_are_not_preserved() {
+    let dir = TempDir::new().unwrap();
+    let link = dir.path().join("ln");
+    std::os::unix::fs::symlink("nowhere", &link).unwrap();
+    let archive = dir.path().join("t.tar");
+    let config = CreationConfig::default().with_preserve_permissions(false);
+    create_archive(&archive, &[&link], &config).unwrap();
+
+    let manifest = list_archive(
+        &archive,
+        &SecurityConfig::default().with_allow_symlinks(true),
+    )
+    .unwrap();
+    assert_eq!(manifest.entries()[0].modified, Some(UNIX_EPOCH));
 }

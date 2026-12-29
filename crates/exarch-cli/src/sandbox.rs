@@ -28,6 +28,12 @@
 //! example `~/.vim/pack/p/opt` can be renamed to `start`. It cannot create,
 //! write, truncate or remove files there.
 //!
+//! A sandboxed `extract` that writes in place (ZIP, 7z) into a missing
+//! destination with an existing parent creates that directory before it is
+//! confined, and removes it again, while empty, when the run fails. The parent
+//! is granted `REMOVE_DIR` only, so a confined process can, beneath the
+//! destination's parent and at any depth, remove empty directories.
+//!
 //! Nothing is granted on the temporary directory: `--decode-reuse temp-file`
 //! cannot create its spool there, and core then decodes again instead of
 //! reusing, so the result is the same and only the optimisation is lost.
@@ -54,6 +60,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::num::NonZeroU8;
 use std::path::Path;
+use std::path::PathBuf;
 
 use exarch_core::StagingReservation;
 use serde::Serialize;
@@ -296,7 +303,75 @@ enum Plan {
 enum Rules<'a> {
     ReadOnly,
     InPlace(&'a Path),
+    Created(&'a CreatedDestination),
     Reserved(&'a StagingReservation),
+}
+
+/// Device and inode of one directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirectoryId {
+    dev: u64,
+    ino: u64,
+}
+
+impl DirectoryId {
+    /// The identity of the directory at `path`, not following a symlink; `None`
+    /// when there is no directory there or the platform has no identity.
+    #[cfg(unix)]
+    fn of(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        metadata.is_dir().then(|| Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    const fn of(_path: &Path) -> Option<Self> {
+        None
+    }
+}
+
+/// A destination the run created in an existing parent. Its confinement may
+/// remove it again, so a failed run leaves nothing, as an unsandboxed one does.
+#[derive(Debug)]
+pub struct CreatedDestination {
+    path: PathBuf,
+    parent: PathBuf,
+    identity: DirectoryId,
+}
+
+impl CreatedDestination {
+    /// Records the directory the caller has just created at `output_dir`, or
+    /// `None` when it cannot be identified and so must not be removed.
+    #[must_use]
+    pub fn record(output_dir: &Path) -> Option<Self> {
+        let parent = output_dir.parent()?;
+        let parent = if parent.is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        Some(Self {
+            identity: DirectoryId::of(output_dir)?,
+            path: output_dir.to_path_buf(),
+            parent: parent.to_path_buf(),
+        })
+    }
+
+    /// Removes the destination if it is still the recorded directory and is
+    /// empty; anything else stays.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "removes the empty directory this run created, after checking its identity"
+    )]
+    pub fn remove_if_empty(self) {
+        if DirectoryId::of(&self.path) == Some(self.identity) {
+            let _ = std::fs::remove_dir(&self.path);
+        }
+    }
 }
 
 /// Marks a [`Preflight`] of a command that only reads the archive.
@@ -323,6 +398,10 @@ pub enum DestinationScope<'a> {
     /// `extract` straight into an existing destination: its subtree is
     /// writable.
     InPlace(&'a Path),
+    /// `extract` straight into a destination this run created: its subtree is
+    /// writable, and its parent may remove directories (the cleanup after a
+    /// failed run).
+    Created(&'a CreatedDestination),
     /// `extract` through a reserved stage: the stage is writable, and its
     /// parent may create and remove directories (the publish rename).
     Reserved(&'a StagingReservation),
@@ -491,6 +570,7 @@ impl Preflight<Destination> {
     ) -> Result<SandboxStatus, NotEnforced> {
         let rules = match scope {
             DestinationScope::InPlace(destination) => Rules::InPlace(destination),
+            DestinationScope::Created(destination) => Rules::Created(destination),
             DestinationScope::Reserved(reservation) => Rules::Reserved(reservation),
         };
         self.apply(archive, rules)
@@ -734,6 +814,17 @@ mod platform {
                     destination_rights(abi),
                 ))?;
             }
+            Rules::Created(destination) => {
+                created = created
+                    .add_rule(PathBeneath::new(
+                        PathFd::new(&destination.path)?,
+                        destination_rights(abi),
+                    ))?
+                    .add_rule(PathBeneath::new(
+                        PathFd::new(&destination.parent)?,
+                        AccessFs::RemoveDir,
+                    ))?;
+            }
             Rules::Reserved(reservation) => {
                 created = created
                     .add_rule(PathBeneath::new(
@@ -884,6 +975,24 @@ mod tests {
         SandboxStatus::Unavailable {
             reason: Unavailable::Disabled,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_recorded_directory_is_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let out = temp.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let replaced = CreatedDestination::record(&out).unwrap();
+        // Renamed, not removed, so its inode cannot be handed out again.
+        std::fs::rename(&out, temp.path().join("moved")).unwrap();
+        std::fs::create_dir(&out).unwrap();
+
+        replaced.remove_if_empty();
+        assert!(out.is_dir());
+
+        CreatedDestination::record(&out).unwrap().remove_if_empty();
+        assert!(!out.exists());
     }
 
     #[test]

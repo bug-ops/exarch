@@ -197,8 +197,14 @@ impl RawHeader {
 
     /// Declares `size` bytes of data.
     #[must_use]
-    pub fn size(mut self, size: u64) -> Self {
-        self.block[SIZE].copy_from_slice(&number(size));
+    pub fn size(self, size: u64) -> Self {
+        self.size_field(number(size))
+    }
+
+    /// Sets the size field as it is, to build a number a reader must refuse.
+    #[must_use]
+    pub fn size_field(mut self, field: Number) -> Self {
+        self.block[SIZE].copy_from_slice(&field);
         self
     }
 

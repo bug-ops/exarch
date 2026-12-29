@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With absolute paths allowed, an absolute hardlink target is relocated into the destination with or without a selection (#1611).
 - A hardlink whose target the extension allowlist leaves out is `SecurityViolation` (`Violation::HardlinkTargetExtensionSkipped`), not `InvalidArchive` (#1628).
 - `verify` checks the compression ratio of ZIP symlink data and can fail an archive it passed before (#1628).
+- A hardlink whose target the selection or allowlist leaves out is refused as left out, not as a nonexistent target (`InvalidArchive`), also when a file stands there in the destination (#1638).
 
 ### Added
 
@@ -41,6 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `exarch-cli`: `list --json` reports a negative `modified` for entries before 1970, `list -l` counts entries, `create --verbose` shows symlinks (#1628).
 - Node `listArchiveBytesWithProgress` and `verifyArchiveBytesWithProgress` honor an abort without a progress callback (#1628).
 - crates.io publishing builds and tests in a job without the publish identity (#1628).
+- Dependencies: `smallvec` 2.0, `rpassword` 8.0 (#1638).
+- TAR creation stores the modification time of symbolic links (#1638).
+- `exarch-cli`: a refused ZIP or 7z under `--sandbox` removes the destination it created; the parent is granted `REMOVE_DIR` for that (#1638).
 
 ### Fixed
 
@@ -57,6 +61,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The 7z pre-pass agrees with TAR and ZIP about parents under earlier symlinks (#1628).
 - `--atomic --force` removes the backup of an empty mode 000 destination (#1628).
 - `create` no longer archives the previous output spelled in another case (#1628).
+- `verify` no longer charges left-out files to the size limits (#1638).
+- `exarch-cli`: the destination check accepts a dangling destination link completed by an earlier directory entry, and, under `--force`, a directory entry at an archive symlink to `.` (#1638).
+- `verify` accepts a hardlink whose symlink is spelled in another case under a strip on name-folding hosts (#1638).
+- A failed listing reports the refusal extraction raises first for 7z symlinks on Windows, parents of unselected entries and link targets through destination symlinks (#1638).
+- The 7z pre-pass keeps judging the destination after a symlink lands below another (#1638).
+- Windows: cleanup after a failed run removes only the directories it made (#1638).
+- ZIP creation works on a 128 KiB thread stack in the Python extension on glibc aarch64 (#1638).
+- `create` leaves its previous output out when spelled in another case on Windows and case-insensitive Linux mounts (#1638).
 
 ## [0.15.0] - 2026-12-24
 

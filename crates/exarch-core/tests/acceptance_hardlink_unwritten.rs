@@ -8,6 +8,8 @@
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
+use std::mem::Discriminant;
+use std::mem::discriminant;
 use std::num::NonZero;
 use std::path::Path;
 
@@ -23,8 +25,10 @@ use exarch_core::ExtractRequest;
 use exarch_core::ExtractionOptions;
 use exarch_core::ListOptions;
 use exarch_core::ListRequest;
+use exarch_core::Malformation;
 use exarch_core::SecurityConfig;
 use exarch_core::StripComponents;
+use exarch_core::Violation;
 use sink_support::tar_archive;
 use sink_support::tar_dir;
 use sink_support::tar_file;
@@ -40,7 +44,24 @@ fn stripping_one(config: SecurityConfig) -> SecurityConfig {
     config.with_selection(EntrySelection::default().with_strip(Some(strip)))
 }
 
-/// The check refuses with the error code extraction gives, and writes nothing.
+/// The variant of a refusal, down to the malformation or violation it names.
+#[derive(Debug, PartialEq, Eq)]
+enum Kind {
+    Malformed(Discriminant<Malformation>),
+    Refused(Discriminant<Violation>),
+    Other(Discriminant<ArchiveError>),
+}
+
+fn kind(error: &ArchiveError) -> Kind {
+    match error {
+        ArchiveError::InvalidArchive(malformation) => Kind::Malformed(discriminant(malformation)),
+        ArchiveError::SecurityViolation { kind, .. } => Kind::Refused(discriminant(kind)),
+        other => Kind::Other(discriminant(other)),
+    }
+}
+
+/// The check refuses with the kind of error extraction gives, and writes
+/// nothing.
 #[track_caller]
 fn assert_refused_up_front(
     entries: &[Vec<u8>],
@@ -79,8 +100,8 @@ fn assert_refused_up_front(
         panic!("{existing:?}: the check passed a run extraction refuses with {extracted}");
     };
     assert_eq!(
-        refusal.error_code(),
-        extracted.error_code(),
+        kind(&refusal),
+        kind(&extracted),
         "{existing:?}: check: {refusal}; extraction: {extracted}"
     );
     assert_eq!(after_check, before);
@@ -201,12 +222,82 @@ fn check_refuses_an_absent_hardlink_target_when_the_destination_does_not_exist()
     let listed = ListRequest::new(&hardlinks())
         .for_extraction(&archive, DecodeReuse::default())
         .unwrap();
+    let extracted = ExtractRequest::new(&hardlinks())
+        .extract(&archive, dir.path().join("probe"))
+        .expect_err("extraction refuses the run");
+    let extracted = match extracted {
+        ArchiveError::PartialExtraction(partial) => partial.into_parts().0,
+        other => other,
+    };
 
     for check in [DestinationCheck::Vacant, DestinationCheck::Replaceable] {
-        let refused = listed.check_destination(&dest, check);
-        assert!(refused.is_err(), "{check:?}: {refused:?}");
+        let Err(refusal) = listed.check_destination(&dest, check) else {
+            panic!("{check:?}: the check passed a run extraction refuses with {extracted}");
+        };
+        assert_eq!(kind(&refusal), kind(&extracted), "{check:?}: {refusal}");
         assert!(!dest.exists());
     }
+
+    let written = [tar_file("f", b"x"), tar_hardlink("h", "f")];
+    std::fs::write(&archive, tar_archive(&written)).unwrap();
+    ListRequest::new(&hardlinks())
+        .for_extraction(&archive, DecodeReuse::default())
+        .and_then(|listed| listed.check_destination(&dest, DestinationCheck::Vacant))
+        .expect("a written target passes a missing destination");
+    ExtractRequest::new(&hardlinks())
+        .extract(&archive, &dest)
+        .expect("extraction completes");
+}
+
+#[test]
+fn check_refuses_a_hardlink_to_a_parent_of_an_absent_directory() {
+    let entries = after_notes(vec![tar_file("f", b"x"), tar_hardlink("h", "gone/../f")]);
+    assert_refused_by_both_checks(&entries, &hardlinks(), |_| {});
+}
+
+#[test]
+fn check_refuses_a_hardlink_through_a_directory_the_archive_makes_later() {
+    let entries = after_notes(vec![
+        tar_file("f", b"x"),
+        tar_hardlink("h", "d/../f"),
+        tar_dir("d/"),
+    ]);
+    assert_refused_by_both_checks(&entries, &hardlinks(), |_| {});
+}
+
+#[test]
+fn check_refuses_a_hardlink_target_outside_the_destination() {
+    let entries = after_notes(vec![tar_hardlink("h", "../x")]);
+    assert_refused_by_both_checks(&entries, &hardlinks(), |_| {});
+}
+
+#[test]
+fn check_refuses_a_hardlink_target_below_a_banned_component() {
+    let entries = after_notes(vec![tar_hardlink("h", ".git/x")]);
+    assert_refused_by_both_checks(&entries, &hardlinks(), |_| {});
+}
+
+#[test]
+fn check_passes_a_left_out_hardlink_and_refuses_it_when_selected() {
+    let entries = after_notes(vec![tar_hardlink("h", "gone")]);
+    let left_out = hardlinks().with_selection(
+        EntrySelection::default().with_exclude(EntryPattern::try_from("h").unwrap()),
+    );
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("a.tar");
+    std::fs::write(&archive, tar_archive(&entries)).unwrap();
+    let dest = dir.path().join("dest");
+    std::fs::create_dir(&dest).unwrap();
+
+    ListRequest::new(&left_out)
+        .for_extraction(&archive, DecodeReuse::default())
+        .and_then(|listed| listed.check_destination(&dest, DestinationCheck::Vacant))
+        .expect("a left-out hardlink needs no target");
+    ExtractRequest::new(&left_out)
+        .extract(&archive, &dest)
+        .expect("extraction completes");
+
+    assert_refused_up_front(&entries, &hardlinks(), ExistingFiles::Overwrite, |_| {});
 }
 
 /// A passing archive, the refused one beside it, and their config.
@@ -216,7 +307,7 @@ type Contrast = (Vec<Vec<u8>>, Vec<Vec<u8>>, SecurityConfig);
 /// the target names.
 #[test]
 fn check_passes_a_written_target_and_refuses_the_unwritten_one() {
-    let cases: [Contrast; 3] = [
+    let cases: [Contrast; 4] = [
         (
             vec![
                 tar_file("f", b"x"),
@@ -247,6 +338,11 @@ fn check_passes_a_written_target_and_refuses_the_unwritten_one() {
             vec![tar_file("p/f", b"x"), tar_hardlink("p/h", "p/f")],
             vec![tar_file("p/f", b"x"), tar_hardlink("p/h", "p/g")],
             stripping_one(hardlinks()),
+        ),
+        (
+            vec![tar_file("f", b"x"), tar_hardlink("h", "./f")],
+            vec![tar_file("f", b"x"), tar_hardlink("h", "./g")],
+            hardlinks(),
         ),
     ];
     for (passing, refused, config) in cases {

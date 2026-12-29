@@ -50,17 +50,28 @@ fn write_tar(path: &Path, entries: &[Entry]) {
     builder.finish().unwrap();
 }
 
-fn extract_force(dir: &Path, entries: &[Entry]) -> Output {
+/// `exarch --json extract` of `entries` into `dest`.
+fn extract(dir: &Path, dest: &Path, entries: &[Entry], flags: &[&str]) -> Output {
     let archive = dir.join("a.tar");
     write_tar(&archive, entries);
     cargo_bin_cmd!("exarch")
         .arg("--json")
         .arg("extract")
         .arg(&archive)
-        .arg(dir.join("q"))
-        .args(["--force", "--allow-symlinks", "--allow-hardlinks"])
+        .arg(dest)
+        .args(flags)
+        .args(["--allow-symlinks", "--allow-hardlinks"])
         .output()
         .unwrap()
+}
+
+fn extract_force(dir: &Path, entries: &[Entry]) -> Output {
+    extract(dir, &dir.join("q"), entries, &["--force"])
+}
+
+fn error_of(output: &Output) -> serde_json::Value {
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    report["error"].clone()
 }
 
 /// A destination holding only `notes.txt`.
@@ -82,8 +93,7 @@ fn assert_refused_up_front(entries: &[Entry]) -> serde_json::Value {
     assert!(!output.status.success());
     assert_eq!(std::fs::read(dest.join("notes.txt")).unwrap(), b"old");
     assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let error = report["error"].clone();
+    let error = error_of(&output);
     assert!(error["partial_report"].is_null(), "{error}");
     assert!(
         !error["message"].as_str().unwrap().contains("were written"),
@@ -117,6 +127,33 @@ fn extract_force_refuses_a_link_below_an_archive_symlink_before_writing() {
         Entry::Symlink("s/l", "x"),
         Entry::Symlink("s", "d"),
     ]);
+}
+
+const UNWRITTEN_TARGET: [Entry; 2] = [Entry::File("notes.txt"), Entry::Hardlink("h", "gone")];
+
+#[test]
+fn extract_force_leaves_nothing_in_a_destination_whose_parent_is_missing() {
+    let dir = TempDir::new().unwrap();
+    let dest = dir.path().join("p/two");
+
+    let output = extract(dir.path(), &dest, &UNWRITTEN_TARGET, &["--force"]);
+
+    assert!(!output.status.success());
+    assert!(!dir.path().join("p").exists());
+}
+
+#[test]
+fn extract_does_not_advise_force_where_force_would_be_refused() {
+    let (dir, dest) = destination();
+
+    let output = extract(dir.path(), &dest, &UNWRITTEN_TARGET, &[]);
+
+    assert!(!output.status.success());
+    let error = error_of(&output);
+    let hint = error["hint"].as_str().unwrap();
+    assert!(!hint.contains("Use --force"), "{hint}");
+    assert!(hint.contains("gone"), "the hint gives the refusal: {hint}");
+    assert_eq!(std::fs::read(dest.join("notes.txt")).unwrap(), b"old");
 }
 
 #[cfg(target_os = "macos")]

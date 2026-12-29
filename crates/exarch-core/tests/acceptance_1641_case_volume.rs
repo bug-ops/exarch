@@ -24,6 +24,7 @@ use exarch_core::SecurityConfig;
 use sink_support::tar_archive;
 use sink_support::tar_dir;
 use sink_support::tar_file;
+use sink_support::tar_hardlink;
 use sink_support::tar_symlink;
 use tempfile::TempDir;
 
@@ -41,7 +42,9 @@ fn case_sensitive() -> bool {
 /// and a refusing check writes nothing.
 #[track_caller]
 fn assert_agrees(entries: &[Vec<u8>], existing: ExistingFiles, occupy: impl Fn(&Path)) {
-    let config = SecurityConfig::default().with_allow_symlinks(true);
+    let config = SecurityConfig::default()
+        .with_allow_symlinks(true)
+        .with_allow_hardlinks(true);
     let dir = TempDir::new().unwrap();
     let archive = dir.path().join("a.tar");
     std::fs::write(&archive, tar_archive(entries)).unwrap();
@@ -113,4 +116,29 @@ fn check_passes_a_skip_run_whose_links_differ_only_in_case() {
         tar_file("t", b"x"),
     ];
     assert_agrees(&entries, ExistingFiles::Skip, |_| {});
+}
+
+/// `f` names nothing where only `F` is written.
+#[test]
+fn check_refuses_a_hardlink_to_another_spelling_of_the_written_file() {
+    if !case_sensitive() {
+        return;
+    }
+    let entries = [
+        tar_file("notes.txt", b"new"),
+        tar_file("F", b"x"),
+        tar_hardlink("h", "f"),
+    ];
+    assert_agrees(&entries, ExistingFiles::Overwrite, |_| {});
+
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("a.tar");
+    std::fs::write(&archive, tar_archive(&entries)).unwrap();
+    let config = SecurityConfig::default().with_allow_hardlinks(true);
+    let dest = dir.path().join("missing");
+    let checked = ListRequest::new(&config)
+        .for_extraction(&archive, DecodeReuse::default())
+        .and_then(|listed| listed.check_destination(&dest, DestinationCheck::Replaceable));
+    assert!(checked.is_err(), "{checked:?}");
+    assert!(!dest.exists());
 }

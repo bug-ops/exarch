@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use exarch_core::ArchiveError;
 use exarch_core::DecompressionBudget;
 use exarch_core::ErrorCode;
+#[cfg(unix)]
 use exarch_core::Extension;
+#[cfg(unix)]
 use exarch_core::ExtensionFilter;
 use exarch_core::ExtractRequest;
 use exarch_core::IntegrityCheck;
@@ -37,15 +39,22 @@ mod link_views;
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
+#[cfg(unix)]
 use link_views::Format;
+#[cfg(unix)]
 use link_views::Refusal;
 use link_views::cause;
+#[cfg(unix)]
 use link_views::config;
+#[cfg(unix)]
 use link_views::run;
 use sink_support::tar_archive;
+#[cfg(unix)]
 use sink_support::tar_dir;
 use sink_support::tar_file;
+#[cfg(unix)]
 use sink_support::tar_hardlink;
+#[cfg(unix)]
 use sink_support::tar_symlink;
 use sink_support::testkit::raw_zip::RawEntry;
 use sink_support::testkit::raw_zip::RawZip;
@@ -144,11 +153,13 @@ fn a_tar_directory_over_the_size_limits_is_refused_for_its_payload() {
     assert!(payload(&verified.unwrap_err()));
 }
 
+#[cfg(unix)]
 fn txt_only() -> SecurityConfig {
     let filter = ExtensionFilter::only(vec![Extension::try_from("txt").unwrap()]).unwrap();
     config().with_allowed_extensions(filter)
 }
 
+#[cfg(unix)]
 #[test]
 fn a_skipped_file_reached_through_an_archive_link_is_named_as_left_out() {
     let entries = [

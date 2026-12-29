@@ -355,13 +355,16 @@ fn an_empty_seven_zip_link_target_yields_to_an_earlier_refused_name() {
         skip,
         "symlinks not allowed",
     );
-    assert_alike(
-        "a.7z",
-        &alone,
-        &links_allowed(),
-        skip,
-        "symlink target is empty",
-    );
+    // A host without symlinks refuses the link before it reads the target.
+    if cfg!(unix) {
+        assert_alike(
+            "a.7z",
+            &alone,
+            &links_allowed(),
+            skip,
+            "symlink target is empty",
+        );
+    }
 }
 
 /// No placement conflict precedes a later refusal of the 7z file table.
@@ -828,7 +831,10 @@ fn an_over_long_seven_zip_link_target_is_refused_where_extraction_refuses_it() {
         (roomy.clone(), "symlinks not allowed"),
         (roomy.with_allow_symlinks(true), "too long"),
     ] {
-        assert_alike("a.7z", &archive, &config, skip, expected);
+        // A host without symlinks refuses an allowed link first (#1629).
+        if cfg!(unix) || config.allowed.symlinks == exarch_core::Admit::Refuse {
+            assert_alike("a.7z", &archive, &config, skip, expected);
+        }
     }
 }
 

@@ -874,6 +874,41 @@ fn a_destination_whatever_its_mode_is_replaced_and_its_backup_removed() {
     }
 }
 
+/// Without any owner bit some platforms give no handle on the backup, so it
+/// has to be removed by name.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "netbsd",
+    target_os = "illumos"
+))]
+#[test]
+fn an_empty_destination_of_mode_000_is_replaced_and_its_backup_removed() {
+    let fx = Fixture::new();
+    if !removal_is_enforced(&fx.parent) {
+        eprintln!("skipping: directory permissions are not enforced (running as root?)");
+        return;
+    }
+    let dest = fx.parent.join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let result = fx.extract(&dest, Staging::AtomicReplace, &mut Hooks::default());
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let report = result.unwrap();
+
+    assert!(
+        !report
+            .warnings
+            .iter()
+            .any(|warning| matches!(warning, ExtractionWarning::BackupCleanupFailed { .. })),
+        "{:?}",
+        report.warnings
+    );
+    assert!(fx.leftovers().is_empty(), "{:?}", fx.leftovers());
+}
+
 /// Empties and recreates the destination, as an attacker with write access to
 /// its parent would: where the filesystem reissues an inode number at once
 /// (ext4, tmpfs) only a held handle on the old directory tells the two apart.
@@ -1778,7 +1813,7 @@ mod seeding {
     #[test]
     fn a_withheld_inheritance_keeps_every_publish_path_private() {
         let reason = NarrowingReason::AclUnreadable;
-        let withheld = || Seed::FillEmpty(FileIdentity::Unknown, Inheritance::Withheld(reason));
+        let withheld = || Seed::fill_empty(FileIdentity::Unknown, Inheritance::Withheld(reason));
 
         let (_temp, parent, pin, seed) = stage(|_| withheld());
         let mut staging =
@@ -1805,7 +1840,7 @@ mod seeding {
         assert_eq!(mode_of(&output), 0o700);
 
         let report = swap_adopted_for_test(adoption(), |_| {
-            Seed::Replace(FileIdentity::Unknown, Inheritance::Withheld(reason))
+            Seed::replace(FileIdentity::Unknown, Inheritance::Withheld(reason))
         });
         assert_eq!(narrowing::reasons(&report), [reason]);
     }
@@ -1816,7 +1851,7 @@ mod seeding {
     }
 
     fn withheld_stage(reason: NarrowingReason) -> (TempDir, PathBuf, Rc<VettedDir>, Seed) {
-        stage(|_| Seed::FillEmpty(FileIdentity::Unknown, Inheritance::Withheld(reason)))
+        stage(|_| Seed::fill_empty(FileIdentity::Unknown, Inheritance::Withheld(reason)))
     }
 
     #[test]
@@ -1869,7 +1904,7 @@ mod seeding {
         let (uid, _) = me();
         let foreign = Gid::of(&std::fs::metadata("/").unwrap());
         let (temp, parent, pin, seed) =
-            stage(|temp| Seed::FillEmpty(identity(temp, "seeded-from"), Inheritance::None));
+            stage(|temp| Seed::fill_empty(identity(temp, "seeded-from"), Inheritance::None));
         let adopted_from = identity(&temp, "adopted-from");
         let mut staging =
             StagingDir::create(Rc::clone(&pin), StagingSite::at(&parent), seed).unwrap();
@@ -1892,7 +1927,7 @@ mod seeding {
     #[test]
     fn children_seeded_from_another_destination_keep_the_root_private() {
         let (temp, parent, pin, seed) =
-            stage(|temp| Seed::FillEmpty(identity(temp, "seeded-from"), Inheritance::None));
+            stage(|temp| Seed::fill_empty(identity(temp, "seeded-from"), Inheritance::None));
         let adopted_from = identity(&temp, "adopted-from");
         let mut staging =
             StagingDir::create(Rc::clone(&pin), StagingSite::at(&parent), seed).unwrap();
@@ -1908,7 +1943,7 @@ mod seeding {
     #[test]
     fn children_seeded_from_the_destination_being_adopted_leave_the_root_open() {
         let (temp, parent, pin, seed) =
-            stage(|temp| Seed::FillEmpty(identity(temp, "dest"), Inheritance::None));
+            stage(|temp| Seed::fill_empty(identity(temp, "dest"), Inheritance::None));
         let same = identity_of(&temp.path().join("dest")).unwrap();
         let mut staging =
             StagingDir::create(Rc::clone(&pin), StagingSite::at(&parent), seed).unwrap();
@@ -1928,7 +1963,7 @@ mod seeding {
 
         let report =
             swap_adopted_for_test(adoption().of_destination_identity(other_identity), |id| {
-                Seed::Replace(id, Inheritance::None)
+                Seed::replace(id, Inheritance::None)
             });
 
         assert_eq!(
@@ -1948,7 +1983,7 @@ mod seeding {
                 parent: &destination.parent,
                 destination: &output,
             },
-            Seed::FillEmpty(identity(&temp, "gone"), Inheritance::None),
+            Seed::fill_empty(identity(&temp, "gone"), Inheritance::None),
         )
         .unwrap();
         let mut report = ExtractionReport::new();
@@ -1978,7 +2013,7 @@ mod seeding {
     #[test]
     fn replacing_never_probes_the_umask() {
         let (_temp, parent, pin, seed) =
-            stage(|temp| Seed::Replace(identity(temp, "dest"), Inheritance::None));
+            stage(|temp| Seed::replace(identity(temp, "dest"), Inheritance::None));
 
         let mut staging =
             StagingDir::create(Rc::clone(&pin), StagingSite::at(&parent), seed).unwrap();
@@ -1994,7 +2029,7 @@ mod seeding {
         use super::*;
 
         fn seeded_from(temp: &TempDir) -> Seed {
-            Seed::FillEmpty(
+            Seed::fill_empty(
                 identity(temp, "dest"),
                 Inheritance::Stage(InheritedAcl::valid_for_test()),
             )
@@ -2036,7 +2071,7 @@ mod seeding {
             let temp = TempDir::new().unwrap();
             let output = temp.path().canonicalize().unwrap().join("dest");
             let destination = AtomicDestination::resolve(&output).unwrap();
-            let seed = Seed::FillEmpty(
+            let seed = Seed::fill_empty(
                 identity(&temp, "gone"),
                 Inheritance::Stage(InheritedAcl::valid_for_test()),
             );
@@ -2066,7 +2101,7 @@ mod seeding {
         #[test]
         fn an_inheritance_the_kernel_refuses_is_withheld_and_leaves_no_acl() {
             let (_temp, parent, pin, seed) = stage(|temp| {
-                Seed::FillEmpty(
+                Seed::fill_empty(
                     identity(temp, "dest"),
                     Inheritance::Stage(InheritedAcl::invalid_for_test()),
                 )

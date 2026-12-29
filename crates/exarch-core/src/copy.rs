@@ -1,15 +1,13 @@
 //! Optimized file copy implementation with reusable buffers.
 //!
-//! OPT-C002: Provides a stack-allocated copy buffer for efficient file
-//! extraction without heap allocations on every copy operation. This reduces
-//! memory pressure and improves throughput by 5-10% compared to
-//! `std::io::copy`.
+//! OPT-C002: Provides a reusable copy buffer, so file extraction does not
+//! allocate on every copy operation.
 //!
 //! # Security Guarantees
 //!
 //! - Preserves quota overflow detection via checked arithmetic
 //! - No unsafe code
-//! - Buffer size is constant and stack-allocated
+//! - Buffer size is constant
 //! - When called with a declared `expected_size` (GHSA-5j8q-wxg5-hj4r),
 //!   enforces it as a hard streaming ceiling rather than trusting it: the copy
 //!   aborts the instant more bytes have been decompressed than the archive
@@ -76,26 +74,20 @@ impl CancelClock {
 /// between memory usage and I/O performance.
 const COPY_BUFFER_SIZE: usize = 64 * 1024;
 
-/// Stack-allocated reusable buffer used internally by [`copy_bounded`].
+/// Reusable buffer of [`copy_bounded`], on the heap so that an extraction runs
+/// on a thread with a small stack.
 #[derive(Debug)]
 pub(crate) struct CopyBuffer {
-    // Stack allocation is intentional for performance (avoids heap overhead)
-    buf: [u8; COPY_BUFFER_SIZE],
+    buf: Box<[u8]>,
 }
 
 impl CopyBuffer {
-    /// Creates a new copy buffer.
-    ///
-    /// The buffer is allocated on the stack and zero-initialized.
+    /// Creates a new zero-initialized copy buffer.
     #[inline]
     #[must_use]
-    #[expect(
-        clippy::large_stack_arrays,
-        reason = "the copy buffer is deliberately a fixed-size array"
-    )]
     pub(crate) fn new() -> Self {
         Self {
-            buf: [0u8; COPY_BUFFER_SIZE],
+            buf: vec![0u8; COPY_BUFFER_SIZE].into_boxed_slice(),
         }
     }
 
@@ -182,7 +174,7 @@ pub(crate) fn copy_with_buffer<R: Read + ?Sized, W: Write + ?Sized>(
 /// Copies data from reader to writer using the provided reusable buffer.
 ///
 /// This is an optimized version of `std::io::copy` that:
-/// - Uses a caller-provided buffer (avoiding heap allocation)
+/// - Uses a caller-provided buffer (one allocation for any number of copies)
 /// - Uses checked arithmetic to detect quota overflows
 /// - Enforces `expected_size`, if given, as a hard ceiling on the stream rather
 ///   than trusting it as pre-validated metadata

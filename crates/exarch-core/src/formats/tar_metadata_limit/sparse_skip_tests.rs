@@ -11,38 +11,19 @@ use super::*;
 use crate::ArchiveError;
 use crate::formats::source_fault::SourceRead;
 use crate::formats::source_fault::SourceTap;
+use crate::testkit::raw_tar::RawHeader;
 
 const BLOCK: usize = 512;
 const HOLE: u64 = 1 << 32;
 const EXPAND: TarSparsePolicy = TarSparsePolicy::Expand;
 
-fn octal(value: u64) -> [u8; 12] {
-    let mut field = [0u8; 12];
-    field[..11].copy_from_slice(format!("{value:011o}").as_bytes());
-    field
-}
-
 /// An old GNU sparse member with one region of `archived` at offset 0 and a
 /// trailing hole up to `real_size`.
 fn sparse_member(name: &str, archived: &[u8], real_size: u64) -> Vec<u8> {
-    let mut header = [0u8; BLOCK];
-    header[..name.len()].copy_from_slice(name.as_bytes());
-    header[100..108].copy_from_slice(b"0000644\0");
-    header[108..116].copy_from_slice(b"0000000\0");
-    header[116..124].copy_from_slice(b"0000000\0");
-    header[124..136].copy_from_slice(&octal(archived.len() as u64));
-    header[136..148].copy_from_slice(&octal(0));
-    header[156] = b'S';
-    header[257..265].copy_from_slice(b"ustar  \0");
-    header[386..398].copy_from_slice(&octal(0));
-    header[398..410].copy_from_slice(&octal(archived.len() as u64));
-    header[410..422].copy_from_slice(&octal(real_size));
-    header[422..434].copy_from_slice(&octal(0));
-    header[483..495].copy_from_slice(&octal(real_size));
-    header[148..156].fill(b' ');
-    let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
-    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    let mut bytes = header.to_vec();
+    let regions = [(0, archived.len() as u64), (real_size, 0)];
+    let mut bytes = RawHeader::sparse(name.as_bytes(), archived.len() as u64, real_size, &regions)
+        .finish()
+        .to_vec();
     bytes.extend_from_slice(archived);
     bytes.resize(bytes.len().next_multiple_of(BLOCK), 0);
     bytes

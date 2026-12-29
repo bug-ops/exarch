@@ -476,6 +476,14 @@ pub enum Violation {
         /// The target path, as the archive names it.
         target: Box<str>,
     },
+    /// A hardlink whose target the extension allowlist leaves out, so the
+    /// extraction writes no file there.
+    HardlinkTargetExtensionSkipped {
+        /// The hardlink entry path.
+        link: Box<str>,
+        /// The target path, as the archive names it.
+        target: Box<str>,
+    },
     /// A hardlink whose target path is the landing of several entries, after
     /// stripping or flattening made them collide.
     HardlinkTargetAmbiguous {
@@ -563,6 +571,7 @@ impl Violation {
             | Self::ConflictUnlessSkipped { .. }
             | Self::ConflictFails { .. }
             | Self::HardlinkTargetNotExtracted { .. }
+            | Self::HardlinkTargetExtensionSkipped { .. }
             | Self::HardlinkTargetAmbiguous { .. }
             | Self::LinkUnderFlatten { .. }
             | Self::SourceOutsideRoot { .. } => None,
@@ -592,6 +601,7 @@ impl Violation {
             | Self::LinkTargetUnreadable(_)
             | Self::LinkTargetUnresolvable(_)
             | Self::HardlinkTargetNotExtracted { .. }
+            | Self::HardlinkTargetExtensionSkipped { .. }
             | Self::HardlinkTargetAmbiguous { .. }
             | Self::ReparsePointTarget { .. } => C::LinkTarget,
             Self::LinksNotAllowed(_) | Self::LinkUnderFlatten { .. } => C::LinkPolicy,
@@ -785,6 +795,10 @@ impl fmt::Display for Violation {
             Self::HardlinkTargetNotExtracted { link, target } => write!(
                 f,
                 "hardlink {link} points at {target}, which the selection does not extract"
+            ),
+            Self::HardlinkTargetExtensionSkipped { link, target } => write!(
+                f,
+                "hardlink {link} points at {target}, which the extension allowlist leaves out"
             ),
             Self::HardlinkTargetAmbiguous { link, target } => write!(
                 f,
@@ -1050,6 +1064,14 @@ mod tests {
                 None,
             ),
             (
+                Violation::HardlinkTargetExtensionSkipped {
+                    link: text("l"),
+                    target: text("t"),
+                },
+                C::LinkTarget,
+                None,
+            ),
+            (
                 Violation::HardlinkTargetAmbiguous {
                     link: text("l"),
                     target: text("t"),
@@ -1097,7 +1119,7 @@ mod tests {
     /// The text of each `one_of_each` row, in order; byte-identical to the
     /// pre-typing messages (verified by the security audit), and callers match
     /// on them, so a wording change must be a deliberate edit here.
-    const EXPECTED_TEXT: [&str; 48] = [
+    const EXPECTED_TEXT: [&str; 49] = [
         "empty path not allowed",
         "path contains null bytes: p",
         "path contains null bytes - potential security issue",
@@ -1142,6 +1164,7 @@ mod tests {
         "extraction can fail at r unless duplicates are skipped: c",
         "extraction fails at r: c",
         "hardlink l points at t, which the selection does not extract",
+        "hardlink l points at t, which the extension allowlist leaves out",
         "hardlink l points at t, which several entries map to",
         "flattening refuses symlink entries: n",
         "path p is not under root directory: r",

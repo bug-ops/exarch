@@ -448,14 +448,57 @@ pub(crate) fn settle_on_tree<'p>(
     config: &SecurityConfig,
     tree: &VirtualTree,
 ) -> Result<&'p HardlinkTarget> {
+    let target = resolve_on_tree(link, plan, claims, root, config, tree)?;
+    require_no_collision(link.entry, target.as_path(), tree)?;
+    Ok(target)
+}
+
+/// [`settle_on_tree`] without its closing [`require_no_collision`], for
+/// `verify`, which reports that ambiguity and still places the link: extraction
+/// can refuse the placement before it sees the collision.
+///
+/// # Errors
+///
+/// Returns the refusal of the link.
+pub(crate) fn resolve_on_tree<'p>(
+    link: LinkNames<'_>,
+    plan: &'p HardlinkPlan,
+    claims: &LandingClaims,
+    root: &VirtualRoot,
+    config: &SecurityConfig,
+    tree: &VirtualTree,
+) -> Result<&'p HardlinkTarget> {
     let target = plan.require_extracted()?;
     claims.require_unambiguous(link.entry, target.as_path(), &DiskLinks::Unknown)?;
-    check_target_in(link.landing, target.as_path(), root, config, tree)?;
-    require_target_present(target.as_path(), root, tree)?;
-    if tree.crosses_collision(target.as_path()) {
-        return Err(ambiguous_target(link.entry, target.as_path()));
-    }
+    let mut resolved = None;
+    check_target_in(link.landing, target.as_path(), root, config, tree)
+        .and_then(|checked| {
+            resolved = Some(checked.resolved);
+            require_target_present(target.as_path(), root, tree)
+        })
+        .map_err(|error| match error {
+            ArchiveError::InvalidArchive(Malformation::HardlinkTargetAbsent { .. }) => {
+                let resolved = resolved
+                    .as_deref()
+                    .and_then(|path| relative_below(path, root.as_path()));
+                claims.missing_target(link.entry, target.as_path(), resolved)
+            }
+            other => other,
+        })?;
     Ok(target)
+}
+
+/// Fails when a symlink on the way to `target` is a place several entries
+/// landed on.
+///
+/// # Errors
+///
+/// Returns [`Violation::HardlinkTargetAmbiguous`].
+pub(crate) fn require_no_collision(link: &Path, target: &Path, tree: &VirtualTree) -> Result<()> {
+    if tree.crosses_collision(target) {
+        return Err(ambiguous_target(link, target));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

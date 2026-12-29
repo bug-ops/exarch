@@ -152,7 +152,7 @@ exarch extract --atomic --force archive.tar.gz /var/www/current
 | `--max-total-size` | 500M | Maximum total extracted size (supports K/M/G/T suffixes, either case) |
 | `--max-file-size` | 50M | Maximum single file size (supports K/M/G/T suffixes, either case) |
 | `--max-compression-ratio` | 100 | Maximum compression ratio (zip bomb protection); does not apply to solid 7z blocks, which use a fixed 1000x limit |
-| `--allowed-extensions` | — | Extract only entries whose extension is in the allowlist (repeatable; comma-separated values accepted; leading dots optional) |
+| `--allowed-extensions` | — | Extract only entries whose extension is in the allowlist (repeatable; comma-separated values accepted; leading dots optional). A hardlink whose target is left out is refused as `SECURITY_VIOLATION` / `LINK_TARGET`; `list` and `verify` do not take this option |
 | `--max-path-depth` | 32 | Maximum path depth for extracted entries |
 | `--banned-component` | `.git`, `.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `.env` | Banned path component (repeatable; comma-separated values accepted; replaces the default ban list when provided; an exactly empty value `""` allows all) |
 | `--allow-absolute-paths` | false | Allow entries with absolute paths (stripped to relative on extraction) |
@@ -181,14 +181,14 @@ With `--allow-hardlinks`, a selection also affects hardlink targets. Under `--in
 > Only use `--allow-symlinks` and `--allow-hardlinks` with archives from trusted sources. These options can be exploited by malicious archives.
 
 > [!NOTE]
-> A TAR extracted into a destination that does not exist yet, under an existing parent directory, is read once and extracted atomically without `--atomic`: a refused archive leaves nothing behind and reports `writes: rolled_back`.
+> A TAR extracted into a destination that does not exist yet, under an existing parent directory, is read once and extracted atomically without `--atomic`: a refused archive leaves nothing behind and reports `writes: rolled_back`. A run that writes in place (ZIP, 7z, or an existing destination) keeps the entries it wrote, and removes the directories it created that are still empty; under `--sandbox` on Linux a refused ZIP or 7z can leave an empty destination.
 
 > [!IMPORTANT]
 > `--atomic --force` rejects a destination that is itself a symlink (or, on Windows, a junction/reparse point) — pass the resolved target path instead. It also refuses `.`, `..`, any directory that contains the working directory or the archive, a filesystem root, and any use of `--include`, `--exclude`, `--strip-components` or `--flatten`. On Unix it also requires read permission on the destination's parent directory (used to pin it by file descriptor for the swap); the destination itself does not need to be readable.
 
 ### Occupied Destinations
 
-An entry that would land on something already in the destination is refused with a typed error in every format and on every platform, and the message names the kind of occupant. By default the error is `OutputExists` and lists every conflict. With `--force`, a file or link over an existing symlink is refused as `SECURITY_VIOLATION` / `EXISTING_SYMLINK` ("refusing to replace the existing symlink at <entry>"), because a symlink is never replaced in place; a file over a directory, a directory over a file and an entry below a file stay `OutputExists`. With `--json`, `error.conflicts` is an array of `{path, occupant, role}` objects (`role` is `landing` or `parent`) and an error about a symlink carries `error.by`, telling who made it.
+An entry that would land on something already in the destination is refused with a typed error in every format and on every platform, and the message names the kind of occupant. By default the error is `OutputExists` and lists every conflict. With `--force`, a file or link over an existing symlink is refused as `SECURITY_VIOLATION` / `EXISTING_SYMLINK` ("refusing to replace the existing symlink at <entry>"), because a symlink is never replaced in place; a file over a directory, a directory over a file and an entry below a file stay `OutputExists`. With `--json`, `error.conflicts` is an array of `{path, occupant, role}` objects (`role` is `landing` or `parent`) and an error about a symlink carries `error.by`, telling who made it. Without `--atomic`, an occupied path that extraction would meet first is reported ahead of a later refusal such as a quota.
 
 An archive path that is not a regular file (a FIFO, a pipe, a directory, a device) is refused at once with `SourceNotAccessible` instead of blocking.
 
@@ -270,6 +270,9 @@ exarch create --threads 4 archive.zip ./data
 | `--json` | | Output JSON format |
 
 > [!NOTE]
+> The text summary shows the symlink count only with `--verbose`. TAR keeps modification times before 1970; ZIP stores them as 1980-01-01. An existing output inside a source is not archived into itself; Windows and case-insensitive Linux mounts recognize it only under its exact spelling.
+
+> [!NOTE]
 > Two sources that would produce the same entry name (for example `create out.tar c1 c2` where both hold `same.txt`) are refused before anything is written. The archive is byte-identical across runs: sources are walked in file-name order and ZIP entries carry the source modification time. A source that changes while it is archived fails with `SourceChanged`, and FIFOs, sockets and devices are skipped.
 
 > [!TIP]
@@ -288,14 +291,14 @@ exarch list [OPTIONS] <ARCHIVE>
 
 | Option | Description |
 |--------|-------------|
-| `--long`, `-l` | Show detailed file information |
+| `--long`, `-l` | Show detailed file information; the total counts all entries. With `--json`, `modified` is seconds since the Unix epoch, negative before 1970 |
 | `--human-readable`, `-H` | Show sizes in human-readable format (requires `--long`) |
 | `--read-link-targets` | Read 7z symlink targets, which decodes the blocks that hold them; without it a 7z link shows `(target not read)` |
 | `--destination <DIR>` | Destination `extract` would write to. Only matters together with a selection flag, and only on a volume without file ids (Windows), where a repeated name spelled differently is previewed as `[refused]` instead of `duplicate`; elsewhere it only checks that the path resolves. Nothing is created |
 | `--zip-consistency` | `enforce` (default) rejects ZIP archives whose headers disagree; `ignore` keeps the central directory interpretation |
 | `--tar-sparse` | `refuse` (default) rejects old GNU sparse TAR entries; `expand` lists them with their real size. Listing an entry reads only its archived bytes |
 | `--include`, `--exclude`, `--strip-components`, `--flatten` | Preview what `extract` would do: each entry is annotated `[lands at <path>]` or `[skipped: <kind>]`, and `--json` adds a `disposition` per entry |
-| `--max-files`, `--max-total-size`, `--max-file-size` | Limits applied while listing |
+| `--max-files`, `--max-total-size`, `--max-file-size` | Limits applied while listing. Hardlink copies are counted as an extraction without `--force` would make them |
 | `--repeated-paths`, `--sandbox`, `--password-file`, `--password-fd`, `--password-prompt` | Same as `extract` |
 | `--allow-solid-archives` | Allow solid 7z archives (higher memory usage during listing) |
 | `--json`, `-j` | Output results in JSON format |

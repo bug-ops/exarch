@@ -147,7 +147,7 @@ Removed (#1487, #1488, #1489, #1491, #1492, #1495): the known-divergence mechani
 
 ### FR-007
 
-THE oracle SHALL answer one JSON line per request line, `{"op", "input"}` to `{"ok"}` or `{"error"}`, and SHALL answer `error` for an unknown operation, malformed input or a case outside the model; it SHALL NOT substitute a default value for a missing or ill-typed field.
+THE oracle SHALL answer one JSON line per request line, `{"op", "input"}` to `{"ok"}` or `{"error"}`, and SHALL answer `error` for an unknown operation, malformed input or a case outside the model; it SHALL NOT substitute a default value for a missing or ill-typed field. For `run`, a case outside the path validation domain SHALL be answered `unmodeled` with a reason: an absolute entry name or link target, an empty link target, an empty entry name, a file or link whose name has no component, a banned component, and a non-ASCII entry name or link target (`non_ascii_name`); path depth and NUL are not checked (#1622) (#1576).
 
 **Priority**: must
 
@@ -253,7 +253,7 @@ A failing run SHALL be reproducible from its output: seed, case count, toolchain
 |---|---|
 | Oracle binary missing while ignored tests run | Test fails with a message naming the build step; it never passes silently |
 | Oracle exits or emits invalid JSON | Test fails with the request line |
-| Non-UTF-8 names or `\` separators | Glob operations pass bytes; the run model covers UTF-8 names only and this is documented |
+| Non-UTF-8 names or `\` separators | Glob operations pass bytes; the run model covers ASCII entry names and link targets only and this is documented |
 | Behaviour that differs by platform | The job runs on Linux; other platforms are not covered by the oracle |
 | Code changes under a traced module | The gate result must be current for the new inputs |
 | Spec requirement renamed or removed | The trace is updated in the same change, else the gate fails |
@@ -308,7 +308,7 @@ Facts recorded from the implementing branch; requirement text above is unchanged
 - D4: for `[a-b-` followed by a non-ASCII member after a completed range, the model allows both `unsupported_class` and `invalid_class_range` (023 FR-011 gives no order); the pattern scan returns a list of allowed refusals.
 - The run model adds the `ErrClass` members `replacesSymlink` and `hardlinkTargetAbsent` beyond the spec's classes; details are in the developer handoffs of the run.
 
-**Bounds of the run model**: TAR only; Linux and Unix semantics; UTF-8 names. The model answers `unmodeled` for narrow shapes it does not cover: links resolved through another link in the path (001 resolution), a directory over a symlink, and a hardlink target with `..`; #1490 and #1493 are decided (020 FR-013, 022 FR-020). The behaviour of #1487, #1488, #1489, #1491, #1492 and #1495 is decided (hardlink target must be a file written by the run, `HardlinkTargetAbsent` / `HardlinkTargetNotExtracted`, second-pass order, [[022-extract-entry-selection/spec]] FR-032 and FR-043) and modeled, with the shapes in the regression list; the `ErrClass` `hardlinkTargetAbsent` was added to the run model.
+**Bounds of the run model**: TAR only; Linux and Unix semantics; ASCII entry names and link targets. The model answers `unmodeled` for narrow shapes it does not cover: links resolved through another link in the path (001 resolution), a directory over a symlink, and a hardlink target with `..`; #1490 and #1493 are decided (020 FR-013, 022 FR-020). The behaviour of #1487, #1488, #1489, #1491, #1492 and #1495 is decided (hardlink target must be a file written by the run, `HardlinkTargetAbsent` / `HardlinkTargetNotExtracted`, second-pass order, [[022-extract-entry-selection/spec]] FR-032 and FR-043) and modeled, with the shapes in the regression list; the `ErrClass` `hardlinkTargetAbsent` was added to the run model.
 
 **FR-009 limit**: 0 for `pattern` and `select`; 0.15 for `run`. The measured `run` share is about 0.075 (20 seeds at 1024 cases: 0.065-0.093); the limit is about 3 standard deviations above the mean at 256 cases.
 

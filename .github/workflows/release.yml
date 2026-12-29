@@ -53,16 +53,15 @@ jobs:
           fi
           echo "Version validation successful: $TAG_VERSION"
 
-  # Build and publish Rust crates to crates.io using Trusted Publishing (OIDC)
-  # Setup: https://crates.io/docs/trusted-publishing
-  publish-crates:
-    name: Publish to crates.io
+  # Compiles the crates and their dependencies, which run third-party code, in a
+  # job that cannot request the publish identity.
+  verify-crates:
+    name: Verify Crates
     needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-      id-token: write  # Required for trusted publishing
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -83,6 +82,30 @@ jobs:
           cargo test -p exarch-core --all-features
           cargo test -p exarch-cli --all-features
 
+      # What cargo publish would verify, the unpublished core version included.
+      - name: Package crates
+        run: cargo package -p exarch-core -p exarch-cli
+
+  # Build and publish Rust crates to crates.io using Trusted Publishing (OIDC)
+  # Setup: https://crates.io/docs/trusted-publishing
+  publish-crates:
+    name: Publish to crates.io
+    needs: [validate, verify-crates]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # Required for trusted publishing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
       - name: Authenticate with crates.io (Trusted Publishing)
         id: crates-io-auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
@@ -96,6 +119,10 @@ jobs:
           CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
         with:
           registry-token: ${{ steps.crates-io-auth.outputs.token }}
+          # Compiles nothing here; verify-crates did. Without the verify step the
+          # action no longer sorts by dependencies, so it publishes in the order
+          # of the workspace `members`, where exarch-core precedes exarch-cli.
+          no-verify: true
           ignore-unpublished-changes: true
           publish-delay: 10000
 

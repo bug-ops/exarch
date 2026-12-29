@@ -49,6 +49,7 @@ use crate::inspection::ArchiveManifest;
 use crate::inspection::VerificationReport;
 use crate::inspection::list::ListPass;
 use crate::listed::ListedArchive;
+use crate::listed::ListedRun;
 use crate::staging::extract_staged;
 
 /// The optional progress callback of a request; a missing one is a no-op.
@@ -321,6 +322,12 @@ impl<'a> ExtractRequest<'a> {
 /// (`total` is unknown for TAR) and `on_complete` once after the manifest was
 /// built. Nothing is written to disk.
 ///
+/// A listing has no existing-files policy, so it charges the copies of an
+/// archive's hardlinks as an extraction that keeps the first of repeated names
+/// would. For an archive that repeats a name, an extraction under
+/// [`ExistingFiles::Overwrite`](crate::ExistingFiles::Overwrite) copies the
+/// last one and can accept what the listing refuses over the total size quota.
+///
 /// # Errors
 ///
 /// [`list`](Self::list) and [`list_reader`](Self::list_reader) return an error
@@ -440,6 +447,10 @@ impl<'a> ListRequest<'a> {
 
     /// Lists the archive at `archive` and keeps what extraction can reuse.
     ///
+    /// A failed listing reports the refusal of an extraction into an empty
+    /// destination, which is what a staged run writes into; for a run in place
+    /// see [`for_extraction_into`](Self::for_extraction_into).
+    ///
     /// `config` is the policy the **extraction** will run under. The list pass
     /// itself runs under the same quotas, path rules, allowlist and decoder
     /// limits with the flags that only matter once bytes are written (symlinks,
@@ -486,17 +497,88 @@ impl<'a> ListRequest<'a> {
         archive: impl AsRef<Path>,
         reuse: DecodeReuse,
     ) -> Result<ListedArchive> {
+        self.listed(archive.as_ref(), None, reuse)
+    }
+
+    /// Like [`for_extraction`](Self::for_extraction), for an extraction that
+    /// writes into `destination` in place
+    /// ([`Staging::InPlace`](crate::Staging::InPlace)).
+    ///
+    /// A successful listing is the same. A failed one reports the refusal
+    /// that extraction raises first, which can be a path already occupied in
+    /// `destination` before the entry the listing failed at, as far as this
+    /// can be told without decoding further. The occupied path is judged under
+    /// [`ListOptions::existing_files`], so set it to the policy of the later
+    /// extraction. Nothing is created or written, and a missing `destination`
+    /// holds nothing. A failed listing may report its own error instead of the
+    /// first refusal where an archive symlink leads to something the
+    /// destination holds, and from an archive symlink on whose path the
+    /// destination keeps under
+    /// [`ExistingFiles::Skip`](crate::ExistingFiles::Skip). A link target that
+    /// passes through a symlink of the destination is judged as if that symlink
+    /// did not exist.
+    ///
+    /// The report is not guaranteed for a staged extraction, which writes into
+    /// an empty directory (use [`for_extraction`](Self::for_extraction)), nor
+    /// when `destination` changes afterwards or another directory is passed to
+    /// [`ListedArchive::extract`](crate::ListedArchive::extract).
+    ///
+    /// # Errors
+    ///
+    /// See [`ListRequest`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use exarch_core::DecodeReuse;
+    /// use exarch_core::ExistingFiles;
+    /// use exarch_core::ListOptions;
+    /// use exarch_core::ListRequest;
+    /// use exarch_core::SecurityConfig;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = tempfile::tempdir()?;
+    /// # let archive = dir.path().join("a.tar");
+    /// # let mut tar = tar::Builder::new(Vec::new());
+    /// # let mut header = tar::Header::new_gnu();
+    /// # header.set_size(2);
+    /// # header.set_mode(0o644);
+    /// # tar.append_data(&mut header, "a.txt", &b"hi"[..])?;
+    /// # std::fs::write(&archive, tar.into_inner()?)?;
+    /// # let out = dir.path().join("out");
+    /// let config = SecurityConfig::default();
+    /// let options = ListOptions::default().with_existing_files(ExistingFiles::Refuse);
+    /// let listed = ListRequest::new(&config)
+    ///     .with_options(options)
+    ///     .for_extraction_into(&archive, &out, DecodeReuse::default())?;
+    /// assert_eq!(listed.manifest().total_entries(), 1);
+    /// assert!(!out.exists());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn for_extraction_into(
+        self,
+        archive: impl AsRef<Path>,
+        destination: &Path,
+        reuse: DecodeReuse,
+    ) -> Result<ListedArchive> {
+        self.listed(archive.as_ref(), Some(destination), reuse)
+    }
+
+    fn listed(
+        self,
+        archive: &Path,
+        destination: Option<&Path>,
+        reuse: DecodeReuse,
+    ) -> Result<ListedArchive> {
         let Self(request) = self;
         let credentials = request.credentials();
         request.run(|config, options, progress| {
-            ListedArchive::list(
-                archive.as_ref(),
-                config,
+            let run = ListedRun {
                 options,
-                reuse,
-                Some(progress),
-                credentials,
-            )
+                destination,
+            };
+            ListedArchive::list(archive, config, run, reuse, Some(progress), credentials)
         })
     }
 }
@@ -508,6 +590,11 @@ impl<'a> ListRequest<'a> {
 /// optional [`ProgressCallback`], which sees one `on_entry_start` /
 /// `on_entry_complete` pair per scanned entry and `on_complete` once when a
 /// report is returned, including one whose status is `Fail`.
+///
+/// Verification has no destination, so it folds names by the rule of the host
+/// platform. On a case-sensitive volume of macOS or Windows it can therefore
+/// pass a hardlink whose target differs from its own path only in case, which
+/// extraction into that volume still refuses.
 ///
 /// # Errors
 ///
@@ -843,7 +930,8 @@ pub enum OutputFormat {
 /// parent directory, so an alias of the output directory that canonicalization
 /// does not resolve (a bind or `nullfs` mount of it inside a source tree) is
 /// not recognized and the output may be archived into itself. Do not put such
-/// a mount under a source.
+/// a mount under a source. On macOS an existing target is also recognized under
+/// another spelling its filesystem treats as the same name.
 ///
 /// A [`ProgressCallback`] that reports
 /// [`is_cancelled`](ProgressCallback::is_cancelled) stops the creation: nothing

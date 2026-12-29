@@ -120,7 +120,9 @@ mod report;
 mod stream;
 mod utils;
 
+use abort::AbortBinding;
 use abort::AbortHandle;
+use call_args::StrictArgs;
 use config::CreationConfig;
 use config::ExtractionOptions;
 use config::ListOptions;
@@ -131,6 +133,7 @@ use error::Operation;
 use error::ProgressCallbackError;
 use error::run_sync;
 use error::spawn_blocking_promise;
+use error::spawn_blocking_promise_with;
 use exarch_core::BoundaryPath;
 use report::ArchiveManifest;
 use report::CreatableFormat;
@@ -180,6 +183,17 @@ const _: () = assert!(
 /// - Paths longer than core's `MAX_PATH_LENGTH` are rejected (`DoS` prevention)
 /// - Boundary validation runs before the core call; a rejection is a
 ///   `SECURITY_VIOLATION`
+///
+/// ## Occupied destinations
+///
+/// A conflict with what the destination already holds (an occupant that the
+/// existing-files policy lets the entry neither skip nor replace, as under
+/// `'refuse'`) can be reported only when extraction reaches that entry. Entries
+/// written before it stay on disk and the rejection carries `writes: 'kept'`.
+/// Unlike the `exarch` command line tool, the binding does not check the
+/// destination before the first write. For all-or-nothing extraction into a new
+/// or empty directory use `new ExtractionOptions().withStaging('atomic')`.
+/// `extractArchiveSync` and `extractArchiveWithProgress` behave the same way.
 ///
 /// # Arguments
 ///
@@ -840,6 +854,7 @@ pub fn list_archive<'env>(
                 options,
                 destination.as_deref(),
                 password,
+                &mut exarch_core::NoopProgress,
             )
         },
         Ok,
@@ -852,12 +867,14 @@ fn list_core(
     options: exarch_core::ListOptions,
     destination: Option<&str>,
     password: Option<Arc<exarch_core::Password>>,
+    progress: &mut dyn exarch_core::ProgressCallback,
 ) -> CoreResult<ArchiveManifest> {
     let archive_path = boundary_path(archive_path)?;
     let destination = destination.map(boundary_path).transpose()?;
     let volume = exarch_core::VolumeIdentity::of_optional(destination.as_ref().map(AsRef::as_ref))?;
     let request = exarch_core::ListRequest::new(config)
         .with_options(options)
+        .with_progress(progress)
         .with_password(password);
     ArchiveManifest::from_core(request.list(&archive_path)?, config, volume)
 }
@@ -919,6 +936,7 @@ pub fn list_archive_sync(
             options,
             destination.as_deref(),
             password,
+            &mut exarch_core::NoopProgress,
         )
     })
 }
@@ -978,7 +996,15 @@ pub fn verify_archive<'env>(
     spawn_blocking_promise(
         env,
         "archive verification",
-        move || verify_core(&archive_path, &config_owned, options_owned, password),
+        move || {
+            verify_core(
+                &archive_path,
+                &config_owned,
+                options_owned,
+                password,
+                &mut exarch_core::NoopProgress,
+            )
+        },
         Ok,
     )
 }
@@ -988,10 +1014,12 @@ fn verify_core(
     config: &exarch_core::SecurityConfig,
     options: exarch_core::VerificationOptions,
     password: Option<Arc<exarch_core::Password>>,
+    progress: &mut dyn exarch_core::ProgressCallback,
 ) -> CoreResult<VerificationReport> {
     let archive_path = boundary_path(archive_path)?;
     let request = exarch_core::VerifyRequest::new(config)
         .with_options(options)
+        .with_progress(progress)
         .with_password(password);
     Ok(VerificationReport::from(request.verify(&archive_path)?))
 }
@@ -1046,8 +1074,210 @@ pub fn verify_archive_sync(
     let options_ref = options.map_or(&default_options, |o| o.as_core());
 
     run_sync(env, "archive verification", || {
-        verify_core(&archive_path, config_ref, *options_ref, password)
+        verify_core(
+            &archive_path,
+            config_ref,
+            *options_ref,
+            password,
+            &mut exarch_core::NoopProgress,
+        )
     })
+}
+
+/// The trailing arguments of `listArchiveWithProgress`.
+#[napi(object, object_to_js = false)]
+#[derive(Default)]
+pub struct ListProgressCallArgs {
+    /// Directory `extractArchive` would write to, as in `listArchive`.
+    pub destination: Option<String>,
+    /// Called once per entry with `(err, [path, total, current,
+    /// bytesWritten])`.
+    #[napi(ts_type = "(err: Error | null, arg: ProgressArgs) => any")]
+    pub progress: Option<ProgressCallback>,
+    /// The password of an encrypted ZIP or 7z archive, as a `Uint8Array`.
+    pub password: Option<Uint8Array>,
+    // Keep last: a later conversion that throws would lose its exception.
+    /// An `AbortSignal` that rejects the call with `ABORT_ERR`.
+    #[napi(ts_type = "AbortSignalLike")]
+    pub signal: Option<AbortBinding>,
+}
+
+/// The trailing arguments of `verifyArchiveWithProgress`.
+#[napi(object, object_to_js = false)]
+#[derive(Default)]
+pub struct VerifyProgressCallArgs {
+    /// Called once per entry with `(err, [path, total, current,
+    /// bytesWritten])`.
+    #[napi(ts_type = "(err: Error | null, arg: ProgressArgs) => any")]
+    pub progress: Option<ProgressCallback>,
+    /// The password of an encrypted ZIP or 7z archive, as a `Uint8Array`.
+    pub password: Option<Uint8Array>,
+    // Keep last: a later conversion that throws would lose its exception.
+    /// An `AbortSignal` that rejects the call with `ABORT_ERR`.
+    #[napi(ts_type = "AbortSignalLike")]
+    pub signal: Option<AbortBinding>,
+}
+
+/// List archive contents without extracting, reporting progress (async).
+///
+/// Same as `listArchive`, with a progress callback and an `AbortSignal`.
+///
+/// # Arguments
+///
+/// * `archive_path` - Path to archive file
+/// * `config` - Optional `SecurityConfig` (uses secure defaults if omitted)
+/// * `options` - Optional `ListOptions`, as in `listArchive`
+/// * `args` - Optional object with the remaining arguments, all optional:
+///   * `destination` - As in `listArchive`
+///   * `progress` - Called once per entry with `(err, [path, total, current,
+///     bytesWritten])`; `total` is `null` while the entry count is unknown and
+///     `bytesWritten` is always `0`
+///   * `password` - As in `listArchive`
+///   * `signal` - `AbortSignal`. Aborting rejects with `ABORT_ERR` (an
+///     `AbortError`, `cause` is `signal.reason`). The abort is noticed when the
+///     job starts and before each entry, not inside one
+///
+/// # Returns
+///
+/// Promise resolving to `ArchiveManifest` with entry metadata
+///
+/// # Errors
+///
+/// Rejects with `ABORT_ERR` if `signal` fired and with the errors of
+/// `listArchive` otherwise. A callback that throws cancels the listing before
+/// the next entry and rejects with `PROGRESS_CALLBACK_ERROR` and the throw as
+/// `cause`; a core failure that came first keeps its `code`. A `signal` that
+/// is not an `AbortSignal` throws a `TypeError` synchronously.
+///
+/// # Examples
+///
+/// ```javascript
+/// const manifest = await listArchiveWithProgress('archive.zip', null, null, {
+///   progress: (err, [path, total, current]) => console.log(current, path),
+///   signal: AbortSignal.timeout(60_000),
+/// });
+/// ```
+#[napi(
+    ts_args_type = "archivePath: string, config?: SecurityConfig | undefined | null, options?: ListOptions | undefined | null, args?: ListProgressCallArgs | undefined | null"
+)]
+pub fn list_archive_with_progress<'env>(
+    env: &'env Env,
+    archive_path: String,
+    config: Option<&SecurityConfig>,
+    options: Option<&ListOptions>,
+    args: StrictArgs<'env, ListProgressCallArgs>,
+) -> Result<PromiseRaw<'env, ArchiveManifest>> {
+    let ListProgressCallArgs {
+        destination,
+        progress,
+        password,
+        signal,
+    } = args.convert()?.unwrap_or_default();
+    let config_owned: exarch_core::SecurityConfig = config.map_or_default(|c| c.as_core().clone());
+    let options = options.map_or_default(ListOptions::to_core);
+    let password = password_of(password)?;
+    let progress = progress.map(|ProgressCallback(tsfn)| tsfn);
+    let (abort, detach) = AbortBinding::split(signal);
+
+    spawn_blocking_promise_with(
+        env,
+        "archive listing with progress",
+        move || {
+            run_path_with_progress(
+                Operation::Listing,
+                progress,
+                &abort,
+                |progress| {
+                    list_core(
+                        &archive_path,
+                        &config_owned,
+                        options,
+                        destination.as_deref(),
+                        password,
+                        progress,
+                    )
+                },
+                |source, _| ProgressCallbackError::ListCallback { source },
+            )
+        },
+        Ok,
+        move |env| detach.run(env),
+    )
+}
+
+/// Verify archive security, reporting progress (async).
+///
+/// Same as `verifyArchive`, with a progress callback and an `AbortSignal`.
+///
+/// # Arguments
+///
+/// * `archive_path` - Path to archive file
+/// * `config` - Optional `SecurityConfig` (uses secure defaults if omitted)
+/// * `options` - Optional `VerificationOptions`, as in `verifyArchive`
+/// * `args` - Optional object with the remaining arguments, all optional:
+///   * `progress` - As in `listArchiveWithProgress`
+///   * `password` - As in `verifyArchive`
+///   * `signal` - As in `listArchiveWithProgress`
+///
+/// # Returns
+///
+/// Promise resolving to `VerificationReport` with validation results
+///
+/// # Errors
+///
+/// As `listArchiveWithProgress`, with the errors of `verifyArchive`.
+///
+/// # Examples
+///
+/// ```javascript
+/// const report = await verifyArchiveWithProgress('archive.zip', null, null, {
+///   progress: (err, [path, total, current]) => console.log(current, path),
+/// });
+/// ```
+#[napi(
+    ts_args_type = "archivePath: string, config?: SecurityConfig | undefined | null, options?: VerificationOptions | undefined | null, args?: VerifyProgressCallArgs | undefined | null"
+)]
+pub fn verify_archive_with_progress<'env>(
+    env: &'env Env,
+    archive_path: String,
+    config: Option<&SecurityConfig>,
+    options: Option<&VerificationOptions>,
+    args: StrictArgs<'env, VerifyProgressCallArgs>,
+) -> Result<PromiseRaw<'env, VerificationReport>> {
+    let VerifyProgressCallArgs {
+        progress,
+        password,
+        signal,
+    } = args.convert()?.unwrap_or_default();
+    let config_owned: exarch_core::SecurityConfig = config.map_or_default(|c| c.as_core().clone());
+    let options_owned: exarch_core::VerificationOptions = options.map_or_default(|o| *o.as_core());
+    let password = password_of(password)?;
+    let progress = progress.map(|ProgressCallback(tsfn)| tsfn);
+    let (abort, detach) = AbortBinding::split(signal);
+
+    spawn_blocking_promise_with(
+        env,
+        "archive verification with progress",
+        move || {
+            run_path_with_progress(
+                Operation::Verification,
+                progress,
+                &abort,
+                |progress| {
+                    verify_core(
+                        &archive_path,
+                        &config_owned,
+                        options_owned,
+                        password,
+                        progress,
+                    )
+                },
+                |source, _| ProgressCallbackError::VerifyCallback { source },
+            )
+        },
+        Ok,
+        move |env| detach.run(env),
+    )
 }
 
 /// Extract an archive to the specified directory with a progress callback
@@ -1214,15 +1444,15 @@ pub(crate) type ProgressArgs = (String, Option<i64>, i64, i64);
 /// operation stops at its next poll. A fired `AbortSignal` cancels the same
 /// way.
 struct NodeProgressAdapter {
-    tsfn: ThreadsafeFunction<ProgressArgs>,
+    tsfn: Option<ThreadsafeFunction<ProgressArgs>>,
     dispatch: ProgressDispatch,
     callback_error: Option<Error>,
     abort: AbortHandle,
 }
 
-/// Runs `run` with the JS callback `progress` (or a no-op reporter when absent)
-/// on a worker thread, merging a core failure and a callback throw the way
-/// `extractArchiveWithProgress` does.
+/// Runs `run` on a worker thread with a reporter that calls the JS callback
+/// `progress`, if any, and cancels once `abort` fired, merging a core failure
+/// and a callback throw the way `extractArchiveWithProgress` does.
 ///
 /// A throw after a successful run becomes the error built by `over_success`,
 /// which receives the successful value so it can keep its counters; the value
@@ -1235,19 +1465,41 @@ fn run_with_optional_progress<T>(
     run: impl FnOnce(&mut dyn exarch_core::ProgressCallback) -> CoreResult<T>,
     over_success: impl FnOnce(Error, T) -> ProgressCallbackError,
 ) -> CoreResult<T> {
-    let Some(tsfn) = progress else {
-        return run(&mut exarch_core::NoopProgress);
-    };
-    let mut adapter = NodeProgressAdapter::new(tsfn, dispatch, abort);
+    let mut adapter = NodeProgressAdapter::new(progress, dispatch, abort);
     let result = run(&mut adapter);
     match (result, adapter.into_callback_error()) {
         (Ok(value), None) => Ok(value),
         (Ok(value), Some(source)) => Err(Failure::Callback(Box::new(over_success(source, value)))),
-        (Err(Failure::Core(source)), callback) => Err(Failure::Callback(Box::new(
-            ProgressCallbackError::merge(operation, source, callback),
+        (Err(Failure::Core(source)), Some(thrown)) => Err(Failure::Callback(Box::new(
+            ProgressCallbackError::merge(operation, source, Some(thrown)),
         ))),
         (Err(other), _) => Err(other),
     }
+}
+
+/// [`run_with_optional_progress`] for a path-based call. No reader of the
+/// archive file polls the signal, so it is checked before the run and between
+/// entries, with or without a callback.
+fn run_path_with_progress<T>(
+    operation: Operation,
+    progress: Option<ThreadsafeFunction<ProgressArgs>>,
+    abort: &AbortHandle,
+    run: impl FnOnce(&mut dyn exarch_core::ProgressCallback) -> CoreResult<T>,
+    over_success: impl FnOnce(Error, T) -> ProgressCallbackError,
+) -> CoreResult<T> {
+    run_with_optional_progress(
+        operation,
+        progress,
+        ProgressDispatch::Awaited,
+        abort.clone(),
+        |progress| {
+            if abort.check().is_err() {
+                return Err(abort.failure());
+            }
+            abort.settle(run(progress))
+        },
+        over_success,
+    )
 }
 
 /// How a progress dispatch reaches the JavaScript thread, which decides whether
@@ -1267,7 +1519,7 @@ enum ProgressDispatch {
 
 impl NodeProgressAdapter {
     fn new(
-        tsfn: ThreadsafeFunction<ProgressArgs>,
+        tsfn: Option<ThreadsafeFunction<ProgressArgs>>,
         dispatch: ProgressDispatch,
         abort: AbortHandle,
     ) -> Self {
@@ -1293,6 +1545,9 @@ impl exarch_core::ProgressCallback for NodeProgressAdapter {
         if self.callback_error.is_some() || self.abort.check().is_err() {
             return;
         }
+        let Some(tsfn) = &self.tsfn else {
+            return;
+        };
         let path_str = path_text(path);
         let total_i64 = total.map(saturating_usize);
         let current_i64 = saturating_usize(current);
@@ -1305,7 +1560,7 @@ impl exarch_core::ProgressCallback for NodeProgressAdapter {
             // task-polling context and never on the JS thread.
             ProgressDispatch::Awaited => {
                 if let Err(err) =
-                    tokio::runtime::Handle::current().block_on(self.tsfn.call_async_catch(value))
+                    tokio::runtime::Handle::current().block_on(tsfn.call_async_catch(value))
                 {
                     self.callback_error = Some(err);
                 }
@@ -1314,8 +1569,7 @@ impl exarch_core::ProgressCallback for NodeProgressAdapter {
             // blocked, so the dispatch is queued unawaited. A throw surfaces as
             // an ordinary Node.js `uncaughtException` on the delivering turn.
             ProgressDispatch::Deferred => {
-                self.tsfn
-                    .call(value, ThreadsafeFunctionCallMode::NonBlocking);
+                tsfn.call(value, ThreadsafeFunctionCallMode::NonBlocking);
             }
         }
     }
@@ -1495,11 +1749,25 @@ mod tests {
     fn test_list_rejects_invalid_archive_path() {
         let options = exarch_core::ListOptions::default();
         assert_boundary_violation(
-            list_core("/tmp/test\0x.tar", &security(), options, None, None),
+            list_core(
+                "/tmp/test\0x.tar",
+                &security(),
+                options,
+                None,
+                None,
+                &mut exarch_core::NoopProgress,
+            ),
             "null bytes",
         );
         assert_boundary_violation(
-            list_core(&long_path(), &security(), options, None, None),
+            list_core(
+                &long_path(),
+                &security(),
+                options,
+                None,
+                None,
+                &mut exarch_core::NoopProgress,
+            ),
             "maximum length",
         );
     }
@@ -1508,11 +1776,23 @@ mod tests {
     fn test_verify_rejects_invalid_archive_path() {
         let options = exarch_core::VerificationOptions::default();
         assert_boundary_violation(
-            verify_core("/tmp/test\0x.tar", &security(), options, None),
+            verify_core(
+                "/tmp/test\0x.tar",
+                &security(),
+                options,
+                None,
+                &mut exarch_core::NoopProgress,
+            ),
             "null bytes",
         );
         assert_boundary_violation(
-            verify_core(&long_path(), &security(), options, None),
+            verify_core(
+                &long_path(),
+                &security(),
+                options,
+                None,
+                &mut exarch_core::NoopProgress,
+            ),
             "maximum length",
         );
     }

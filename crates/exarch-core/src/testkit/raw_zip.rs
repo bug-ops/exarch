@@ -12,15 +12,33 @@
 /// DOS date of a new entry: 1980-01-01.
 const DEFAULT_DATE: u16 = 0x21;
 
+/// Whether a data descriptor starts with its optional signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signature {
+    /// The descriptor starts with `PK\x07\x08`.
+    Present,
+    /// The descriptor starts with the CRC.
+    Absent,
+}
+
+/// Width of the two sizes in a data descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sizes {
+    /// Four bytes each.
+    Zip32,
+    /// Eight bytes each, announced by a ZIP64 extra field in the local header.
+    Zip64,
+}
+
 /// Data descriptor written after an entry's data.
 #[derive(Debug, Clone)]
 pub enum Descriptor {
     /// Written from the entry's CRC and sizes.
     Standard {
         /// Starts with the `PK\x07\x08` signature.
-        signature: bool,
+        signature: Signature,
         /// Sizes are 8 bytes wide instead of 4.
-        zip64: bool,
+        sizes: Sizes,
     },
     /// Written verbatim.
     Raw(Vec<u8>),
@@ -120,15 +138,15 @@ impl RawEntry {
 
     /// Writes the sizes and CRC after the data in a descriptor instead of in
     /// the local header.
-    pub fn with_descriptor(mut self, signature: bool, zip64: bool) -> Self {
+    pub fn with_descriptor(mut self, signature: Signature, sizes: Sizes) -> Self {
         self.flags |= 0x0008;
-        if zip64 {
+        if sizes == Sizes::Zip64 {
             let mut extra = 1u16.to_le_bytes().to_vec();
             extra.extend_from_slice(&16u16.to_le_bytes());
             extra.extend_from_slice(&[0; 16]);
             self.local_extra.extend(extra);
         }
-        self.descriptor = Some(Descriptor::Standard { signature, zip64 });
+        self.descriptor = Some(Descriptor::Standard { signature, sizes });
         self
     }
 
@@ -280,12 +298,12 @@ fn write_local(out: &mut Vec<u8>, entry: &RawEntry) {
     out.extend_from_slice(&entry.data);
 
     match &entry.descriptor {
-        Some(Descriptor::Standard { signature, zip64 }) => {
-            if *signature {
+        Some(Descriptor::Standard { signature, sizes }) => {
+            if *signature == Signature::Present {
                 out.extend_from_slice(b"PK\x07\x08");
             }
             out.extend_from_slice(&entry.crc.to_le_bytes());
-            if *zip64 {
+            if *sizes == Sizes::Zip64 {
                 out.extend_from_slice(&entry.compressed_len().to_le_bytes());
                 out.extend_from_slice(&entry.size.to_le_bytes());
             } else {

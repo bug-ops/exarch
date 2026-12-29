@@ -60,4 +60,4 @@ def test_zip_empty_entry_name_raises_security_violation_error(temp_dir):
 
     with pytest.raises(SecurityViolationError, match="empty path"):
         extract_archive(str(archive), str(output))
-    assert not any(output.iterdir())
+    assert not output.exists()

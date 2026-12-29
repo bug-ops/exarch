@@ -494,6 +494,9 @@ mod tests {
     use crate::NoopProgress;
     use crate::raw_zip::RawEntry;
     use crate::raw_zip::RawZip;
+    use crate::testkit::raw_tar::Magic;
+    use crate::testkit::raw_tar::RawHeader;
+    use crate::testkit::raw_tar::TypeFlag;
     use std::assert_matches;
     use std::path::PathBuf;
 
@@ -1254,26 +1257,11 @@ mod tests {
     // Builds a single-entry POSIX ustar TAR with an arbitrary raw path,
     // bypassing the `tar` crate's path sanitization.
     fn make_raw_tar_single(path: &[u8], data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut header = [0u8; 512];
-
-        let path_len = path.len().min(100);
-        header[..path_len].copy_from_slice(&path[..path_len]);
-        header[100..108].copy_from_slice(b"0000644\0");
-        header[108..116].copy_from_slice(b"0000000\0");
-        header[116..124].copy_from_slice(b"0000000\0");
-        let size_str = format!("{:011o}\0", data.len());
-        header[124..136].copy_from_slice(size_str.as_bytes());
-        header[136..148].copy_from_slice(b"00000000000\0");
-        header[156] = b'0';
-        header[257..263].copy_from_slice(b"ustar ");
-        header[263..265].copy_from_slice(b" \0");
-        header[148..156].copy_from_slice(b"        ");
-        let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
-        let ck_str = format!("{checksum:06o}\0 ");
-        header[148..156].copy_from_slice(ck_str.as_bytes());
-
-        out.extend_from_slice(&header);
+        let mut out = RawHeader::new(path, TypeFlag::Regular)
+            .magic(Magic::Gnu)
+            .size(data.len() as u64)
+            .finish()
+            .to_vec();
         out.extend_from_slice(data);
         let rem = data.len() % 512;
         if rem != 0 {

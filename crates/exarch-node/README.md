@@ -149,6 +149,7 @@ a `Uint8Array` (a `Buffer` works) as the `password` argument of `extractArchive`
 `listArchiveSync`, `verifyArchive`, `verifyArchiveSync`, the
 `listArchiveBytes[Sync]` and `verifyArchiveBytes[Sync]` and the `WithProgressSync`
 forms (last parameter, after `progress`), or as `args.password` of
+`listArchiveWithProgress`, `verifyArchiveWithProgress`,
 `listArchiveBytesWithProgress`, `verifyArchiveBytesWithProgress`,
 `extractArchiveToMemory[WithProgress][Sync]` and `extractArchiveToCallback[Sync]`
 (see [Archives in Memory](#archives-in-memory)). A string is refused
@@ -404,6 +405,15 @@ Extract an archive asynchronously with security validation.
 
 **Returns:** `Promise<ExtractionReport>`
 
+**Entries written before a conflict stay.** A conflict with what the destination
+already holds (an occupant that `existingFiles` lets the entry neither skip nor
+replace, as under `'refuse'`) can be reported only when extraction reaches that
+entry. Entries written before it stay on disk and the rejection carries
+`writes: 'kept'`. Unlike the `exarch` command line tool, the binding does not
+check the destination before the first write. For all-or-nothing extraction into
+a new or empty directory use `new ExtractionOptions().withStaging('atomic')`.
+`extractArchiveSync` and `extractArchiveWithProgress` behave the same way.
+
 ### `extractArchiveSync(archivePath, outputDir, config?, options?)`
 
 Synchronous version. Blocks the event loop until extraction completes.
@@ -425,6 +435,30 @@ issues, integrity gaps, skip samples and progress callbacks render a path with a
 `subCode`, `relaxableBy`, `setting`, `ioKind` and `mode` (the raw permission
 bits of an invalid-permissions refusal or an executable file), paired as on an error
 (`VerificationIssue` in `index.d.ts`); the former `context` string is gone.
+
+### `listArchiveWithProgress(archivePath, config?, options?, args?)`
+
+### `verifyArchiveWithProgress(archivePath, config?, options?, args?)`
+
+`listArchive` and `verifyArchive` with progress and cancellation (async only).
+`args` is an optional object: `progress`, `signal`, `password` and, for
+`listArchiveWithProgress` only, `destination`. Its shape is checked like the
+`args` of the in-memory functions; an unknown key throws `InvalidArg`.
+`progress` is called with `(err, [path, total, current, bytesWritten])` once per
+entry; `total` is `null` while the entry count is unknown. A throwing callback
+stops the run before the next entry and the promise rejects with
+`PROGRESS_CALLBACK_ERROR` and the throw as `cause`. Aborting `signal` rejects
+with `ABORT_ERR`, with or without a callback; it is noticed when the job starts
+and before each entry, not inside one.
+
+```javascript
+const { verifyArchiveWithProgress } = require('exarch-rs');
+
+const report = await verifyArchiveWithProgress('archive.tar.gz', null, null, {
+  signal: AbortSignal.timeout(60_000),
+  progress: (_err, [path, total, current]) => console.log(current, path),
+});
+```
 
 ### `ExtractionReport`
 

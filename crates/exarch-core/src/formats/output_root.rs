@@ -6,6 +6,7 @@
 //! ledger of what the run creates, which the rollback reads after the
 //! extraction ended.
 
+use std::cell::OnceCell;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -13,6 +14,7 @@ use std::rc::Rc;
 use super::run_record::RecordBudget;
 use super::run_record::RunRecord;
 use crate::mark::MarkRun;
+use crate::staging::CreatedDirs;
 
 /// A staging directory an extraction writes into, with the record of what it
 /// creates there.
@@ -96,6 +98,7 @@ pub(crate) struct OutputRoot<'a> {
     place: Place<'a>,
     mark: Option<&'a Rc<MarkRun>>,
     budget: RecordBudget,
+    created: Option<&'a OnceCell<CreatedDirs>>,
 }
 
 impl<'a> OutputRoot<'a> {
@@ -104,6 +107,24 @@ impl<'a> OutputRoot<'a> {
             place,
             mark: None,
             budget: RecordBudget::Full,
+            created: None,
+        }
+    }
+
+    /// The same directory, whose run hands `made` the directories it creates
+    /// on the way to a destination named by path.
+    pub(crate) const fn recording_created(self, made: &'a OnceCell<CreatedDirs>) -> Self {
+        Self {
+            created: Some(made),
+            ..self
+        }
+    }
+
+    /// Hands `made` to the caller that asked for it; a run opens its
+    /// destination once.
+    pub(super) fn keep_created(&self, made: CreatedDirs) {
+        if let Some(slot) = self.created {
+            slot.get_or_init(|| made);
         }
     }
 

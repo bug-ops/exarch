@@ -52,7 +52,6 @@ use crate::security::fs_view::CollisionKind;
 use crate::security::fs_view::CollisionRecording;
 use crate::security::fs_view::Conflict;
 use crate::security::fs_view::FsView;
-use crate::security::fs_view::LandingLimits;
 use crate::security::fs_view::ModelRoot as _;
 use crate::security::fs_view::NameCollision;
 use crate::security::fs_view::Node;
@@ -66,7 +65,8 @@ use crate::security::fs_view::name_too_long;
 use crate::security::hardlink::HardlinkPlan;
 use crate::security::hardlink::HardlinkTarget;
 use crate::security::hardlink::LinkNames;
-use crate::security::hardlink::settle_on_tree;
+use crate::security::hardlink::require_no_collision;
+use crate::security::hardlink::resolve_on_tree;
 use crate::security::permissions::sanitize_permissions;
 use crate::security::quota::LandedSizes;
 use crate::security::quota::QuotaTracker;
@@ -159,6 +159,7 @@ fn verify_with_tree(
             &root,
             &mut tree,
             &mut quota_tracker,
+            manifest.declared_uncompressed(index, entry),
         );
         if let Some(landing) = &outcome.landed_file {
             sizes.keep_first(landing.as_path(), entry.size());
@@ -173,42 +174,23 @@ fn verify_with_tree(
         lists.push(issues);
     }
 
-    for (_, _, (pending, plan)) in &deferred {
-        let target = plan.extracted().map(HardlinkTarget::as_path);
-        tree.claim_hardlink_place(pending.as_path(), target);
-    }
-
     let deferred_routing = Routing {
         selection: manifest.selection(),
         claims: &claims,
         hits: None,
     };
-    let mut stray_issues = Vec::new();
-    for (index, entry, link_path) in deferred {
-        let materialized = verify_deferred_hardlink(
-            entry,
-            &link_path,
-            config,
-            &deferred_routing,
-            &root,
-            &mut tree,
-        );
-        // Extraction charges a link the bytes of its target as it copies them.
-        let charged = materialized.and_then(|copy| {
-            let Some(size) = sizes.get(&copy.source) else {
-                return Ok(());
-            };
-            sizes.keep_first(copy.link.as_path(), size);
-            quota_tracker
-                .charge_copy(size, config)
-                .map_err(|error| VerificationIssue::from_error(&error, Some(entry.path.clone())))
-        });
-        let late_issues = collision_issues(&mut tree).into_iter().chain(charged.err());
-        match lists.get_mut(index) {
-            Some(list) => list.extend(late_issues),
-            None => stray_issues.extend(late_issues),
-        }
-    }
+    let stray_issues = settle_deferred(
+        &deferred,
+        config,
+        &deferred_routing,
+        &root,
+        &mut tree,
+        &mut LinkCharges {
+            sizes: &mut sizes,
+            quota_tracker: &mut quota_tracker,
+        },
+        &mut lists,
+    );
 
     let mut archive_issues = structure.refusals().to_vec();
     archive_issues.extend(stray_issues);
@@ -236,6 +218,69 @@ fn verify_with_tree(
     );
 
     VerificationReport::from_entry_issue_lists(manifest, lists, archive_issues, structure, scope)
+}
+
+/// A hardlink waiting for the second phase: its manifest position, its entry,
+/// and its validated landing with what to do about its target.
+type Deferred<'a> = (
+    usize,
+    &'a ArchiveEntry,
+    (Unvetted<'static, Resolved>, HardlinkPlan),
+);
+
+/// The sizes of the landed files and the quota copies are charged to.
+struct LinkCharges<'a> {
+    sizes: &'a mut LandedSizes,
+    quota_tracker: &'a mut QuotaTracker,
+}
+
+/// Phase two of the whole manifest: places every deferred hardlink, adding its
+/// issues to the list of its entry in `lists`. Returns the issues of an entry
+/// without a list.
+fn settle_deferred(
+    deferred: &[Deferred<'_>],
+    config: &SecurityConfig,
+    routing: &Routing<'_>,
+    root: &VirtualRoot,
+    tree: &mut VirtualTree,
+    accounting: &mut LinkCharges<'_>,
+    lists: &mut [Vec<VerificationIssue>],
+) -> Vec<VerificationIssue> {
+    for (_, _, (pending, plan)) in deferred {
+        let target = plan.extracted().map(HardlinkTarget::as_path);
+        tree.claim_hardlink_place(pending.as_path(), target);
+    }
+    let mut stray_issues = Vec::new();
+    for &(index, entry, ref link_path) in deferred {
+        let mut late_issues = Vec::new();
+        let materialized = verify_deferred_hardlink(
+            entry,
+            link_path,
+            config,
+            routing,
+            root,
+            tree,
+            &mut late_issues,
+        );
+        // Extraction charges a link the bytes of its target as it copies them.
+        let charged = materialized.and_then(|copy| {
+            let Some(size) = accounting.sizes.get(&copy.source) else {
+                return Ok(());
+            };
+            accounting.sizes.keep_first(copy.link.as_path(), size);
+            accounting
+                .quota_tracker
+                .charge_copy(size, config)
+                .map_err(|error| VerificationIssue::from_error(&error, Some(entry.path.clone())))
+        });
+        late_issues.extend(collision_issues(tree));
+        late_issues.extend(charged.err());
+        match lists.get_mut(index) {
+            Some(list) => list.extend(late_issues),
+            None => stray_issues.extend(late_issues),
+        }
+    }
+    stray_issues
 }
 
 /// A manifest listed for verification, with the integrity pass outcome when
@@ -436,6 +481,7 @@ fn verify_entry(
     dest: &VirtualRoot,
     tree: &mut VirtualTree,
     quota_tracker: &mut QuotaTracker,
+    declared: Uncompressed,
 ) -> EntryOutcome {
     if let Err(error) = require_stored_target(entry) {
         // Routing runs for its include-hit side effect only: the entry matched
@@ -485,11 +531,11 @@ fn verify_entry(
     // file count alone, as `list` does and extraction does not charge at all.
     let allowlist_skipped = matches!(entry.kind, ManifestEntryKind::File { .. })
         && path_result.is_some_and(|path| !is_extension_allowed(path.as_path(), config));
-    if allowlist_skipped
-        && let Some(landing) = path_result
-        && let Err(e) = tree.vet_unwritten_parents(&LandingName::of(landing), dest)
-    {
-        issues.push(VerificationIssue::from_error(&e, Some(entry.path.clone())));
+    if allowlist_skipped && let Some(landing) = path_result {
+        routing.claims.note_left_out(landing.as_path());
+        if let Err(e) = tree.vet_unwritten_parents(&LandingName::of(landing), dest) {
+            issues.push(VerificationIssue::from_error(&e, Some(entry.path.clone())));
+        }
     }
     let reserved = if left_out || allowlist_skipped {
         quota_tracker.reserve_count(config).map(drop)
@@ -500,10 +546,7 @@ fn verify_entry(
         issues.push(VerificationIssue::from_error(&e, Some(entry.path.clone())));
     }
 
-    // Compression ratio validation (zip bomb detection)
-    if let Err(e) =
-        validate_entry_compression(&entry.compression, Uncompressed(entry.size()), config)
-    {
+    if let Err(e) = check_ratio_of(entry, left_out, declared, config) {
         issues.push(VerificationIssue::from_error(&e, Some(entry.path.clone())));
     }
 
@@ -552,6 +595,22 @@ fn verify_entry(
         left_out,
         landed_file,
     }
+}
+
+/// Compression ratio validation (zip bomb detection). Extraction checks the
+/// data of a symlink or directory it takes, which the manifest gives no size.
+fn check_ratio_of(
+    entry: &ArchiveEntry,
+    left_out: bool,
+    declared: Uncompressed,
+    config: &SecurityConfig,
+) -> Result<()> {
+    let size = if left_out {
+        Uncompressed(entry.size())
+    } else {
+        declared
+    };
+    validate_entry_compression(&entry.compression, size, config)
 }
 
 /// Most over-long entries reported one by one; the rest are counted in a
@@ -688,16 +747,15 @@ fn record_entry(
         }
     };
     let is_file = matches!(kind, ManifestEntryKind::File { .. });
-    let skipped = is_file && !is_extension_allowed(path.as_path(), config);
-    let limits = if skipped {
-        LandingLimits::Exempt
-    } else {
-        LandingLimits::Enforced
-    };
-    if is_file && !skipped && config.allowed.hardlinks.is_allowed() {
-        return tree.project_landing(path, node, limits).map(Some);
+    // Extraction writes nothing for a skipped file, whose parents the caller
+    // already vetted, so it takes no place a later entry or link could find.
+    if is_file && !is_extension_allowed(path.as_path(), config) {
+        return Ok(None);
     }
-    tree.check_landing(path, node, limits).map(|()| None)
+    if is_file && config.allowed.hardlinks.is_allowed() {
+        return tree.project_landing(path, node).map(Some);
+    }
+    tree.check_landing(path, node).map(|()| None)
 }
 
 /// A hardlink `verify` placed, and the file it copies.
@@ -713,6 +771,10 @@ struct CopiedLink {
 /// The link's own leaf is never resolved against the final tree: extraction
 /// creates it exclusively, so an occupant there is a duplicate or a refusal
 /// (see `Placement`), not a path to follow.
+///
+/// An ambiguity found through the tree goes to `issues` and the link is still
+/// placed, so the refusal of its placement, which extraction can raise first,
+/// is reported too.
 fn verify_deferred_hardlink(
     entry: &ArchiveEntry,
     (pending, plan): &(Unvetted<'static, Resolved>, HardlinkPlan),
@@ -720,13 +782,17 @@ fn verify_deferred_hardlink(
     routing: &Routing<'_>,
     dest: &VirtualRoot,
     tree: &mut VirtualTree,
+    issues: &mut Vec<VerificationIssue>,
 ) -> std::result::Result<CopiedLink, VerificationIssue> {
     let issue = |e: ArchiveError| VerificationIssue::from_error(&e, Some(entry.path.clone()));
     let names = LinkNames {
         entry: &entry.path,
         landing: pending.as_path(),
     };
-    let target = settle_on_tree(names, plan, routing.claims, dest, config, tree).map_err(issue)?;
+    let target = resolve_on_tree(names, plan, routing.claims, dest, config, tree).map_err(issue)?;
+    if let Err(error) = require_no_collision(&entry.path, target.as_path(), tree) {
+        issues.push(issue(error));
+    }
     let source = resolved_link_target(pending.as_path(), target.as_path(), dest, tree);
     let ctx = ValidationContext::<VirtualTree>::new(config.allowed.symlinks.is_allowed());
     let link_path = pending.vet_in(dest, config, &ctx, tree).map_err(issue)?;
@@ -736,7 +802,7 @@ fn verify_deferred_hardlink(
     if let Some(issue) = repeat_issue(tree, &link_path, entry, config) {
         return Err(issue);
     }
-    let landed = tree.project_landing(&link_path, Node::File, LandingLimits::Enforced);
+    let landed = tree.project_landing(&link_path, Node::File);
     let error = match (landed, occupant) {
         (Err(error), _) => error,
         (Ok(_), Some(occupant)) => PlaceError::Conflict(Conflict::already_exists(occupant)),
@@ -1835,10 +1901,13 @@ mod tests {
     fn descriptor_overrun_is_bound_to_its_manifest_entry() {
         use crate::raw_zip::RawEntry;
         use crate::raw_zip::RawZip;
+        use crate::raw_zip::Signature;
+        use crate::raw_zip::Sizes;
 
         let built = RawZip::new(vec![
             RawEntry::stored("p.txt", b"plain p\n"),
-            RawEntry::stored("a.txt", b"stored a\n").with_descriptor(false, false),
+            RawEntry::stored("a.txt", b"stored a\n")
+                .with_descriptor(Signature::Absent, Sizes::Zip32),
             RawEntry::stored("b.txt", b"stored b\n"),
             RawEntry::stored("c.txt", b"stored c\n"),
         ])

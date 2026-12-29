@@ -22,7 +22,9 @@ use exarch_core::VerifyRequest;
 /// The core failure of the verification, or the CLI's own refusal of a flag
 /// value.
 pub fn execute(args: &VerifyArgs, formatter: &mut dyn OutputFormatter) -> CommandResult {
-    let config = security_config(args, SecurityConfig::default())?;
+    let config = args
+        .parallel
+        .apply(security_config(&args.policy, SecurityConfig::default())?)?;
     let password = password::read(args.password.source().as_ref())?;
     sandbox::confine_read_only(args.sandbox.mode, &args.archive, formatter)
         .map_err(anyhow::Error::new)?;

@@ -6,13 +6,13 @@
 //! directory it made `u+wx`, as POSIX has `mkdir -p` do for intermediate
 //! directories, and removes what it made when it cannot finish. A directory
 //! that already existed, or that another process made first, is never changed.
-//! Platforms without Unix modes use `create_dir_all` as is.
+//! Platforms without Unix modes use `create_dir_all` and record which
+//! directories were missing before it.
 
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-#[cfg(unix)]
 use std::path::PathBuf;
 
 #[cfg(unix)]
@@ -45,6 +45,8 @@ struct CreatedDir {
 pub(crate) struct CreatedDirs {
     #[cfg(unix)]
     made: Vec<CreatedDir>,
+    #[cfg(not(unix))]
+    made: Vec<PathBuf>,
 }
 
 #[cfg(not(unix))]
@@ -54,12 +56,49 @@ impl CreatedDirs {
         reason = "creates the path to the destination, before any handle on it exists"
     )]
     pub(crate) fn create(path: &Path) -> io::Result<Self> {
-        std::fs::create_dir_all(path)?;
-        Ok(Self::default())
+        let created = Self {
+            made: missing_ancestors(path),
+        };
+        match std::fs::create_dir_all(path) {
+            Ok(()) => Ok(created),
+            Err(error) => {
+                created.remove();
+                Err(error)
+            }
+        }
     }
 
-    #[expect(clippy::unused_self, reason = "nothing is recorded without Unix modes")]
-    pub(crate) fn remove(self) {}
+    /// Removes the recorded directories that are still empty, deepest first.
+    ///
+    /// A directory is not known by identity here, so an empty one that another
+    /// run made at the same path meanwhile is removed too.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "removes empty directories of the path to the destination by name"
+    )]
+    pub(crate) fn remove(self) {
+        for dir in self.made.iter().rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// The components of `path` that nothing is found at, shallowest first.
+///
+/// A dangling link is found: `try_exists` would follow it and call it missing,
+/// and `remove_dir` on Windows removes a directory link.
+#[cfg(any(not(unix), test))]
+fn missing_ancestors(path: &Path) -> Vec<PathBuf> {
+    let absent = |dir: &Path| {
+        std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    };
+    let mut missing: Vec<PathBuf> = path
+        .ancestors()
+        .take_while(|dir| !dir.is_empty() && absent(dir))
+        .map(Path::to_path_buf)
+        .collect();
+    missing.reverse();
+    missing
 }
 
 #[cfg(unix)]
@@ -85,6 +124,10 @@ impl CreatedDirs {
 
     /// Removes the directories that are still empty and still the ones made,
     /// deepest first.
+    ///
+    /// Runs started into the same missing destination share the directories
+    /// one of them made, so a failing run can remove an empty one that another
+    /// run is about to use.
     pub(crate) fn remove(self) {
         for dir in self.made.iter().rev() {
             let Ok((parent, name)) = pin_parent(&dir.path) else {
@@ -255,5 +298,49 @@ mod tests {
         });
 
         assert!(target.is_dir());
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[expect(clippy::unwrap_used, reason = "tests assert by panicking")]
+#[expect(clippy::disallowed_methods, reason = "test fixture setup")]
+mod dangling_link_tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[cfg(unix)]
+    fn link_dir(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    // A junction needs no privilege, unlike a directory symlink.
+    #[cfg(windows)]
+    fn link_dir(target: &Path, link: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+    }
+
+    #[test]
+    fn a_dangling_directory_link_is_not_taken_for_a_missing_directory() {
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("gone");
+        let link = temp.path().join("link");
+        std::fs::create_dir(&target).unwrap();
+        link_dir(&target, &link);
+        std::fs::remove_dir(&target).unwrap();
+        let below = link.join("a");
+
+        assert!(missing_ancestors(&link).is_empty());
+        assert_eq!(missing_ancestors(&below), std::slice::from_ref(&below));
+        for destination in [&link, &below] {
+            CreatedDirs::create(destination).unwrap_err();
+            std::fs::symlink_metadata(&link).unwrap();
+        }
     }
 }

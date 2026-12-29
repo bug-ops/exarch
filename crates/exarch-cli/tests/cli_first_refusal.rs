@@ -102,6 +102,8 @@ fn write_tar(path: &Path, entries: &[Entry]) {
 enum Destination {
     Existing,
     Missing,
+    /// Holds the directory `c`.
+    Holding,
 }
 
 /// Runs `extract` in text and `--json` form and asserts it fails with
@@ -119,8 +121,10 @@ fn assert_refused(
         let archive = dir.path().join(name);
         write(&archive, entries);
         let out = dir.path().join("out");
-        if matches!(destination, Destination::Existing) {
-            std::fs::create_dir(&out).unwrap();
+        match destination {
+            Destination::Missing => {}
+            Destination::Existing => std::fs::create_dir(&out).unwrap(),
+            Destination::Holding => std::fs::create_dir_all(out.join("c")).unwrap(),
         }
 
         let output = cargo_bin_cmd!("exarch")
@@ -242,8 +246,68 @@ fn a_repeated_file_does_not_hide_the_first_refusal() {
     }
 }
 
-/// Without `--force` a symlink over a file is skipped; `--force` replaces the
-/// file, which the listing does not model.
+/// Only the destination knows that `s` leads to a directory, so what lies
+/// below it is not refused for the link.
+#[test]
+fn a_link_into_a_destination_directory_does_not_hide_the_quota_refusal() {
+    let entries = [link("s", "c"), file("s/x"), Entry::Big("big")];
+    for force in [&[][..], &["--force"][..]] {
+        let flags = [SYMLINKS, &["--max-file-size", "100"], force].concat();
+        for (name, write) in [
+            ("a.tar", write_tar as fn(&Path, &[Entry])),
+            ("a.zip", write_zip),
+        ] {
+            let expected = "quota exceeded";
+            assert_refused(
+                name,
+                write,
+                &entries,
+                Destination::Holding,
+                &flags,
+                expected,
+            );
+        }
+    }
+}
+
+/// The listing fails after an occupied path, which is reported with advice
+/// only about what `--force` would do there.
+#[test]
+fn a_refused_listing_suggests_force_only_where_it_replaces_the_occupant() {
+    let dir_in_the_way: fn(&Path) = |out| std::fs::create_dir_all(out.join("a")).unwrap();
+    let file_in_the_way: fn(&Path) = |out| std::fs::write(out.join("a"), "old").unwrap();
+    let cases = [
+        (dir_in_the_way, "--force does not replace a;"),
+        (file_in_the_way, "Use --force to overwrite."),
+    ];
+    for (occupy, hint) in cases {
+        for (name, write) in [
+            ("a.tar", write_tar as fn(&Path, &[Entry])),
+            ("a.zip", write_zip),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join(name);
+            write(&archive, &[file("a"), file("../evil")]);
+            let out = dir.path().join("out");
+            std::fs::create_dir(&out).unwrap();
+            occupy(&out);
+
+            let output = cargo_bin_cmd!("exarch")
+                .arg("extract")
+                .arg(&archive)
+                .arg(&out)
+                .output()
+                .unwrap();
+
+            let printed = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{name}: accepted");
+            assert!(printed.contains(hint), "{name}: {printed}");
+        }
+    }
+}
+
+/// A symlink over a file is skipped without `--force` and replaces the file
+/// with it, and neither ends the judging.
 #[test]
 fn a_symlink_over_a_file_is_judged_by_the_write_mode() {
     let entries = [
@@ -254,23 +318,12 @@ fn a_symlink_over_a_file_is_judged_by_the_write_mode() {
         long_link(),
     ];
     for destination in [Destination::Existing, Destination::Missing] {
-        assert_refused(
-            "a.tar",
-            write_tar,
-            &entries,
-            destination,
-            SYMLINKS,
-            "banned path component: .git",
-        );
+        for force in [&[][..], &["--force"][..]] {
+            let flags = [SYMLINKS, force].concat();
+            let expected = "banned path component: .git";
+            assert_refused("a.tar", write_tar, &entries, destination, &flags, expected);
+        }
     }
-    assert_refused(
-        "a.tar",
-        write_tar,
-        &entries,
-        Destination::Existing,
-        &["--allow-symlinks", "--force"],
-        "file name too long",
-    );
 }
 
 /// Behind a symlink over a file, the entry below that path is refused only

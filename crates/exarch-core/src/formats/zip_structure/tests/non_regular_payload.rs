@@ -23,7 +23,8 @@ fn enclosing_data() -> Vec<u8> {
 }
 
 fn enclosing(name: &str, attributes: u32, made_by: u16) -> RawEntry {
-    let mut entry = RawEntry::stored(name, &enclosing_data()).with_descriptor(true, false);
+    let mut entry =
+        RawEntry::stored(name, &enclosing_data()).with_descriptor(Signature::Present, Sizes::Zip32);
     entry.external_attributes = attributes;
     entry.made_by = made_by;
     entry
@@ -191,7 +192,7 @@ fn a_stored_regular_entry_holding_a_record_is_fatal_under_enforce_with_plain_ver
 fn a_nested_archive_without_reachable_records_after_a_signature_has_no_findings() {
     let inner = RawZip::new(vec![
         RawEntry::stored("x.txt", b"inner x"),
-        RawEntry::stored("y.txt", b"inner y").with_descriptor(false, false),
+        RawEntry::stored("y.txt", b"inner y").with_descriptor(Signature::Absent, Sizes::Zip32),
     ])
     .build();
     let signature_then_unreachable = [
@@ -204,7 +205,7 @@ fn a_nested_archive_without_reachable_records_after_a_signature_has_no_findings(
     .concat();
     for data in [inner.bytes, signature_then_unreachable] {
         let built = RawZip::new(vec![
-            RawEntry::stored("a.bin", &data).with_descriptor(true, false),
+            RawEntry::stored("a.bin", &data).with_descriptor(Signature::Present, Sizes::Zip32),
             RawEntry::stored("b.txt", b"world"),
         ])
         .build();
@@ -216,12 +217,12 @@ fn a_nested_archive_without_reachable_records_after_a_signature_has_no_findings(
 #[test]
 fn a_nested_archive_with_signed_descriptors_is_found() {
     let inner = RawZip::new(vec![
-        RawEntry::stored("x.txt", b"inner x").with_descriptor(true, false),
-        RawEntry::stored("y.txt", b"inner y").with_descriptor(true, false),
+        RawEntry::stored("x.txt", b"inner x").with_descriptor(Signature::Present, Sizes::Zip32),
+        RawEntry::stored("y.txt", b"inner y").with_descriptor(Signature::Present, Sizes::Zip32),
     ])
     .build();
     let built = RawZip::new(vec![
-        RawEntry::stored("a.bin", &inner.bytes).with_descriptor(true, false),
+        RawEntry::stored("a.bin", &inner.bytes).with_descriptor(Signature::Present, Sizes::Zip32),
         RawEntry::stored("b.txt", b"world"),
     ])
     .build();

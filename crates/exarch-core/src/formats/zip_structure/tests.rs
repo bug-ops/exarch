@@ -21,6 +21,8 @@ use crate::inspection::report::VerificationStatus;
 use crate::raw_zip::BuiltZip;
 use crate::raw_zip::RawEntry;
 use crate::raw_zip::RawZip;
+use crate::raw_zip::Signature;
+use crate::raw_zip::Sizes;
 use crate::raw_zip::deflate_zeros;
 use crate::test_utils::create_test_zip;
 
@@ -108,37 +110,42 @@ fn clean_archives_have_no_findings() {
     let empty = RawZip::new(Vec::new()).build();
     assert!(findings_of(&empty).is_empty());
 
-    for (signature, zip64) in [(true, false), (false, false), (true, true), (false, true)] {
-        let built = deflated_pair(signature, zip64).build();
+    for (signature, sizes) in [
+        (Signature::Present, Sizes::Zip32),
+        (Signature::Absent, Sizes::Zip32),
+        (Signature::Present, Sizes::Zip64),
+        (Signature::Absent, Sizes::Zip64),
+    ] {
+        let built = deflated_pair(signature, sizes).build();
         let archive = open_bytes(built.bytes, &SecurityConfig::default());
         assert!(archive.structure().findings().is_empty());
         let reads = archive.structure().gap_reads();
         assert!(
             reads <= 2 * MAX_READS_PER_DESCRIPTOR,
-            "{signature} {zip64}: {reads}"
+            "{signature:?} {sizes:?}: {reads}"
         );
     }
-    for zip64 in [false, true] {
+    for sizes in [Sizes::Zip32, Sizes::Zip64] {
         let built = RawZip::new(vec![
-            RawEntry::stored("a.txt", b"hello").with_descriptor(true, zip64),
-            RawEntry::stored("b.txt", b"world").with_descriptor(true, zip64),
+            RawEntry::stored("a.txt", b"hello").with_descriptor(Signature::Present, sizes),
+            RawEntry::stored("b.txt", b"world").with_descriptor(Signature::Present, sizes),
         ])
         .build();
-        assert!(findings_of(&built).is_empty(), "stored {zip64}");
+        assert!(findings_of(&built).is_empty(), "stored {sizes:?}");
     }
 }
 
 /// Local header, lookahead and the descriptor bytes themselves.
 const MAX_READS_PER_DESCRIPTOR: usize = 4;
 
-fn deflated_pair(signature: bool, zip64: bool) -> RawZip {
+fn deflated_pair(signature: Signature, sizes: Sizes) -> RawZip {
     RawZip::new(vec![
         RawEntry::deflated("a.txt", b"hello hello hello")
             .unwrap()
-            .with_descriptor(signature, zip64),
+            .with_descriptor(signature, sizes),
         RawEntry::deflated("b.txt", b"world world world")
             .unwrap()
-            .with_descriptor(signature, zip64),
+            .with_descriptor(signature, sizes),
     ])
 }
 
@@ -306,15 +313,15 @@ fn local_header_without_a_central_record_is_found() {
 #[test]
 fn local_header_after_a_descriptor_is_found_at_every_descriptor_width() {
     let evil = RawZip::new(vec![RawEntry::stored("evil.sh", b"echo pwned\n")]).build();
-    for (signature, zip64, width) in [
-        (true, false, 16u64),
-        (false, false, 12),
-        (true, true, 24),
-        (false, true, 20),
+    for (signature, sizes, width) in [
+        (Signature::Present, Sizes::Zip32, 16u64),
+        (Signature::Absent, Sizes::Zip32, 12),
+        (Signature::Present, Sizes::Zip64, 24),
+        (Signature::Absent, Sizes::Zip64, 20),
     ] {
         let entry = RawEntry::deflated("a.txt", b"hello")
             .unwrap()
-            .with_descriptor(signature, zip64);
+            .with_descriptor(signature, sizes);
         let mut zip = RawZip::new(vec![entry.clone()]);
         zip.before_directory = evil.bytes[..evil.directory_start].to_vec();
         let built = zip.build();
@@ -326,7 +333,7 @@ fn local_header_after_a_descriptor_is_found_at_every_descriptor_width() {
                 offset: end as u64 + width,
                 region: HiddenRegion::Gap,
             }],
-            "{signature} {zip64}"
+            "{signature:?} {sizes:?}"
         );
     }
 }
@@ -334,7 +341,8 @@ fn local_header_after_a_descriptor_is_found_at_every_descriptor_width() {
 #[test]
 fn descriptor_size_equal_to_the_header_magic_is_not_a_hidden_header() {
     const MAGIC_AS_SIZE: u64 = 0x0403_4b50;
-    let mut entry = RawEntry::stored("zeros.bin", b"").with_descriptor(true, false);
+    let mut entry =
+        RawEntry::stored("zeros.bin", b"").with_descriptor(Signature::Present, Sizes::Zip32);
     entry.data = deflate_zeros(MAGIC_AS_SIZE);
     entry.method = 8;
     entry.size = MAGIC_AS_SIZE;
@@ -351,7 +359,8 @@ fn descriptor_size_equal_to_the_header_magic_is_not_a_hidden_header() {
 #[test]
 fn descriptor_size_equal_to_the_header_magic_before_another_entry_is_a_hidden_header() {
     const MAGIC_AS_SIZE: u64 = 0x0403_4b50;
-    let mut first = RawEntry::stored("zeros.bin", b"").with_descriptor(true, false);
+    let mut first =
+        RawEntry::stored("zeros.bin", b"").with_descriptor(Signature::Present, Sizes::Zip32);
     first.data = deflate_zeros(MAGIC_AS_SIZE);
     first.method = 8;
     first.size = MAGIC_AS_SIZE;
@@ -1416,7 +1425,8 @@ fn descriptor(payload: &[u8], compressed: usize) -> Vec<u8> {
 
 /// An entry with a data descriptor whose declared range is `stream + tail`.
 fn descriptor_entry(method: u16, payload: &[u8], tail: &[u8]) -> RawEntry {
-    let mut entry = RawEntry::stored("a.txt", payload).with_descriptor(true, false);
+    let mut entry =
+        RawEntry::stored("a.txt", payload).with_descriptor(Signature::Present, Sizes::Zip32);
     entry.method = method;
     entry.data = [compress(method, payload), tail.to_vec()].concat();
     entry
@@ -1502,7 +1512,8 @@ fn ordinary_descriptor_entries_have_no_tail_finding() {
         for tail in [Vec::new(), descriptor(payload, 0)] {
             let built = RawZip::new(vec![
                 descriptor_entry(method, payload, &tail),
-                RawEntry::stored("b.txt", b"world").with_descriptor(true, false),
+                RawEntry::stored("b.txt", b"world")
+                    .with_descriptor(Signature::Present, Sizes::Zip32),
             ])
             .build();
             let report = verify_with_integrity(built.bytes);
@@ -1729,7 +1740,8 @@ fn header_in_a_skippable_frame_between_zstd_frames_is_found() {
     skippable.extend(hidden);
 
     let payload = [first, second].concat();
-    let mut entry = RawEntry::stored("a.txt", &payload).with_descriptor(true, false);
+    let mut entry =
+        RawEntry::stored("a.txt", &payload).with_descriptor(Signature::Present, Sizes::Zip32);
     entry.method = 93;
     entry.data = [compress(93, first), skippable, compress(93, second)].concat();
     let report = verify_with_integrity(RawZip::new(vec![entry]).build().bytes);
@@ -1898,15 +1910,20 @@ fn central_record_in_the_prefix_is_found_only_when_the_file_starts_with_pk() {
 
 #[test]
 fn central_signature_after_a_descriptor_is_found_at_every_descriptor_width() {
-    for (signature, zip64) in [(true, false), (false, false), (true, true), (false, true)] {
+    for (signature, sizes) in [
+        (Signature::Present, Sizes::Zip32),
+        (Signature::Absent, Sizes::Zip32),
+        (Signature::Present, Sizes::Zip64),
+        (Signature::Absent, Sizes::Zip64),
+    ] {
         let mut first = RawEntry::deflated("a.txt", b"hello")
             .unwrap()
-            .with_descriptor(signature, zip64);
+            .with_descriptor(signature, sizes);
         first.padding_after = 4;
         let mut built = RawZip::new(vec![first, RawEntry::stored("b.txt", b"world")]).build();
         let at = built.local_offsets[1] - 4;
         built.bytes[at..at + 4].copy_from_slice(b"PK\x01\x02");
-        assert_eq!(findings_of(&built), [stray(at)], "{signature} {zip64}");
+        assert_eq!(findings_of(&built), [stray(at)], "{signature:?} {sizes:?}");
     }
 }
 

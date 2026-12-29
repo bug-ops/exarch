@@ -10,11 +10,11 @@ pub use formatter::HostPath;
 pub use formatter::ManifestView;
 pub use formatter::OutputFormatter;
 pub use formatter::SizeUnits;
+pub use json::JsonFormatter;
 
 use exarch_core::SkipKind;
 use exarch_core::Skips;
 use human::HumanFormatter;
-use json::JsonFormatter;
 #[cfg(not(target_os = "wasi"))]
 pub use json::forced_exit_envelope;
 use std::io;

@@ -80,6 +80,68 @@ def entryOf (j : Json) : Except String Entry := do
     | other => throw s!"unknown entry kind: {other}"
   pure ⟨name, k⟩
 
+/-- The components the default configuration of `exarch-core` bans
+(`DEFAULT_BANNED_PATH_COMPONENTS`). -/
+def bannedComponents : List String := [".git", ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".env"]
+
+/-- Why an entry would not pass path validation, so it lies outside the model's domain
+(spec 032 FR-007). -/
+inductive Outside where
+  /-- An entry name that starts at the root. -/
+  | absoluteName
+  /-- A link target that starts at the root. -/
+  | absoluteTarget
+  /-- An empty link target. -/
+  | emptyTarget
+  /-- An empty name, or a file or link whose name has no component: it names the destination
+  itself. -/
+  | emptyName
+  /-- A banned component in a name or link target. -/
+  | bannedComponent
+  /-- A name or link target beyond ASCII: how it folds against the banned names is not
+  modelled. -/
+  | nonAscii
+
+/-- Wire text of the reason. -/
+def Outside.token : Outside → String
+  | .absoluteName => "absolute_name (path validation, 032 out of scope)"
+  | .absoluteTarget => "absolute_link_target (path validation, 032 out of scope)"
+  | .emptyTarget => "empty_link_target (path validation, 032 out of scope)"
+  | .emptyName => "empty_name (path validation, 032 out of scope)"
+  | .bannedComponent => "banned_component (path validation, 032 out of scope)"
+  | .nonAscii => "non_ascii_name (name folding, 032 out of scope)"
+
+/-- A path text that starts at the root. -/
+def isAbsolute (s : String) : Bool := s.toList.head? == some '/'
+
+/-- A path text with a banned component. Folds ASCII letters only; `isNonAscii` text is left
+out of the domain. -/
+def isBanned (s : String) : Bool := (normComps s).any (fun c => bannedComponents.contains c.toLower)
+
+/-- A text with a character beyond ASCII. -/
+def isNonAscii (s : String) : Bool := s.toList.any (fun c => c.toNat > 127)
+
+/-- Why a link target lies outside the domain. -/
+def targetOutside (t : String) : Option Outside :=
+  if t.isEmpty then some .emptyTarget
+  else if isAbsolute t then some .absoluteTarget
+  else if isBanned t then some .bannedComponent
+  else if isNonAscii t then some .nonAscii
+  else none
+
+/-- Why an entry lies outside the domain. A name a strip empties stays inside: the model covers
+it (022 FR-013). -/
+def entryOutside (e : Entry) : Option Outside :=
+  if e.name.isEmpty then some .emptyName
+  else if isAbsolute e.name then some .absoluteName
+  else if isBanned e.name then some .bannedComponent
+  else if isNonAscii e.name then some .nonAscii
+  else match e.kind with
+    | .dir => none
+    | .file _ => if (normComps e.name).isEmpty then some .emptyName else none
+    | .symlink t | .hardlink t =>
+      if (normComps e.name).isEmpty then some .emptyName else targetOutside t
+
 /-- A path as text. -/
 def pathText (p : Path) : String := String.intercalate "/" p
 
@@ -114,6 +176,7 @@ def runOp (input : Json) : Except Failure Json := do
   let cfg ← decoded (field o "config" >>= configOf)
   let pre ← decoded (field o "existing_tree" >>= list >>= (·.mapM slotOf))
   let es ← decoded (field o "entries" >>= list >>= (·.mapM entryOf))
+  if let some why := es.findSome? entryOutside then throw (.unmodeled why.token)
   let listAns := listJson cfg es
   match Exarch.Run.run cfg pre es with
   | .ok s =>

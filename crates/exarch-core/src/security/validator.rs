@@ -350,6 +350,17 @@ impl<'a> ValidatorCore<'a> {
         Ok(target)
     }
 
+    /// The refusal of the hardlink `link` whose target `target` is absent; see
+    /// [`LandingClaims::missing_target`].
+    pub(crate) fn missing_target(
+        &self,
+        link: &Path,
+        target: &Path,
+        resolved: Option<&Path>,
+    ) -> ArchiveError {
+        self.claims.missing_target(link, target, resolved)
+    }
+
     /// Fails unless the run wrote the file at `landing`, the location the
     /// target `target` of the hardlink `link` resolved to.
     ///
@@ -436,6 +447,7 @@ impl<'a> ValidatorCore<'a> {
         if !is_extension_allowed(safe_path.as_path(), self.config) {
             view.vet_unwritten_parents(&LandingName::of(&safe_path), root)?;
             self.charge_skipped()?;
+            self.claims.note_left_out(safe_path.as_path());
             return Ok(Gated::Skip(SkipKind::ExtensionNotAllowed));
         }
         self.claims.claim(safe_path.as_path());

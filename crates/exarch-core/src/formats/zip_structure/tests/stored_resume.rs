@@ -113,15 +113,15 @@ fn stored_dd_legitimate_entries_have_no_findings() {
         &header_only,
         &nameless,
     ];
-    for zip64 in [false, true] {
+    for sizes in [Sizes::Zip32, Sizes::Zip64] {
         for payload in payloads {
             let built = RawZip::new(vec![
-                RawEntry::stored("a.txt", payload).with_descriptor(true, zip64),
-                RawEntry::stored("b.txt", b"world").with_descriptor(true, zip64),
+                RawEntry::stored("a.txt", payload).with_descriptor(Signature::Present, sizes),
+                RawEntry::stored("b.txt", b"world").with_descriptor(Signature::Present, sizes),
             ])
             .build();
             let found = findings_of(&built);
-            assert!(found.is_empty(), "{zip64} {} {found:?}", payload.len());
+            assert!(found.is_empty(), "{sizes:?} {} {found:?}", payload.len());
         }
     }
 }

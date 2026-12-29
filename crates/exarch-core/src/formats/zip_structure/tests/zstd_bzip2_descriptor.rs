@@ -28,7 +28,7 @@ const LAYOUTS: [Layout; 2] = [Layout::KnownSize, Layout::Descriptor];
 fn entry(layout: Layout, method: u16, payload: &[u8], data: Vec<u8>) -> RawEntry {
     let mut entry = RawEntry::stored("a.txt", payload);
     if matches!(layout, Layout::Descriptor) {
-        entry = entry.with_descriptor(true, false);
+        entry = entry.with_descriptor(Signature::Present, Sizes::Zip32);
     }
     entry.method = method;
     entry.data = data;
@@ -171,7 +171,7 @@ fn honest_bzip2_and_zstd_descriptor_entries_pass_every_operation() {
                 PAYLOAD,
                 compress(method, PAYLOAD),
             ),
-            RawEntry::stored("b.txt", b"world").with_descriptor(true, false),
+            RawEntry::stored("b.txt", b"world").with_descriptor(Signature::Present, Sizes::Zip32),
         ])
         .build();
         assert_accepted_everywhere(&built, &format!("method {method}"));

@@ -28,6 +28,7 @@ use std::rc::Rc;
 
 use super::StagedRun;
 use super::acl;
+use super::acl_read_failed;
 use super::adopt::Adoption;
 use super::adopt::make_removable;
 use super::dir::Seed;
@@ -405,18 +406,13 @@ pub(super) fn run(
         hold: _hold,
     } = target;
     refuse_undeletable(&pin, &name, &path)?;
-    let inheritance = acl::read_inheritance(&pin, name.as_leaf(), &parent, id).map_err(|e| {
-        ArchiveError::Io(io_context(
-            &e,
-            "failed to read the destination's access control list",
-            &path,
-        ))
-    })?;
+    let inheritance = acl::read_inheritance(&pin, name.as_leaf(), &parent, id)
+        .map_err(|e| acl_read_failed(&e, &path))?;
     let site = StagingSite {
         parent: &parent,
         destination: &destination,
     };
-    let staging = StagingDir::create(Rc::clone(&pin), site, Seed::Replace(id, inheritance))?;
+    let staging = StagingDir::create(Rc::clone(&pin), site, Seed::replace(id, inheritance))?;
 
     let report = match extract_in(&staging, options, progress, extract) {
         Ok(report) => report,
@@ -578,11 +574,27 @@ impl<'a> Displaced<'a> {
     /// A directory found at the name that is not the backup is left alone.
     #[cfg(unix)]
     fn remove_backup(&self) -> io::Result<()> {
-        let leaf = self.backup_name.as_leaf();
-        let dir = self.pin.open_dir_file(leaf)?;
+        let dir = match self.pin.open_dir_file(self.backup_name.as_leaf()) {
+            Ok(dir) => dir,
+            // Some platforms give no handle on a mode-000 directory; an empty
+            // one can still be removed by name.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return self.unlink_backup(Ok(())).map_err(|_| e);
+            }
+            Err(e) => return Err(e),
+        };
         ensure_backup(FileIdentity::of_file(&dir), self.backup.identity)?;
         let emptied = super::remove::remove_children_checked(&dir);
         drop(dir);
+        self.unlink_backup(emptied)
+    }
+
+    /// Removes the backup name, which only succeeds on an empty directory.
+    /// `emptied` is the outcome of emptying it, reported once the name is
+    /// known to still be the backup.
+    #[cfg(unix)]
+    fn unlink_backup(&self, emptied: io::Result<()>) -> io::Result<()> {
+        let leaf = self.backup_name.as_leaf();
         let observed = self
             .pin
             .status(leaf)?

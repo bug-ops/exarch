@@ -3,8 +3,7 @@
 //! Every ordered pair of independently refusable entries is written as TAR, ZIP
 //! and 7z and extracted by both surfaces, the library with the existing-files
 //! policy the CLI's flags stand for. A difference fails the test unless it is
-//! the CLI's documented up-front conflict check ([`refused_up_front`]) or
-//! [`EXCEPTIONS`] names the open issue behind it.
+//! the CLI's documented up-front conflict check ([`refused_up_front`]).
 
 #![cfg(unix)]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
@@ -75,10 +74,13 @@ enum Hazard {
     HardlinkEscape,
     HardlinkMissing,
     BombDir,
+    /// An entry below a link into a directory only the occupied destination
+    /// holds.
+    LinkIntoDestination,
 }
 
 impl Hazard {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Plain,
         Self::Traversal,
         Self::Banned,
@@ -93,6 +95,7 @@ impl Hazard {
         Self::HardlinkEscape,
         Self::HardlinkMissing,
         Self::BombDir,
+        Self::LinkIntoDestination,
     ];
 
     const fn entries(self) -> &'static [Entry] {
@@ -115,6 +118,7 @@ impl Hazard {
             Self::HardlinkEscape => &[Entry::Hardlink("hl", "../outside")],
             Self::HardlinkMissing => &[Entry::Hardlink("hm", "missing")],
             Self::BombDir => &[Entry::PayloadDir("p/")],
+            Self::LinkIntoDestination => &[Entry::Symlink("into", "kept"), Entry::File("into/f")],
         }
     }
 }
@@ -263,6 +267,10 @@ fn zip_bytes(entries: &[Entry]) -> Vec<u8> {
 
 fn sevenz_bytes(entries: &[Entry]) -> Vec<u8> {
     let mut writer = sevenz_rust2::ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    // The default level costs seconds per case in a debug build.
+    writer.set_content_methods(vec![
+        sevenz_rust2::encoder_options::Lzma2Options::from_level(0).into(),
+    ]);
     let overlong = "n".repeat(OVERLONG);
     for &entry in entries {
         let (name, attributes, data) = match entry {
@@ -340,7 +348,8 @@ impl Policy {
 enum Destination {
     Missing,
     Empty,
-    /// Holds a file at the path of [`Hazard::Plain`].
+    /// Holds a file at the path of [`Hazard::Plain`], and the directory of
+    /// [`Hazard::LinkIntoDestination`].
     Occupied,
 }
 
@@ -364,19 +373,6 @@ const fn run(policy: Policy, destination: Destination, write: Write) -> Run {
         write,
     }
 }
-
-const RUNS: [Run; 10] = [
-    run(Policy::Strict, Destination::Missing, Write::Safe),
-    run(Policy::Links, Destination::Missing, Write::Safe),
-    run(Policy::Quota, Destination::Missing, Write::Safe),
-    run(Policy::TextOnly, Destination::Missing, Write::Safe),
-    run(Policy::Links, Destination::Empty, Write::Safe),
-    run(Policy::Links, Destination::Occupied, Write::Safe),
-    run(Policy::Links, Destination::Occupied, Write::Force),
-    run(Policy::Quota, Destination::Occupied, Write::Safe),
-    run(Policy::Lenient, Destination::Missing, Write::Safe),
-    run(Policy::LenientQuota, Destination::Missing, Write::Safe),
-];
 
 /// What a surface said: `None` when it extracted.
 type Verdict = Option<Value>;
@@ -465,7 +461,7 @@ fn prepare(out: &Path, destination: Destination) {
         Destination::Missing => {}
         Destination::Empty => std::fs::create_dir(out).unwrap(),
         Destination::Occupied => {
-            std::fs::create_dir(out).unwrap();
+            std::fs::create_dir_all(out.join("kept")).unwrap();
             std::fs::write(out.join("a.txt"), "old").unwrap();
         }
     }
@@ -500,12 +496,6 @@ fn verdicts(archive: &Path, out: &Path, run: Run) -> (Verdict, Verdict) {
     (library, cli)
 }
 
-#[derive(Debug)]
-struct Case<'a> {
-    hazards: &'a [Hazard],
-    run: Run,
-}
-
 fn field<'a>(verdict: &'a Verdict, name: &str) -> Option<&'a str> {
     verdict.as_ref()?[name].as_str()
 }
@@ -522,50 +512,6 @@ fn refused_up_front(run: Run, library: &Verdict, cli: &Verdict) -> bool {
             .as_ref()
             .is_some_and(|cli| cli["conflicts"][0]["path"] == "a.txt")
 }
-
-/// A difference that is known and tracked by an open issue.
-struct Exception {
-    issue: u32,
-    formats: &'static [Format],
-    covers: fn(&Case<'_>, &Verdict, &Verdict) -> bool,
-}
-
-const EXCEPTIONS: &[Exception] = &[
-    // A symlink replacing a file under `--force` ends the judging, so the
-    // listing's error stands.
-    Exception {
-        issue: 1537,
-        formats: &[Format::Tar],
-        covers: |case, library, cli| {
-            case.run.write == Write::Force
-                && case.hazards.first() == Some(&Hazard::Replacement)
-                && field(library, "kind") == Some("SymlinkEscape")
-                && cli.is_some()
-        },
-    },
-    // The listing does not consult the destination, so its error hides the
-    // occupied path extraction refuses first.
-    Exception {
-        issue: 1537,
-        formats: &[Format::Tar, Format::Zip, Format::SevenZip],
-        covers: |case, library, cli| {
-            case.run.destination == Destination::Occupied
-                && case.hazards.first() == Some(&Hazard::Plain)
-                && field(library, "kind") == Some("OutputExists")
-                && cli.is_some()
-        },
-    },
-    // A 7z link the listing refused for its target is judged by name only.
-    Exception {
-        issue: 1537,
-        formats: &[Format::SevenZip],
-        covers: |case, library, cli| {
-            case.hazards.contains(&Hazard::EmptyTarget)
-                && field(library, "sub_code") == Some("LINK_POLICY")
-                && field(cli, "sub_code") == Some("LINK_TARGET")
-        },
-    },
-];
 
 /// The fields in which the two verdicts differ.
 fn describe(library: &Verdict, cli: &Verdict) -> String {
@@ -585,50 +531,11 @@ fn describe(library: &Verdict, cli: &Verdict) -> String {
     }
 }
 
-/// Runs every case of `format`; returns the differences no exception covers.
-fn differences(format: Format, cases: &[Vec<Hazard>]) -> Vec<String> {
-    let dir = TempDir::new().unwrap();
-    let archive = dir.path().join(format.file_name());
-    let out = dir.path().join("out");
-    let mut used = BTreeSet::new();
-    let mut differences = Vec::new();
-    for hazards in cases {
-        let entries: Vec<Entry> = hazards
-            .iter()
-            .flat_map(|hazard| hazard.entries().iter().copied())
-            .collect();
-        format.write(&archive, &entries);
-        for run in RUNS {
-            // The consistency policy means nothing outside ZIP.
-            if format != Format::Zip && matches!(run.policy, Policy::Lenient | Policy::LenientQuota)
-            {
-                continue;
-            }
-            let case = Case { hazards, run };
-            let (library, cli) = verdicts(&archive, &out, run);
-            if library == cli || refused_up_front(run, &library, &cli) {
-                continue;
-            }
-            let known = EXCEPTIONS.iter().position(|exception| {
-                exception.formats.contains(&format) && (exception.covers)(&case, &library, &cli)
-            });
-            if let Some(index) = known {
-                used.insert(index);
-            } else {
-                let described = describe(&library, &cli);
-                differences.push(format!("{format:?} {case:?}{described}"));
-            }
-        }
-    }
-    for (index, exception) in EXCEPTIONS.iter().enumerate() {
-        if exception.formats.contains(&format) && !used.contains(&index) {
-            differences.push(format!(
-                "the exception for #{} no longer applies to {format:?}: remove it",
-                exception.issue
-            ));
-        }
-    }
-    differences
+fn entries_of(hazards: &[Hazard]) -> Vec<Entry> {
+    hazards
+        .iter()
+        .flat_map(|hazard| hazard.entries().iter().copied())
+        .collect()
 }
 
 /// Both orders of every two hazards `format` can hold.
@@ -648,8 +555,21 @@ fn ordered_pairs(format: Format) -> Vec<Vec<Hazard>> {
         .collect()
 }
 
-fn assert_same_first_refusal(format: Format) {
-    let differences = differences(format, &ordered_pairs(format));
+/// Extracts every ordered pair of `format` under `run` with both surfaces.
+fn assert_same_first_refusal(format: Format, run: Run) {
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join(format.file_name());
+    let out = dir.path().join("out");
+    let mut differences = Vec::new();
+    for hazards in ordered_pairs(format) {
+        format.write(&archive, &entries_of(&hazards));
+        let (library, cli) = verdicts(&archive, &out, run);
+        if library == cli || refused_up_front(run, &library, &cli) {
+            continue;
+        }
+        let described = describe(&library, &cli);
+        differences.push(format!("{format:?} {hazards:?} {run:?}{described}"));
+    }
     assert!(
         differences.is_empty(),
         "{} differences:\n{}",
@@ -658,19 +578,56 @@ fn assert_same_first_refusal(format: Format) {
     );
 }
 
-#[test]
-fn tar_extract_reports_what_the_library_reports() {
-    assert_same_first_refusal(Format::Tar);
+/// One test per run configuration, so that nextest runs them in parallel.
+macro_rules! run_tests {
+    ($format:ident; $($name:ident: $policy:ident $destination:ident $write:ident),+ $(,)?) => {$(
+        #[test]
+        fn $name() {
+            assert_same_first_refusal(
+                Format::$format,
+                run(Policy::$policy, Destination::$destination, Write::$write),
+            );
+        }
+    )+};
 }
 
-#[test]
-fn zip_extract_reports_what_the_library_reports() {
-    assert_same_first_refusal(Format::Zip);
+/// The configurations that mean something in every format.
+macro_rules! shared_run_tests {
+    ($format:ident) => {
+        run_tests!($format;
+            strict_into_missing: Strict Missing Safe,
+            links_into_missing: Links Missing Safe,
+            quota_into_missing: Quota Missing Safe,
+            text_only_into_missing: TextOnly Missing Safe,
+            links_into_empty: Links Empty Safe,
+            links_into_occupied: Links Occupied Safe,
+            links_forced_into_occupied: Links Occupied Force,
+            quota_into_occupied: Quota Occupied Safe,
+        );
+    };
 }
 
-#[test]
-fn seven_zip_extract_reports_what_the_library_reports() {
-    assert_same_first_refusal(Format::SevenZip);
+mod tar_extract_reports_what_the_library_reports {
+    use super::*;
+
+    shared_run_tests!(Tar);
+}
+
+mod zip_extract_reports_what_the_library_reports {
+    use super::*;
+
+    shared_run_tests!(Zip);
+    // The consistency policy means nothing outside ZIP.
+    run_tests!(Zip;
+        lenient_into_missing: Lenient Missing Safe,
+        lenient_quota_into_missing: LenientQuota Missing Safe,
+    );
+}
+
+mod seven_zip_extract_reports_what_the_library_reports {
+    use super::*;
+
+    shared_run_tests!(SevenZip);
 }
 
 /// Where a ratio refusal meets a quota, the extension filter or a repeated
@@ -694,11 +651,7 @@ fn a_listing_ratio_refusal_does_not_change_the_first_refusal() {
     let dir = TempDir::new().unwrap();
     let archive = dir.path().join(Format::Zip.file_name());
     for (hazards, policy, kind) in cases {
-        let entries: Vec<Entry> = hazards
-            .iter()
-            .flat_map(|hazard| hazard.entries().iter().copied())
-            .collect();
-        Format::Zip.write(&archive, &entries);
+        Format::Zip.write(&archive, &entries_of(hazards));
 
         let run = run(policy, Destination::Missing, Write::Safe);
         let (library, cli) = verdicts(&archive, &dir.path().join("out"), run);

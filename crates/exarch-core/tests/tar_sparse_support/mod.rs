@@ -4,45 +4,27 @@
 
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
-pub const BLOCK: usize = 512;
-pub const HEADER_SLOTS: usize = 4;
-pub const CHAIN_SLOTS: usize = 21;
+#[path = "../../src/testkit/mod.rs"]
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
+mod testkit;
 
-const SPARSE_AT: usize = 386;
-const ISEXTENDED_AT: usize = 482;
-const REALSIZE_AT: usize = 483;
-const CHECKSUM: std::ops::Range<usize> = 148..156;
-const CHAIN_ISEXTENDED_AT: usize = CHAIN_SLOTS * 24;
+use testkit::raw_tar::Magic;
+use testkit::raw_tar::RawHeader;
+use testkit::raw_tar::TypeFlag;
+use testkit::raw_tar::extension_block;
 
-pub type Slot = [u8; 24];
-pub type Number = [u8; 12];
+pub use testkit::raw_tar::BLOCK;
+pub use testkit::raw_tar::CHAIN_SLOTS;
+pub use testkit::raw_tar::HEADER_SLOTS;
+pub use testkit::raw_tar::Number;
+pub use testkit::raw_tar::Slot;
+pub use testkit::raw_tar::number;
+pub use testkit::raw_tar::slot as slot_of;
 
 pub const EMPTY_SLOT: Slot = [0; 24];
 
-/// `value` as a 12-byte numeric field: octal when it fits, base-256
-/// otherwise.
-pub fn number(value: u64) -> Number {
-    let digits = format!("{value:o}");
-    let mut field = [0u8; 12];
-    if digits.len() <= 11 {
-        let padded = format!("{digits:0>11}");
-        field[..11].copy_from_slice(padded.as_bytes());
-    } else {
-        field[4..].copy_from_slice(&value.to_be_bytes());
-        field[0] = 0x80;
-    }
-    field
-}
-
 pub fn slot(offset: u64, length: u64) -> Slot {
     slot_of(number(offset), number(length))
-}
-
-pub fn slot_of(offset: Number, length: Number) -> Slot {
-    let mut slot = [0u8; 24];
-    slot[..12].copy_from_slice(&offset);
-    slot[12..].copy_from_slice(&length);
-    slot
 }
 
 /// One extension block of the map.
@@ -106,31 +88,22 @@ impl Sparse {
 
     /// The member's bytes: header, extension blocks, padded data.
     pub fn bytes(&self) -> Vec<u8> {
-        let mut header = vec![0u8; BLOCK];
-        header[..self.name.len()].copy_from_slice(self.name.as_bytes());
-        header[100..108].copy_from_slice(b"0000644\0");
-        header[108..116].copy_from_slice(b"0000000\0");
-        header[116..124].copy_from_slice(b"0000000\0");
-        header[124..136].copy_from_slice(&number(self.archived));
-        header[136..148].copy_from_slice(&number(0));
-        header[156] = b'S';
-        header[257..265].copy_from_slice(b"ustar  \0");
-        for (index, slot) in self.header_slots.iter().enumerate() {
-            let at = SPARSE_AT + index * 24;
-            header[at..at + 24].copy_from_slice(slot);
-        }
-        header[ISEXTENDED_AT] = self.extended;
-        header[REALSIZE_AT..REALSIZE_AT + 12].copy_from_slice(&self.realsize);
-        refresh_checksum(&mut header);
-
-        let mut bytes = header;
+        let header = RawHeader::new(self.name.as_bytes(), TypeFlag::GnuSparse)
+            .magic(Magic::Gnu)
+            .size(self.archived)
+            .extended(self.extended)
+            .real_size_field(self.realsize);
+        let mut bytes = self
+            .header_slots
+            .iter()
+            .enumerate()
+            .fold(header, |header, (index, slot)| {
+                header.sparse_slot(index, *slot)
+            })
+            .finish()
+            .to_vec();
         for block in &self.chain {
-            let mut raw = vec![0u8; BLOCK];
-            for (index, slot) in block.slots.iter().enumerate() {
-                raw[index * 24..index * 24 + 24].copy_from_slice(slot);
-            }
-            raw[CHAIN_ISEXTENDED_AT] = block.extended;
-            bytes.extend(raw);
+            bytes.extend_from_slice(&extension_block(&block.slots, block.extended));
         }
         bytes.extend_from_slice(&self.data);
         bytes.resize(bytes.len().next_multiple_of(BLOCK), 0);
@@ -156,12 +129,6 @@ impl Sparse {
         self.realsize = field;
         self
     }
-}
-
-fn refresh_checksum(header: &mut [u8]) {
-    header[CHECKSUM].fill(b' ');
-    let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
-    header[CHECKSUM].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
 }
 
 /// A regular member, header plus padded data.

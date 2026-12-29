@@ -16,6 +16,8 @@
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
 use crate::sink_support::testkit::pax::record as pax_record;
+use crate::sink_support::testkit::raw_tar::Magic;
+use crate::sink_support::testkit::raw_tar::RawHeader;
 use exarch_core::ArchiveError;
 use exarch_core::ExtractionOptions;
 use exarch_core::NoopProgress;
@@ -36,31 +38,13 @@ const BLOCK: usize = 512;
 /// long-name processing is silently skipped and these tests would pass
 /// without exercising the real code path.
 fn header(name: &[u8], size: u64, typeflag: u8, linkname: &[u8], gnu_magic: bool) -> Vec<u8> {
-    let mut h = vec![0u8; BLOCK];
-    let name_len = name.len().min(100);
-    h[..name_len].copy_from_slice(&name[..name_len]);
-    h[100..108].copy_from_slice(b"0000644\0");
-    h[108..116].copy_from_slice(b"0000000\0");
-    h[116..124].copy_from_slice(b"0000000\0");
-    let sz = format!("{size:011o}\0");
-    h[124..136].copy_from_slice(sz.as_bytes());
-    h[136..148].copy_from_slice(b"00000000000\0");
-    h[156] = typeflag;
-    let link_len = linkname.len().min(100);
-    h[157..157 + link_len].copy_from_slice(&linkname[..link_len]);
-    if gnu_magic {
-        h[257..263].copy_from_slice(b"ustar ");
-        h[263..265].copy_from_slice(b" \0");
-    } else {
-        h[257..263].copy_from_slice(b"ustar\0");
-        h[263..265].copy_from_slice(b"00");
-    }
-    // The checksum field itself is treated as 8 ASCII spaces during the sum.
-    h[148..156].copy_from_slice(b"        ");
-    let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
-    let cksum = format!("{sum:06o}\0 ");
-    h[148..156].copy_from_slice(cksum.as_bytes());
-    h
+    let magic = if gnu_magic { Magic::Gnu } else { Magic::Ustar };
+    RawHeader::new(name, typeflag.into())
+        .magic(magic)
+        .size(size)
+        .link_name(linkname)
+        .finish()
+        .to_vec()
 }
 
 /// Pads `data` to a 512-byte boundary and appends it to `out`.

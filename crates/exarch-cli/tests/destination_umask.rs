@@ -166,14 +166,12 @@ fn a_flat_archive_extracts_into_a_missing_destination() {
 
                     assert!(output.status.success(), "{context}: {output:?}");
                     let out_dir = work.path().join(out);
-                    // A published stage takes the mode of a new directory
-                    // under the umask; a TAR into a fresh destination is
-                    // staged without `--atomic`.
-                    let staged = how == Staging::Atomic || (format == "tar" && out == "out");
+                    // Published stages included: a TAR into a fresh
+                    // destination is staged without `--atomic`.
                     let created = Path::new(out)
                         .ancestors()
                         .filter(|p| !p.as_os_str().is_empty());
-                    for component in created.skip(usize::from(staged)) {
+                    for component in created {
                         let mode = mode_of(&work.path().join(component));
                         assert_eq!(mode & 0o300, 0o300, "{context}: {component:?} {mode:o}");
                     }

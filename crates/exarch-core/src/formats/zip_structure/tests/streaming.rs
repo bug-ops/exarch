@@ -192,7 +192,7 @@ fn descriptor_compressed_size_that_is_an_end_signature_is_a_stray_end_record() {
 #[test]
 fn stored_signed_descriptor_of_16_bytes_with_a_zip64_extra_overruns() {
     let first = RawEntry::stored("a.txt", b"stored a\n")
-        .with_descriptor(true, false)
+        .with_descriptor(Signature::Present, Sizes::Zip32)
         .with_local_extra_field(1, &[0; 16]);
     let (built, end) = first_then_stored(first);
     assert_eq!(findings_of(&built), [overrun(0, end)]);
@@ -203,7 +203,7 @@ fn exact_local_compressed_size_through_a_zip64_extra_does_not_overrun() {
     // bsdtar skips the local size and lists all three entries.
     let data = b"stored a\n";
     let first = RawEntry::stored("a.txt", data)
-        .with_descriptor(true, false)
+        .with_descriptor(Signature::Present, Sizes::Zip32)
         .with_local_extra_field(1, &(data.len() as u64).to_le_bytes())
         .with_local_sizes(u32::MAX, 0);
     let (built, _) = first_then_stored(first);
@@ -214,7 +214,7 @@ fn exact_local_compressed_size_through_a_zip64_extra_does_not_overrun() {
 fn local_compressed_size_spanning_the_next_entry_overruns_with_duplicate_names() {
     let shadowed = RawEntry::stored("a.txt", b"other");
     let survivor = RawEntry::stored("a.txt", b"stored a\n")
-        .with_descriptor(true, false)
+        .with_descriptor(Signature::Present, Sizes::Zip32)
         .with_local_sizes(4096, 0);
     let end = data_end(&survivor, data_end(&shadowed, 0));
     let built = RawZip::new(vec![shadowed, survivor, RawEntry::stored("c.txt", b"c")]).build();
@@ -223,7 +223,8 @@ fn local_compressed_size_spanning_the_next_entry_overruns_with_duplicate_names()
 
 #[test]
 fn stored_descriptor_with_the_width_its_zip64_extra_implies_does_not_overrun() {
-    let first = RawEntry::stored("a.txt", b"stored a\n").with_descriptor(true, true);
+    let first =
+        RawEntry::stored("a.txt", b"stored a\n").with_descriptor(Signature::Present, Sizes::Zip64);
     let (built, _) = first_then_stored(first);
     assert!(findings_of(&built).is_empty());
 }
@@ -249,7 +250,8 @@ fn descriptor_sizes_that_a_longer_layout_reads_from_the_next_header_overrun() {
 
 #[test]
 fn stored_entry_with_an_unsigned_descriptor_is_unbounded() {
-    let first = RawEntry::stored("a.txt", b"stored a\n").with_descriptor(false, false);
+    let first =
+        RawEntry::stored("a.txt", b"stored a\n").with_descriptor(Signature::Absent, Sizes::Zip32);
     let (built, end) = first_then_stored(first);
     assert_eq!(findings_of(&built), [overrun(0, end)]);
 }
@@ -257,13 +259,14 @@ fn stored_entry_with_an_unsigned_descriptor_is_unbounded() {
 #[test]
 fn escaped_local_sizes_resolve_through_the_zip64_extra() {
     let escaped = RawEntry::stored("a.txt", b"stored a\n")
-        .with_descriptor(true, false)
+        .with_descriptor(Signature::Present, Sizes::Zip32)
         .with_local_extra_field(1, &[0; 16])
         .with_local_sizes(u32::MAX, u32::MAX);
     let (built, end) = first_then_stored(escaped);
     assert!(findings_of(&built).contains(&overrun(0, end)));
 
-    let plain = RawEntry::stored("a.txt", b"stored a\n").with_descriptor(true, false);
+    let plain =
+        RawEntry::stored("a.txt", b"stored a\n").with_descriptor(Signature::Present, Sizes::Zip32);
     let (built, _) = first_then_stored(plain);
     assert!(findings_of(&built).is_empty());
 }
@@ -273,7 +276,7 @@ fn local_compressed_size_does_not_bound_a_stored_descriptor_entry() {
     let data = b"stored a\n";
     let len = u32::try_from(data.len()).unwrap();
     let first = RawEntry::stored("a.txt", data)
-        .with_descriptor(false, false)
+        .with_descriptor(Signature::Absent, Sizes::Zip32)
         .with_local_sizes(len, len);
     let (built, end) = first_then_stored(first);
     assert!(findings_of(&built).contains(&overrun(0, end)));
@@ -286,7 +289,7 @@ fn symlink_marked_by_a_local_extra_does_not_bound_a_stored_descriptor_entry() {
     let mut link_extra = vec![4u8];
     link_extra.extend_from_slice(&(0o120_777u32 << 16).to_le_bytes());
     let first = RawEntry::stored("a.txt", data)
-        .with_descriptor(false, false)
+        .with_descriptor(Signature::Absent, Sizes::Zip32)
         .with_local_sizes(len, len)
         .with_local_extra_field(0x6C78, &link_extra);
     let (built, end) = first_then_stored(first);
@@ -297,7 +300,7 @@ fn symlink_marked_by_a_local_extra_does_not_bound_a_stored_descriptor_entry() {
 fn deflated_entry_with_a_local_compressed_size_past_the_next_header_overruns() {
     let first = RawEntry::deflated("a.txt", b"hello hello hello")
         .unwrap()
-        .with_descriptor(true, false)
+        .with_descriptor(Signature::Present, Sizes::Zip32)
         .with_local_sizes(4096, 0);
     let (built, end) = first_then_stored(first);
     assert!(findings_of(&built).contains(&overrun(0, end)));
@@ -305,7 +308,8 @@ fn deflated_entry_with_a_local_compressed_size_past_the_next_header_overruns() {
 
 #[test]
 fn descriptor_overrun_is_fatal_under_enforce_and_reported_by_verify() {
-    let first = RawEntry::stored("a.txt", b"stored a\n").with_descriptor(false, false);
+    let first =
+        RawEntry::stored("a.txt", b"stored a\n").with_descriptor(Signature::Absent, Sizes::Zip32);
     let bytes = first_then_stored(first).0.bytes;
     assert_matches!(
         open_bytes(bytes.clone(), &config(ZipConsistencyPolicy::Enforce)).list(),
@@ -331,7 +335,8 @@ fn descriptor_overrun_is_fatal_under_enforce_and_reported_by_verify() {
 #[test]
 fn descriptor_overrun_is_found_with_duplicate_names_too() {
     let shadowed = RawEntry::stored("a.txt", b"stored a\n");
-    let survivor = RawEntry::stored("a.txt", b"stored b\n").with_descriptor(false, false);
+    let survivor =
+        RawEntry::stored("a.txt", b"stored b\n").with_descriptor(Signature::Absent, Sizes::Zip32);
     let end = data_end(&survivor, data_end(&shadowed, 0));
     let built = RawZip::new(vec![shadowed, survivor, RawEntry::stored("c.txt", b"c")]).build();
     assert!(findings_of(&built).contains(&overrun(0, end)));
@@ -340,16 +345,16 @@ fn descriptor_overrun_is_found_with_duplicate_names_too() {
 #[test]
 fn hidden_header_behind_every_descriptor_width_is_probed_with_duplicate_names() {
     let unmapped_bytes = unmapped_local();
-    for (signature, zip64, width) in [
-        (true, false, 16usize),
-        (false, false, 12),
-        (true, true, 24),
-        (false, true, 20),
+    for (signature, sizes, width) in [
+        (Signature::Present, Sizes::Zip32, 16usize),
+        (Signature::Absent, Sizes::Zip32, 12),
+        (Signature::Present, Sizes::Zip64, 24),
+        (Signature::Absent, Sizes::Zip64, 20),
     ] {
         let shadowed = RawEntry::stored("a.txt", b"other");
         let mut survivor = RawEntry::deflated("a.txt", b"hello")
             .unwrap()
-            .with_descriptor(signature, zip64);
+            .with_descriptor(signature, sizes);
         survivor.padding_after = unmapped_bytes.len();
         let end = data_end(&survivor, data_end(&shadowed, 0));
         let mut built = RawZip::new(vec![shadowed, survivor]).build();
@@ -357,7 +362,7 @@ fn hidden_header_behind_every_descriptor_width_is_probed_with_duplicate_names() 
             .copy_from_slice(&unmapped_bytes);
         assert!(
             findings_of(&built).contains(&hidden_at(end + width)),
-            "{signature} {zip64}"
+            "{signature:?} {sizes:?}"
         );
     }
 }

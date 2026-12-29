@@ -1,13 +1,17 @@
-"""Tests for the release scripts against stand-ins for `gh` and `readelf`."""
+"""Tests for the release scripts against stand-ins for `gh`, `readelf` and built files."""
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
+import zlib
 from pathlib import Path
 
 SCRIPTS = Path(__file__).parent
@@ -120,6 +124,55 @@ class GlibcFloorTest(unittest.TestCase):
 
     def test_file_without_requirements_fails(self) -> None:
         self.assertEqual(self.check(), 1)
+
+
+def elf_with_dependency_list(section: bytes, packages: list[str]) -> bytes:
+    """A 64-bit ELF file that holds nothing but the named section."""
+    payload = zlib.compress(json.dumps({"packages": [{"name": name} for name in packages]}).encode())
+    names = b"\0" + section + b"\0.shstrtab\0"
+    header = bytearray(64)
+    header[:6] = b"\x7fELF\x02\x01"
+    body = payload + names
+    struct.pack_into("<Q", header, 0x28, len(header) + len(body))
+    struct.pack_into("<HHH", header, 0x3A, 64, 3, 2)
+    table = bytearray(3 * 64)
+    struct.pack_into("<I20xQQ", table, 64, 1, len(header), len(payload))
+    struct.pack_into("<I20xQQ", table, 128, len(section) + 2, len(header) + len(payload), len(names))
+    return bytes(header) + body + bytes(table)
+
+
+class DependencyListTest(unittest.TestCase):
+    def check(self, name: str, data: bytes) -> int:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / name
+            path.write_bytes(data)
+            command = [sys.executable, str(SCRIPTS / "check-dependency-list.py"), str(path)]
+            return subprocess.run(command, capture_output=True, check=False).returncode
+
+    def wheel(self, **members: bytes) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as wheel:
+            for name, data in members.items():
+                wheel.writestr(f"exarch/{name}.so", data)
+        return buffer.getvalue()
+
+    def test_binary_and_wheel_with_the_list_pass(self) -> None:
+        elf = elf_with_dependency_list(b".dep-v0", ["exarch-core", "tar"])
+        self.assertEqual(self.check("exarch", elf), 0)
+        self.assertEqual(self.check("exarch.whl", self.wheel(exarch=elf)), 0)
+
+    def test_missing_or_foreign_list_fails(self) -> None:
+        without = elf_with_dependency_list(b".comment", ["exarch-core"])
+        foreign = elf_with_dependency_list(b".dep-v0", ["serde"])
+        for data in (without, foreign, b"\x7fELF\x02\x01", b"not a binary"):
+            with self.subTest(data=data[:8]):
+                self.assertEqual(self.check("exarch", data), 1)
+
+    def test_one_module_without_the_list_fails_the_wheel(self) -> None:
+        good = elf_with_dependency_list(b".dep-v0", ["exarch-core"])
+        bad = elf_with_dependency_list(b".comment", ["exarch-core"])
+        self.assertEqual(self.check("exarch.whl", self.wheel(good=good, bad=bad)), 1)
+        self.assertEqual(self.check("exarch.whl", self.wheel()), 1)
 
 
 if __name__ == "__main__":

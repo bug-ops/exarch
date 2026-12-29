@@ -81,6 +81,7 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::JsonFormatter;
     use crate::output::ManifestView;
     use crate::output::OutputFormatter;
     use crate::output::Verbosity;
@@ -89,37 +90,22 @@ mod tests {
     use exarch_core::CreationReport;
     use exarch_core::ExtractionReport;
     use exarch_core::VerificationReport;
-    use std::cell::Cell;
     use std::path::Path;
     use std::path::PathBuf;
 
-    struct SpyFormatter {
-        called: Cell<bool>,
-        quiet: bool,
+    /// Records the creation results `execute` hands over and nothing else.
+    #[derive(Default)]
+    struct RecordingFormatter {
+        created: Vec<(PathBuf, usize)>,
     }
 
-    impl SpyFormatter {
-        fn new(quiet: bool) -> Self {
-            Self {
-                called: Cell::new(false),
-                quiet,
-            }
-        }
-
-        fn was_called(&self) -> bool {
-            self.called.get()
-        }
-    }
-
-    impl OutputFormatter for SpyFormatter {
+    impl OutputFormatter for RecordingFormatter {
         fn format_extraction_result(&mut self, _: &ExtractionReport) -> Result<()> {
             Ok(())
         }
 
-        fn format_creation_result(&mut self, _: &Path, _: &CreationReport) -> Result<()> {
-            if !self.quiet {
-                self.called.set(true);
-            }
+        fn format_creation_result(&mut self, path: &Path, report: &CreationReport) -> Result<()> {
+            self.created.push((path.to_path_buf(), report.files_added));
             Ok(())
         }
 
@@ -143,52 +129,13 @@ mod tests {
         fn format_sandbox(&mut self, _status: &crate::sandbox::SandboxStatus) {}
     }
 
-    /// `JsonFormatter` always calls `format_creation_result` regardless of
-    /// quiet.
-    struct AlwaysCallSpyFormatter {
-        called: Cell<bool>,
-    }
-
-    impl AlwaysCallSpyFormatter {
-        fn new() -> Self {
-            Self {
-                called: Cell::new(false),
-            }
-        }
-
-        fn was_called(&self) -> bool {
-            self.called.get()
-        }
-    }
-
-    impl OutputFormatter for AlwaysCallSpyFormatter {
-        fn format_extraction_result(&mut self, _: &ExtractionReport) -> Result<()> {
-            Ok(())
-        }
-
-        fn format_creation_result(&mut self, _: &Path, _: &CreationReport) -> Result<()> {
-            self.called.set(true);
-            Ok(())
-        }
-
-        fn format_manifest(
-            &mut self,
-            _: &ArchiveManifest,
-            _: ManifestView,
-            _: &crate::output::Dispositions,
-        ) -> Result<()> {
-            Ok(())
-        }
-
-        fn format_verification_report(&mut self, _: &VerificationReport) -> Result<()> {
-            Ok(())
-        }
-
-        fn format_error(&mut self, _: Operation, _: &anyhow::Error) {}
-
-        fn format_verification_failed(&mut self) {}
-
-        fn format_sandbox(&mut self, _status: &crate::sandbox::SandboxStatus) {}
+    /// A directory with one source file, and the arguments that archive it.
+    fn one_file_job() -> (tempfile::TempDir, CreateArgs) {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("hello.txt");
+        std::fs::write(&src, b"hello").unwrap();
+        let args = make_args(tmp.path().join("out.tar.gz"), src);
+        (tmp, args)
     }
 
     fn make_args(output: PathBuf, source: PathBuf) -> CreateArgs {
@@ -209,79 +156,45 @@ mod tests {
 
     #[test]
     fn zero_max_file_size_is_refused_as_invalid_configuration() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("hello.txt");
-        std::fs::write(&src, b"hello").unwrap();
-        let out = tmp.path().join("out.tar.gz");
-
-        let mut args = make_args(out.clone(), src);
+        let (_tmp, mut args) = one_file_job();
         args.max_file_size = Some(0);
-        let mut formatter = SpyFormatter::new(false);
+        let mut formatter = RecordingFormatter::default();
 
         let err = execute(&args, &mut formatter, OutputMode::Human(Verbosity::Quiet))
             .unwrap_err()
-            .contextualize(Operation::Create, &out);
+            .contextualize(Operation::Create, &args.output);
 
         assert!(
             format!("{err:#}").contains("max_file_size must not be zero"),
             "unexpected error: {err:#}"
         );
-        assert!(!out.exists(), "no archive may be created");
-        assert!(!formatter.was_called());
+        assert!(!args.output.exists(), "no archive may be created");
+        assert!(formatter.created.is_empty());
     }
 
-    // Regression test for issue #357: JSON formatter must emit output even when
-    // quiet=true.
+    // Regression for #357: the quiet rule belongs to the formatter, so
+    // `execute` must not apply it itself.
     #[test]
-    fn json_formatter_emits_when_quiet() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("hello.txt");
-        std::fs::write(&src, b"hello").unwrap();
-        let out = tmp.path().join("out.tar.gz");
+    fn execute_hands_over_the_result_at_every_verbosity() {
+        for verbosity in [Verbosity::Quiet, Verbosity::Normal, Verbosity::Verbose] {
+            let (_tmp, args) = one_file_job();
+            let mut formatter = RecordingFormatter::default();
 
-        let args = make_args(out, src);
-        let mut formatter = AlwaysCallSpyFormatter::new();
+            execute(&args, &mut formatter, OutputMode::Human(verbosity)).unwrap();
 
-        execute(&args, &mut formatter, OutputMode::Human(Verbosity::Quiet)).unwrap();
-
-        assert!(
-            formatter.was_called(),
-            "format_creation_result must be called even when quiet=true (JSON mode)"
-        );
+            assert_eq!(formatter.created, [(args.output, 1)], "{verbosity:?}");
+        }
     }
 
     #[test]
-    fn json_formatter_emits_when_not_quiet() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("hello.txt");
-        std::fs::write(&src, b"hello").unwrap();
-        let out = tmp.path().join("out.tar.gz");
+    fn json_formatter_reports_the_created_archive() {
+        let (_tmp, args) = one_file_job();
+        let mut formatter = JsonFormatter::with_writer(Vec::new());
 
-        let args = make_args(out, src);
-        let mut formatter = AlwaysCallSpyFormatter::new();
+        execute(&args, &mut formatter, OutputMode::Json).unwrap();
 
-        execute(&args, &mut formatter, OutputMode::Human(Verbosity::Normal)).unwrap();
-
-        assert!(formatter.was_called());
-    }
-
-    // Human formatter with quiet=true must suppress output — SpyFormatter
-    // mirrors HumanFormatter behavior.
-    #[test]
-    fn human_formatter_suppresses_when_quiet() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("hello.txt");
-        std::fs::write(&src, b"hello").unwrap();
-        let out = tmp.path().join("out.tar.gz");
-
-        let args = make_args(out, src);
-        let mut formatter = SpyFormatter::new(true);
-
-        execute(&args, &mut formatter, OutputMode::Human(Verbosity::Quiet)).unwrap();
-
-        assert!(
-            !formatter.was_called(),
-            "human formatter must not produce output when quiet=true"
-        );
+        let json: serde_json::Value = serde_json::from_slice(formatter.writer()).unwrap();
+        assert_eq!(json["status"], "success", "{json}");
+        assert_eq!(json["data"]["files_added"], 1, "{json}");
     }
 }

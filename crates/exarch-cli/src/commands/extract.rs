@@ -48,6 +48,7 @@ use exarch_core::ListRequest;
 use exarch_core::ListedArchive;
 use exarch_core::ListedExtractOptions;
 use exarch_core::MarkPropagation;
+use exarch_core::OccupiedBy;
 use exarch_core::OccupiedPath;
 use exarch_core::OccupiedPaths;
 use exarch_core::Password;
@@ -60,6 +61,7 @@ use exarch_core::StagingReservation;
 use exarch_core::StoredTargets;
 use exarch_core::Violation;
 use exarch_core::detect_format;
+use exarch_core::non_zero_usize;
 use std::env;
 use std::path::Path;
 use std::path::PathBuf;
@@ -139,13 +141,31 @@ fn banned_components(tokens: &[ListToken]) -> Result<Option<Vec<PathComponentNam
     }
 }
 
+/// The configuration the flags of `extract` describe on top of `base`.
+///
+/// # Errors
+///
+/// `InvalidConfiguration` naming the setting of the flag core refuses.
+fn extract_config(
+    args: &ExtractArgs,
+    base: SecurityConfig,
+) -> Result<SecurityConfig, ArchiveError> {
+    let base = match args.max_path_depth {
+        Some(depth) => {
+            base.with_max_path_depth(non_zero_usize(ConfigSetting::MaxPathDepth, depth)?)
+        }
+        None => base,
+    };
+    args.parallel.apply(security_config(&args.policy, base)?)
+}
+
 /// Lists the archive before extraction: for conflict detection and the entry
 /// count that drives the progress bar. Neither needs link targets, and
 /// extraction reads them itself, so the listing leaves 7z targets undecoded.
 ///
-/// Header-known 7z link targets (empty or oversized) are still checked here,
-/// as `list` does whatever the link policy, so such a target fails with its own
-/// error before extraction can say that symlinks are not allowed.
+/// A run in place also has the listing judge `output_dir`, so a path already
+/// occupied there is reported when extraction would meet it before what failed
+/// the listing. A staged run writes into an empty directory.
 ///
 /// Every failure keeps the category message and hint extraction would give the
 /// same error, since that is the error the user has to act on. The pass polls
@@ -153,21 +173,47 @@ fn banned_components(tokens: &[ListToken]) -> Result<Option<Vec<PathComponentNam
 /// the whole listing.
 fn list_for_extract(
     archive: &Path,
+    output_dir: &Path,
     config: &SecurityConfig,
     reuse: DecodeReuse,
     password: Option<Arc<Password>>,
     mode: WriteMode,
     watcher: &mut dyn ProgressCallback,
 ) -> Result<ListedArchive> {
-    let options = ListOptions::default()
-        .with_stored_targets(StoredTargets::Skip)
-        .with_existing_files(mode.effective_existing_files());
-    let request = ListRequest::new(config)
-        .with_options(options)
-        .with_progress(watcher)
-        .with_password(password);
-    request.for_extraction(archive, reuse).map_err(|err| {
-        convert_error_with_advice(Operation::Extract, err, archive, &mode.write_advice())
+    let list =
+        |existing_files, password: Option<Arc<Password>>, watcher: &mut dyn ProgressCallback| {
+            let options = ListOptions::default()
+                .with_stored_targets(StoredTargets::Skip)
+                .with_existing_files(existing_files);
+            let request = ListRequest::new(config)
+                .with_options(options)
+                .with_progress(watcher)
+                .with_password(password);
+            if mode.stages() {
+                request.for_extraction(archive, reuse)
+            } else {
+                request.for_extraction_into(archive, output_dir, reuse)
+            }
+        };
+    let existing_files = mode.effective_existing_files();
+    list(existing_files, password.clone(), &mut *watcher).map_err(|err| {
+        let advised = match (mode, &err) {
+            (
+                WriteMode::Safe,
+                ArchiveError::DestinationOccupied {
+                    by: OccupiedBy::Existing,
+                    ..
+                },
+            ) => {
+                advice_after_relisting(list(ExistingFiles::Overwrite, password, watcher).map(drop))
+            }
+            _ => Ok(mode.write_advice()),
+        };
+        let (err, advice) = match advised {
+            Ok(advice) => (err, advice),
+            Err(stopped) => (stopped, mode.write_advice()),
+        };
+        convert_error_with_advice(Operation::Extract, err, archive, &advice)
     })
 }
 
@@ -310,6 +356,30 @@ impl WriteMode {
             &advice,
         ))
     }
+}
+
+/// The advice for a listing without `--force` that met an existing path, from
+/// the same listing under `--force`: a refusal for an occupant there names what
+/// is not replaced, and any other outcome means the listing got past them.
+///
+/// # Errors
+///
+/// The relisting's own error when a stop request cancelled it: the run was
+/// stopped, so that is what it reports.
+fn advice_after_relisting(
+    relisted: std::result::Result<(), ArchiveError>,
+) -> std::result::Result<ConflictAdvice, ArchiveError> {
+    Ok(match relisted {
+        Err(error) if error.is_cancelled() => return Err(error),
+        Err(
+            error @ (ArchiveError::DestinationOccupied { .. }
+            | ArchiveError::SecurityViolation {
+                kind: Violation::ReplacesSymlink { .. },
+                ..
+            }),
+        ) => advice_after_recheck(Err(error)),
+        _ => ConflictAdvice::UseForce,
+    })
 }
 
 /// The advice for a refused run without `--force`, from the re-check that asks
@@ -487,6 +557,7 @@ fn plan_extraction(
 
     let listed = list_for_extract(
         &args.archive,
+        output_dir,
         config,
         reuse,
         password,
@@ -560,7 +631,7 @@ pub fn execute(
         Some(components) => base.with_banned_path_components(components),
         None => base,
     };
-    let config = security_config(args, base)?;
+    let config = extract_config(args, base)?;
     let password = password::read(args.password.source().as_ref())?;
     let preflight = sandbox::preflight_extract(args.sandbox.mode, write_mode.sandbox_staging())
         .map_err(anyhow::Error::new)?;
@@ -619,6 +690,15 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_during_the_relisting_is_reported_not_advised() {
+        let stopped = advice_after_relisting(Err(ArchiveError::Cancelled));
+        assert!(
+            stopped.as_ref().is_err_and(ArchiveError::is_cancelled),
+            "{stopped:?}"
+        );
+    }
 
     #[test]
     fn a_failed_recheck_leaves_the_unreplaced_subset_unknown() {
@@ -810,11 +890,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_selection_is_checked_against_the_path_depth_flag() {
+        let config = |depth: &str| {
+            let args = parsed_args(&["--strip-components", "5", "--max-path-depth", depth]);
+            extract_config(&args, SecurityConfig::default())
+        };
+        assert!(
+            config("3").is_err(),
+            "strip above the depth limit is refused"
+        );
+        let within_depth = config("9");
+        assert!(within_depth.is_ok(), "{within_depth:?}");
+    }
+
     fn extract_args() -> ExtractArgs {
+        parsed_args(&[])
+    }
+
+    fn parsed_args(extra: &[&str]) -> ExtractArgs {
         use clap::Parser as _;
-        let crate::cli::Commands::Extract(args) =
-            crate::cli::Cli::parse_from(["exarch", "extract", "a.tar"]).command
-        else {
+        let words = ["exarch", "extract", "a.tar"]
+            .into_iter()
+            .chain(extra.iter().copied());
+        let crate::cli::Commands::Extract(args) = crate::cli::Cli::parse_from(words).command else {
             panic!("expected extract command");
         };
         args

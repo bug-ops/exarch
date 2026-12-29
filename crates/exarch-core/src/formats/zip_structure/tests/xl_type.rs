@@ -61,13 +61,17 @@ fn local_directory_type_against_a_regular_central_record_is_found() {
 
 #[test]
 fn local_symlink_type_with_a_data_descriptor_is_found() {
-    for (signature, zip64) in [(true, false), (false, false), (true, true)] {
+    for (signature, sizes) in [
+        (Signature::Present, Sizes::Zip32),
+        (Signature::Absent, Sizes::Zip32),
+        (Signature::Present, Sizes::Zip64),
+    ] {
         let first =
-            with_xl(RawEntry::stored("a.txt", b"../../x"), LINK).with_descriptor(signature, zip64);
+            with_xl(RawEntry::stored("a.txt", b"../../x"), LINK).with_descriptor(signature, sizes);
         let found = findings_of(&three_files(first));
         assert!(
             found.contains(&divergence(0, 0)),
-            "{signature} {zip64}: {found:?}"
+            "{signature:?} {sizes:?}: {found:?}"
         );
     }
 }

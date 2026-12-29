@@ -29,6 +29,7 @@ use super::decode::decode_archive_entries;
 use super::header::BlockIndex;
 use super::header::FileIndex;
 use super::header::SevenZHeader;
+use super::host::with_destination_pre_pass;
 use super::iter_sevenz_refusals;
 use super::links::BlockCipher;
 use super::links::LinkStorage;
@@ -60,6 +61,7 @@ use crate::formats::target::Admission;
 use crate::formats::target::ExtractTarget;
 use crate::formats::target::FileRequest;
 use crate::formats::target::Tally;
+use crate::listed::destination::InPlace;
 use crate::security::Uncompressed;
 use crate::security::admitted::EntrySize;
 use crate::security::validator::EntryPath;
@@ -201,7 +203,8 @@ pub(crate) trait SevenZTarget: ExtractTarget {
 /// The checks that need only the file table, in the order every destination
 /// applies them.
 ///
-/// `name_only` ends the pass at that file once its name passed.
+/// `name_only` is a symlink whose target the caller already refused: the pass
+/// ends there once the checks made before the target is read have passed.
 fn run_pre_pass(
     header: &SevenZHeader,
     entries: &[CachedEntry],
@@ -219,15 +222,15 @@ fn run_pre_pass(
             Gated::Skip(_) | Gated::Admit(EntryPath::Root(_)) => continue,
             Gated::Admit(EntryPath::Child(safe_path)) => safe_path,
         };
-        if name_only == Some(index) {
-            return Ok(());
-        }
         match kind {
             SevenZKind::Directory => pre.directory(&safe_path)?,
             SevenZKind::ReparsePoint => return Err(reparse_point_refusal(&entry.name)),
             SevenZKind::UnixSymlink => {
                 validate_entry_compression(&entry.compression, Uncompressed(entry.size), config)?;
                 require_symlinks_allowed(config)?;
+                if name_only == Some(index) {
+                    return Ok(());
+                }
                 pre.symlink(&safe_path, header.file(index))?;
                 pre.reserve_symlink(entry.size)?;
             }
@@ -253,8 +256,9 @@ fn run_pre_pass(
     Ok(())
 }
 
-/// The refusal extraction raises before it decodes anything, into a
-/// destination nothing occupies: admission, then the pre-pass in file order.
+/// The refusal extraction raises before it decodes anything: admission, then
+/// the pre-pass in file order, over the destination of an `in_place` run or
+/// else one nothing occupies.
 ///
 /// A listing that failed before an extraction reports it in place of its own
 /// error. `refused_link` is the link that listing refused for its target: when
@@ -265,6 +269,7 @@ pub(crate) fn first_sevenz_refusal(
     source_len: u64,
     config: &SecurityConfig,
     refused_link: Option<FileIndex>,
+    in_place: Option<InPlace<'_>>,
 ) -> Option<ArchiveError> {
     if let Some(refusal) = iter_sevenz_refusals(header, config).next() {
         return Some(refusal.into_error());
@@ -273,9 +278,12 @@ pub(crate) fn first_sevenz_refusal(
         .filter(|&index| !matches!(link_storage(header.file(index)), LinkStorage::Stream));
     cached_entries(header, source_len)
         .and_then(|entries| {
-            with_detached_pre_pass(config, &mut |pre| {
-                run_pre_pass(header, &entries, config, pre, name_only)
-            })
+            let run: &mut dyn FnMut(&mut dyn PrePass) -> Result<()> =
+                &mut |pre| run_pre_pass(header, &entries, config, pre, name_only);
+            match in_place {
+                Some(in_place) => with_destination_pre_pass(in_place, config, run),
+                None => with_detached_pre_pass(config, run),
+            }
         })
         .err()
 }

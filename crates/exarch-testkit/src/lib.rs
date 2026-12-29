@@ -6,6 +6,8 @@
 
 #[path = "../../exarch-core/src/testkit/pax.rs"]
 pub mod pax;
+#[path = "../../exarch-core/src/testkit/raw_tar.rs"]
+pub mod raw_tar;
 #[expect(
     clippy::must_use_candidate,
     clippy::return_self_not_must_use,

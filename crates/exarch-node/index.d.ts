@@ -1948,6 +1948,17 @@ export type ExistingFiles = 'skip' | 'overwrite' | 'refuse'
  * - Boundary validation runs before the core call; a rejection is a
  *   `SECURITY_VIOLATION`
  *
+ * ## Occupied destinations
+ *
+ * A conflict with what the destination already holds (an occupant that the
+ * existing-files policy lets the entry neither skip nor replace, as under
+ * `'refuse'`) can be reported only when extraction reaches that entry. Entries
+ * written before it stay on disk and the rejection carries `writes: 'kept'`.
+ * Unlike the `exarch` command line tool, the binding does not check the
+ * destination before the first write. For all-or-nothing extraction into a new
+ * or empty directory use `new ExtractionOptions().withStaging('atomic')`.
+ * `extractArchiveSync` and `extractArchiveWithProgress` behave the same way.
+ *
  * # Arguments
  *
  * * `archive_path` - Path to the archive file
@@ -2789,6 +2800,64 @@ export declare function listArchiveBytesWithProgressSync(data: Uint8Array, confi
  * ```
  */
 export declare function listArchiveSync(archivePath: string, config?: SecurityConfig | undefined | null, options?: ListOptions | undefined | null, destination?: string | undefined | null, password?: Uint8Array | undefined | null): ArchiveManifest
+
+/**
+ * List archive contents without extracting, reporting progress (async).
+ *
+ * Same as `listArchive`, with a progress callback and an `AbortSignal`.
+ *
+ * # Arguments
+ *
+ * * `archive_path` - Path to archive file
+ * * `config` - Optional `SecurityConfig` (uses secure defaults if omitted)
+ * * `options` - Optional `ListOptions`, as in `listArchive`
+ * * `args` - Optional object with the remaining arguments, all optional:
+ *   * `destination` - As in `listArchive`
+ *   * `progress` - Called once per entry with `(err, [path, total, current,
+ *     bytesWritten])`; `total` is `null` while the entry count is unknown and
+ *     `bytesWritten` is always `0`
+ *   * `password` - As in `listArchive`
+ *   * `signal` - `AbortSignal`. Aborting rejects with `ABORT_ERR` (an
+ *     `AbortError`, `cause` is `signal.reason`). The abort is noticed when the
+ *     job starts and before each entry, not inside one
+ *
+ * # Returns
+ *
+ * Promise resolving to `ArchiveManifest` with entry metadata
+ *
+ * # Errors
+ *
+ * Rejects with `ABORT_ERR` if `signal` fired and with the errors of
+ * `listArchive` otherwise. A callback that throws cancels the listing before
+ * the next entry and rejects with `PROGRESS_CALLBACK_ERROR` and the throw as
+ * `cause`; a core failure that came first keeps its `code`. A `signal` that
+ * is not an `AbortSignal` throws a `TypeError` synchronously.
+ *
+ * # Examples
+ *
+ * ```javascript
+ * const manifest = await listArchiveWithProgress('archive.zip', null, null, {
+ *   progress: (err, [path, total, current]) => console.log(current, path),
+ *   signal: AbortSignal.timeout(60_000),
+ * });
+ * ```
+ */
+export declare function listArchiveWithProgress(archivePath: string, config?: SecurityConfig | undefined | null, options?: ListOptions | undefined | null, args?: ListProgressCallArgs | undefined | null): Promise<ArchiveManifest>
+
+/** The trailing arguments of `listArchiveWithProgress`. */
+export interface ListProgressCallArgs {
+  /** Directory `extractArchive` would write to, as in `listArchive`. */
+  destination?: string
+  /**
+   * Called once per entry with `(err, [path, total, current,
+   * bytesWritten])`.
+   */
+  progress?: (err: Error | null, arg: ProgressArgs) => any
+  /** The password of an encrypted ZIP or 7z archive, as a `Uint8Array`. */
+  password?: Uint8Array
+  /** An `AbortSignal` that rejects the call with `ABORT_ERR`. */
+  signal?: AbortSignalLike
+}
 
 /** A directory in a listing. */
 export interface ManifestDirectoryEntry {
@@ -3709,6 +3778,52 @@ export declare function verifyArchiveBytesWithProgressSync(data: Uint8Array, con
  * ```
  */
 export declare function verifyArchiveSync(archivePath: string, config?: SecurityConfig | undefined | null, options?: VerificationOptions | undefined | null, password?: Uint8Array | undefined | null): VerificationReport
+
+/**
+ * Verify archive security, reporting progress (async).
+ *
+ * Same as `verifyArchive`, with a progress callback and an `AbortSignal`.
+ *
+ * # Arguments
+ *
+ * * `archive_path` - Path to archive file
+ * * `config` - Optional `SecurityConfig` (uses secure defaults if omitted)
+ * * `options` - Optional `VerificationOptions`, as in `verifyArchive`
+ * * `args` - Optional object with the remaining arguments, all optional:
+ *   * `progress` - As in `listArchiveWithProgress`
+ *   * `password` - As in `verifyArchive`
+ *   * `signal` - As in `listArchiveWithProgress`
+ *
+ * # Returns
+ *
+ * Promise resolving to `VerificationReport` with validation results
+ *
+ * # Errors
+ *
+ * As `listArchiveWithProgress`, with the errors of `verifyArchive`.
+ *
+ * # Examples
+ *
+ * ```javascript
+ * const report = await verifyArchiveWithProgress('archive.zip', null, null, {
+ *   progress: (err, [path, total, current]) => console.log(current, path),
+ * });
+ * ```
+ */
+export declare function verifyArchiveWithProgress(archivePath: string, config?: SecurityConfig | undefined | null, options?: VerificationOptions | undefined | null, args?: VerifyProgressCallArgs | undefined | null): Promise<VerificationReport>
+
+/** The trailing arguments of `verifyArchiveWithProgress`. */
+export interface VerifyProgressCallArgs {
+  /**
+   * Called once per entry with `(err, [path, total, current,
+   * bytesWritten])`.
+   */
+  progress?: (err: Error | null, arg: ProgressArgs) => any
+  /** The password of an encrypted ZIP or 7z archive, as a `Uint8Array`. */
+  password?: Uint8Array
+  /** An `AbortSignal` that rejects the call with `ABORT_ERR`. */
+  signal?: AbortSignalLike
+}
 
 /**
  * Value of the `subCode` property of a `ZIP_BOMB` error: what the refused

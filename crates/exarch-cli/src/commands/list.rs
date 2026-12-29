@@ -53,7 +53,7 @@ fn destination_volume(
 ///
 /// The core failure of the listing, or the CLI's own refusal of a flag value.
 pub fn execute(args: &ListArgs, formatter: &mut dyn OutputFormatter) -> CommandResult {
-    let config = security_config(args, SecurityConfig::default())?;
+    let config = security_config(&args.policy, SecurityConfig::default())?;
     let password = password::read(args.password.source().as_ref())?;
     sandbox::confine_read_only(args.sandbox.mode, &args.archive, formatter)
         .map_err(anyhow::Error::new)?;
@@ -64,7 +64,7 @@ pub fn execute(args: &ListArgs, formatter: &mut dyn OutputFormatter) -> CommandR
         &args.archive,
     )?;
 
-    let stored_targets = if args.read_link_targets || args.links.allow_symlinks {
+    let stored_targets = if args.read_link_targets || args.policy.links.allow_symlinks {
         StoredTargets::Read
     } else {
         StoredTargets::Skip

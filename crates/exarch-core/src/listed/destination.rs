@@ -11,12 +11,17 @@
 //! [`kept_occupant_refusal`](crate::formats::occupant::kept_occupant_refusal)
 //! gives it there. A file at a directory landing is the one occupant the write
 //! phase still reports as an untyped I/O error.
+//!
+//! [`DestinationProbe`] makes the same walk entry by entry, for a listing that
+//! failed before an in-place extraction.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
 use crate::ArchiveError;
 use crate::DestinationCheck;
+use crate::ExistingFiles;
 use crate::OccupiedBy;
 use crate::OccupiedPath;
 use crate::OccupiedPaths;
@@ -33,14 +38,26 @@ use crate::formats::pinned_dir::Leaf;
 use crate::formats::pinned_dir::LeafBuf;
 use crate::formats::pinned_dir::PinnedRoot;
 use crate::formats::pinned_dir::VettedDir;
+use crate::inspection::ArchiveEntry;
 use crate::inspection::ArchiveManifest;
 use crate::inspection::Landing;
 use crate::inspection::LandingKind;
+use crate::inspection::LandingPath;
 use crate::inspection::LinkTarget;
 use crate::inspection::ManifestEntryKind;
+use crate::inspection::landing::push_with_parents;
 use crate::security::fs_view::Occupant;
 use crate::security::fs_view::ParentBlocker;
+use crate::selection::LandingName;
 use crate::types::DestDir;
+
+/// The directory an in-place extraction writes into, and what it does with a
+/// path already occupied there.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InPlace<'a> {
+    pub(crate) dest: &'a Path,
+    pub(crate) existing_files: ExistingFiles,
+}
 
 /// What a landing finds at its path.
 enum Occupancy {
@@ -52,7 +69,7 @@ enum Occupancy {
 
 /// Opens `dest` for probing, or `None` when it does not exist: nothing can
 /// conflict with an archive that has no destination yet.
-fn open_destination(dest: &Path) -> Result<Option<PinnedRoot>> {
+pub(crate) fn open_destination(dest: &Path) -> Result<Option<PinnedRoot>> {
     match DestDir::new(dest) {
         Ok(dest_dir) => PinnedRoot::open(dest_dir).map(Some),
         Err(ArchiveError::DestinationNotAccessible { error, .. })
@@ -379,7 +396,11 @@ pub(super) fn check(
     for parent in implied {
         visit.landing(&parent, parent.path().as_path(), false)?;
     }
-    let mut conflicts = visit.conflicts;
+    occupied(dest, visit.conflicts)
+}
+
+/// Fails with every conflict found in `dest`, in path-component order.
+fn occupied(dest: &Path, mut conflicts: Vec<OccupiedPath>) -> Result<()> {
     conflicts.sort_by(|a, b| a.path.cmp(&b.path));
     conflicts.dedup_by(|a, b| a.path == b.path);
     OccupiedPaths::from_vec(conflicts).map_or(Ok(()), |conflicts| {
@@ -389,6 +410,138 @@ pub(super) fn check(
             by: crate::OccupiedBy::Existing,
         })
     })
+}
+
+/// Whether the archive alone still says where the entries after one land.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaterLandings {
+    Known,
+    /// The destination keeps something where the entry's link would be.
+    Unknown,
+}
+
+/// What an in-place extraction under `policy` finds at the destination, asked
+/// entry by entry in extraction order, so the first refusal is its own.
+pub(crate) struct DestinationProbe<'r> {
+    visit: Visit<'r>,
+    existing_files: ExistingFiles,
+    seen: HashSet<PathBuf>,
+    /// Entry landings already judged: what is there now the run made or
+    /// merged into, so a later entry there is the archive's own repeat.
+    judged: HashSet<PathBuf>,
+}
+
+impl<'r> DestinationProbe<'r> {
+    /// A probe under `existing_files` of the destination open as `root`.
+    pub(crate) fn new(
+        root: &'r PinnedRoot,
+        config: &'r SecurityConfig,
+        existing_files: ExistingFiles,
+    ) -> Self {
+        let check = match existing_files {
+            ExistingFiles::Refuse => DestinationCheck::Vacant,
+            ExistingFiles::Skip | ExistingFiles::Overwrite => DestinationCheck::Replaceable,
+        };
+        Self {
+            visit: Visit {
+                walker: DirWalker::new(config),
+                root,
+                parents: ParentCache::new(),
+                check,
+                conflicts: Vec::new(),
+            },
+            existing_files,
+            seen: HashSet::new(),
+            judged: HashSet::new(),
+        }
+    }
+
+    /// Whether something may be at `rel`, its last name not followed.
+    pub(crate) fn holds(&self, rel: &Path) -> bool {
+        let path = self.visit.root.dest().as_path().join(rel);
+        !matches!(
+            path.symlink_metadata(),
+            Err(error) if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            )
+        )
+    }
+
+    /// The first symlink of the destination among the parents of `rel`.
+    fn symlinked_parent(&self, rel: &Path) -> Option<PathBuf> {
+        let mut parent = PathBuf::new();
+        for component in rel.parent()?.components() {
+            parent.push(component);
+            let path = self.visit.root.dest().as_path().join(&parent);
+            if path.symlink_metadata().ok()?.is_symlink() {
+                return Some(parent);
+            }
+        }
+        None
+    }
+
+    /// Fails where extraction refuses an entry it does not write, which would
+    /// have gone to `landing`: a parent nothing can be written through.
+    pub(crate) fn unwritten(&self, landing: &LandingName<'_>) -> Result<()> {
+        self.visit.walker.vet_unwritten(self.visit.root, landing)
+    }
+
+    /// Fails with the refusal the destination gives `entry`, which lands at
+    /// `landing`, or one of the parents it creates there.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`check`].
+    pub(crate) fn entry(
+        &mut self,
+        landing: LandingPath,
+        entry: &ArchiveEntry,
+    ) -> Result<LaterLandings> {
+        if landing.as_path().is_empty() {
+            return Ok(LaterLandings::Known);
+        }
+        let rel = landing.as_path().to_path_buf();
+        let by_symlink = matches!(entry.kind, ManifestEntryKind::Symlink { .. });
+        // The write phase makes no link below a symlink, even one it follows
+        // for files.
+        if by_symlink && let Some(parent) = self.symlinked_parent(&rel) {
+            return Err(ParentBlocker::Symlink.error(&rel, &parent, OccupiedBy::Existing));
+        }
+        let later = if by_symlink
+            && self.existing_files == ExistingFiles::Skip
+            && self
+                .visit
+                .root
+                .dest()
+                .as_path()
+                .join(&rel)
+                .symlink_metadata()
+                .is_ok()
+        {
+            LaterLandings::Unknown
+        } else {
+            LaterLandings::Known
+        };
+        let mut landings = Vec::new();
+        push_with_parents(&mut landings, &mut self.seen, landing, entry);
+        for landing in &landings {
+            // `Skip` leaves whatever holds the path of a file or link.
+            let kept = self.existing_files == ExistingFiles::Skip
+                && matches!(landing.kind(), LandingKind::Entry(entry)
+                    if !matches!(entry.kind, ManifestEntryKind::Directory));
+            let repeat = !kept
+                && matches!(landing.kind(), LandingKind::Entry(_))
+                && !self.judged.insert(landing.path().as_path().to_path_buf());
+            if !kept && !repeat {
+                self.visit.landing(landing, &rel, by_symlink)?;
+                // Canonical, as extraction names its destination.
+                let dest = self.visit.root.dest().as_path();
+                occupied(dest, std::mem::take(&mut self.visit.conflicts))?;
+            }
+        }
+        Ok(later)
+    }
 }
 
 /// Whether an I/O failure only says that the path is absent or sits below a
@@ -482,6 +635,19 @@ mod tests {
             dest.path(),
             DestinationCheck::Replaceable,
         )
+    }
+
+    #[test]
+    fn a_lookup_that_fails_for_another_reason_counts_as_held() {
+        let dest = tempfile::tempdir().unwrap();
+        std::fs::write(dest.path().join("f"), b"x").unwrap();
+        let config = SecurityConfig::default();
+        let root = open_destination(dest.path()).unwrap().unwrap();
+        let probe = DestinationProbe::new(&root, &config, ExistingFiles::Refuse);
+
+        assert!(!probe.holds(Path::new("missing")));
+        assert!(!probe.holds(Path::new("f/x")));
+        assert!(probe.holds(Path::new(&"n".repeat(300))));
     }
 
     #[test]

@@ -752,6 +752,36 @@ fn zip_directory_entry_carrying_data_is_checked() {
 }
 
 #[test]
+fn zip_directory_data_is_charged_to_no_size_limit() {
+    let mut writer = zip::write::ZipWriter::new(Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    writer.start_file("folder/", options).unwrap();
+    writer.write_all(GOOD).unwrap();
+    writer.start_file("a", options).unwrap();
+    writer.write_all(b"x").unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let dir = TempDir::new().unwrap();
+    let path = write(&dir, "a.zip", &bytes);
+    let limit = std::num::NonZeroU64::new(GOOD.len() as u64 - 1).unwrap();
+    let config = SecurityConfig::default()
+        .with_zip_consistency(exarch_core::ZipConsistencyPolicy::Ignore)
+        .with_max_file_size(limit)
+        .with_max_total_size(limit);
+
+    let report = VerifyRequest::new(&config)
+        .with_options(default_integrity())
+        .verify(&path)
+        .unwrap();
+
+    assert_eq!(
+        report.integrity_status(),
+        IntegrityStatus::Pass,
+        "{report:?}"
+    );
+}
+
+#[test]
 fn zip_over_ratio_entry_is_not_decoded() {
     let dir = TempDir::new().unwrap();
     let zeros = vec![0u8; 1024 * 1024];

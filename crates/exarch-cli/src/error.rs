@@ -13,6 +13,7 @@ use crate::cli::TarSparseArg;
 use crate::cli::ZipConsistencyArg;
 use crate::cli::default_banned_components_text;
 use crate::cli::solid_ratio_text;
+use crate::cli::value_name;
 use crate::operation::ATOMIC_FORCE_REFUSED;
 use crate::operation::Flag;
 use crate::operation::Operation;
@@ -910,7 +911,7 @@ fn relaxation_hint(op: Operation, relaxable_by: Option<PolicySetting>) -> String
                 "Pass {} {} to keep the first copy of a repeated path, only for archives from a \
                  trusted producer.",
                 Flag::RepeatedPaths.long(),
-                RepeatedPathsArg::KeepFirst.value_name()
+                value_name(&RepeatedPathsArg::KeepFirst)
             )
         }),
         Some(_) => {
@@ -1122,7 +1123,7 @@ fn zip_inconsistency_message(op: Operation, message: Message, archive: &Path) ->
         format!(
             " Use {} {} only for archives from a trusted producer.",
             Flag::ZipConsistency.long(),
-            ZipConsistencyArg::Ignore.value_name()
+            value_name(&ZipConsistencyArg::Ignore)
         )
     });
     message
@@ -1167,7 +1168,7 @@ fn tar_ambiguity_hint(op: Operation, ambiguity: &TarAmbiguity) -> String {
                      zeros and count against the size limits); a map that tools \
                      read differently stays refused.",
                     Flag::TarSparse.long(),
-                    TarSparseArg::Expand.value_name()
+                    value_name(&TarSparseArg::Expand)
                 )
             });
             return format!(
@@ -1202,7 +1203,7 @@ fn tar_ambiguity_hint(op: Operation, ambiguity: &TarAmbiguity) -> String {
         format!(
             "Unlike ZIP with {} {}, no option relaxes this refusal",
             Flag::ZipConsistency.long(),
-            ZipConsistencyArg::Ignore.value_name()
+            value_name(&ZipConsistencyArg::Ignore)
         )
     } else {
         "No option relaxes this refusal".to_owned()
@@ -1269,6 +1270,12 @@ fn refusal_hint(kind: &Violation) -> Option<String> {
             "Select the link's target as well ({}), strip fewer components, or leave the link \
              out ({}); no flag relaxes this check.",
             Flag::Include.long(),
+            Flag::Exclude.long(),
+        )),
+        Violation::HardlinkTargetExtensionSkipped { .. } => Some(format!(
+            "Add the target's extension to {}, or leave the link out ({}); no flag relaxes this \
+             check.",
+            Flag::AllowedExtensions.long(),
             Flag::Exclude.long(),
         )),
         Violation::LinkUnderFlatten { .. } => Some(format!(

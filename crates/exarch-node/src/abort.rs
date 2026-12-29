@@ -215,6 +215,24 @@ impl AbortHandle {
         .await
     }
 
+    /// Lets an abort the worker observed win over `result`, whatever error the
+    /// stopped work caused downstream.
+    pub fn settle<T>(
+        &self,
+        result: std::result::Result<T, Failure>,
+    ) -> std::result::Result<T, Failure> {
+        // The reason is handed out once: keep an abort failure already taken.
+        let already_aborted = matches!(
+            &result,
+            Err(Failure::Callback(failure))
+                if matches!(**failure, ProgressCallbackError::Aborted { .. })
+        );
+        if self.is_observed() && !already_aborted {
+            return Err(self.failure());
+        }
+        result
+    }
+
     /// The failure that rejects the operation, carrying the signal's reason the
     /// first time it is taken.
     #[must_use]

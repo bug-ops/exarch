@@ -1,12 +1,10 @@
 //! Command implementations.
 
-use crate::cli::PolicyFlags;
+use crate::cli::PolicyArgs;
 use crate::error::convert_error;
 use crate::operation::Operation;
 use exarch_core::ArchiveError;
-use exarch_core::ConfigSetting;
 use exarch_core::SecurityConfig;
-use exarch_core::non_zero_usize;
 use std::path::Path;
 
 pub mod completion;
@@ -67,31 +65,24 @@ impl CommandError {
 /// What a command returns.
 pub type CommandResult = Result<Outcome, CommandError>;
 
-/// The configuration `flags` describe on top of `base`: limits, link policy,
-/// ZIP and sparse TAR policy, decode lookahead and the path-depth limit, then
-/// the selection, which core checks against that depth.
+/// The configuration `policy` describes on top of `base`.
+///
+/// The selection is applied last because core checks it against the path-depth
+/// limit, so a command that declares `--max-path-depth` sets it on `base`.
 ///
 /// # Errors
 ///
 /// `InvalidConfiguration` naming the setting of the flag core refuses.
 pub fn security_config(
-    flags: &impl PolicyFlags,
+    policy: &PolicyArgs,
     base: SecurityConfig,
 ) -> Result<SecurityConfig, ArchiveError> {
-    let mut config = flags.limits().apply(base)?;
-    if let Some(links) = flags.links() {
-        config = links.apply(config);
-    }
-    config = flags.zip().apply(config);
-    config = flags.tar_sparse().apply(config);
-    config = flags.repeated().apply(config);
-    if let Some(parallel) = flags.parallel() {
-        config = parallel.apply(config)?;
-    }
-    if let Some(depth) = flags.max_path_depth() {
-        config = config.with_max_path_depth(non_zero_usize(ConfigSetting::MaxPathDepth, depth)?);
-    }
-    flags.selection().apply(config)
+    let mut config = policy.limits.apply(base)?;
+    config = policy.links.apply(config);
+    config = policy.zip.apply(config);
+    config = policy.tar_sparse.apply(config);
+    config = policy.repeated.apply(config);
+    policy.selection.apply(config)
 }
 
 #[cfg(test)]
@@ -112,27 +103,10 @@ mod tests {
     }
 
     #[test]
-    fn the_selection_is_checked_against_the_path_depth_flag() {
-        let over_depth = security_config(
-            &extract_flags(&["--strip-components", "5", "--max-path-depth", "3"]),
-            SecurityConfig::default(),
-        );
-        assert!(
-            over_depth.is_err(),
-            "strip above the depth limit is refused"
-        );
-        let within_depth = security_config(
-            &extract_flags(&["--strip-components", "5", "--max-path-depth", "9"]),
-            SecurityConfig::default(),
-        );
-        assert!(within_depth.is_ok(), "{within_depth:?}");
-    }
-
-    #[test]
     fn tar_sparse_flag_maps_to_the_core_policy() {
         use exarch_core::TarSparsePolicy;
         let policy = |extra: &[&str]| {
-            security_config(&extract_flags(extra), SecurityConfig::default())
+            security_config(&extract_flags(extra).policy, SecurityConfig::default())
                 .unwrap()
                 .tar_sparse
         };
@@ -145,7 +119,7 @@ mod tests {
     fn repeated_paths_flag_maps_to_the_core_policy() {
         use exarch_core::RepeatedPaths;
         let config = |extra: &[&str]| {
-            security_config(&extract_flags(extra), SecurityConfig::default())
+            security_config(&extract_flags(extra).policy, SecurityConfig::default())
                 .unwrap()
                 .repeated_paths
         };

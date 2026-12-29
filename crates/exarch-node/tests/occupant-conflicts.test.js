@@ -36,6 +36,26 @@ describe('typed occupant refusal', () => {
     return assert.fail('extraction unexpectedly succeeded');
   }
 
+  it('entries before an occupied path stay written unless staging is atomic', () => {
+    const entries = [
+      { name: 'y', data: Buffer.from('n') },
+      { name: 'x', data: Buffer.from('n') },
+    ];
+    fs.writeFileSync(path.join(out, 'x'), 'old');
+    // The setters mutate their object, so each run builds its own options.
+    const refuse = () => new ExtractionOptions().withExistingFiles('refuse');
+
+    const atomic = extractFailure(entries, null, refuse().withStaging('atomic'));
+    assert.strictEqual(atomic.code, 'OUTPUT_EXISTS');
+    assert.deepStrictEqual(fs.readdirSync(out), ['x']);
+
+    const inPlace = extractFailure(entries, null, refuse());
+    assert.strictEqual(inPlace.code, 'OUTPUT_EXISTS');
+    assert.strictEqual(inPlace.writes, 'kept');
+    assert.deepStrictEqual(fs.readdirSync(out).sort(), ['x', 'y']);
+    assert.strictEqual(fs.readFileSync(path.join(out, 'x'), 'utf8'), 'old');
+  });
+
   it('a file over a directory names a directory occupant', () => {
     fs.mkdirSync(path.join(out, 'd'));
     const options = new ExtractionOptions().withExistingFiles('overwrite');

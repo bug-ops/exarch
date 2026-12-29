@@ -73,6 +73,11 @@ impl fmt::Display for DecodeFailure {
                 declared,
                 actual: Some(actual),
             } => write!(f, "truncated: read {actual} of {declared} bytes"),
+            // The source declared no size, as the tail of a stream does not.
+            Self::Truncated {
+                declared: 0,
+                actual: None,
+            } => f.write_str("truncated: the compressed stream ends early"),
             Self::Truncated {
                 declared,
                 actual: None,
@@ -248,6 +253,22 @@ pub(crate) enum TrailerFault {
 }
 
 impl TrailerFault {
+    /// The report text of a tail that failed to decode as corrupt data; `None`
+    /// for a failure that says nothing about the stream itself.
+    fn corruption_detail(failure: &DecodeFailure) -> Option<String> {
+        let cause = match failure {
+            DecodeFailure::Truncated { .. } => "the compressed stream is truncated".to_owned(),
+            DecodeFailure::Checksum | DecodeFailure::Malformed(_) => failure.to_string(),
+            DecodeFailure::DeclaredSizeOverrun { .. }
+            | DecodeFailure::ResourceLimit(_)
+            | DecodeFailure::NotDecodable(_)
+            | DecodeFailure::Io(_) => return None,
+        };
+        Some(format!(
+            "compressed stream trailer after the TAR end-of-archive marker: {cause}"
+        ))
+    }
+
     /// The refusal as an error; an over-cap tail is relaxable through
     /// `max_tar_metadata_bytes` and names the effective cap.
     pub(crate) fn into_error(self) -> ArchiveError {
@@ -323,7 +344,7 @@ impl TarTrailer {
         if self == Self::Probe {
             return Ok(());
         }
-        let mut buffer = Box::new(CopyBuffer::new());
+        let mut buffer = CopyBuffer::new();
         self.drain(reader, TrailerCap::of(config), &mut buffer)
             .map(drop)
             .map_err(TrailerFault::into_error)
@@ -355,7 +376,7 @@ pub(crate) struct IntegrityPass<'c> {
     config: &'c SecurityConfig,
     quota: QuotaTracker,
     budget_remaining: u64,
-    buffer: Box<CopyBuffer>,
+    buffer: CopyBuffer,
     slots: Vec<EntrySlot>,
     archive_issues: Vec<VerificationIssue>,
     gaps: IntegrityGaps,
@@ -367,7 +388,7 @@ impl<'c> IntegrityPass<'c> {
             config,
             quota: QuotaTracker::new(),
             budget_remaining: budget.get(),
-            buffer: Box::new(CopyBuffer::new()),
+            buffer: CopyBuffer::new(),
             slots: Vec::new(),
             archive_issues: Vec::new(),
             gaps: IntegrityGaps::default(),
@@ -383,6 +404,17 @@ impl<'c> IntegrityPass<'c> {
     /// Returns the slot index, which equals the entry's manifest index.
     pub(crate) fn begin_entry(&mut self, size: u64, compression: &EntryCompression) -> Slot {
         let quota_ok = self.quota.reserve(size, self.config).is_ok();
+        self.open_slot(quota_ok, size, compression)
+    }
+
+    /// [`begin_entry`](Self::begin_entry) for a directory, which extraction
+    /// counts and charges no bytes, whatever data it carries.
+    pub(crate) fn begin_directory(&mut self, size: u64, compression: &EntryCompression) -> Slot {
+        let quota_ok = self.quota.reserve_count(self.config).is_ok();
+        self.open_slot(quota_ok, size, compression)
+    }
+
+    fn open_slot(&mut self, quota_ok: bool, size: u64, compression: &EntryCompression) -> Slot {
         let ratio_ok =
             validate_entry_compression(compression, Uncompressed(size), self.config).is_ok();
         let slot = Slot(self.slots.len());
@@ -515,7 +547,9 @@ impl<'c> IntegrityPass<'c> {
             DecodeFailure::Io(e) => return Err(ArchiveError::Io(e)),
             DecodeFailure::Checksum
             | DecodeFailure::Malformed(_)
-            | DecodeFailure::Truncated { .. } => (corrupt_issue(&failure, entry_path), None),
+            | DecodeFailure::Truncated { .. } => {
+                (corrupt_issue(failure.to_string(), entry_path), None)
+            }
             DecodeFailure::DeclaredSizeOverrun { declared } => (
                 VerificationIssue::from_error(&declared_size_exceeded(declared), entry_path),
                 Some(UnverifiedReason::SizeCeiling),
@@ -565,7 +599,10 @@ impl<'c> IntegrityPass<'c> {
             Ok(0) => self.count_unverified(UnverifiedReason::NoEndMarker, 1),
             Ok(_) => {}
             Err(fault @ TrailerFault::OverCap(_)) => return Err(fault.into_error()),
-            Err(TrailerFault::Failed(failure)) => self.record_failure(None, failure)?,
+            Err(TrailerFault::Failed(failure)) => match TrailerFault::corruption_detail(&failure) {
+                Some(detail) => self.archive_issues.push(corrupt_issue(detail, None)),
+                None => self.record_failure(None, failure)?,
+            },
         }
         Ok(())
     }
@@ -598,15 +635,10 @@ fn probe_one_byte<R: Read>(reader: &mut R) -> std::result::Result<u64, DecodeFai
     }
 }
 
-fn corrupt_issue(
-    failure: &DecodeFailure,
-    entry_path: Option<std::path::PathBuf>,
-) -> VerificationIssue {
+fn corrupt_issue(detail: String, entry_path: Option<std::path::PathBuf>) -> VerificationIssue {
     VerificationIssue::new(
         IssueSeverity::High,
-        Finding::Heuristic(Heuristic::CorruptData {
-            detail: failure.to_string(),
-        }),
+        Finding::Heuristic(Heuristic::CorruptData { detail }),
     )
     .with_entry_path(entry_path)
 }
@@ -814,6 +846,18 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_counts_toward_the_file_count_limit() {
+        let config = SecurityConfig::default().with_max_file_count(crate::non_zero!(1));
+        let mut pass = IntegrityPass::new(&config, DecompressionBudget::DEFAULT);
+
+        let directory = pass.begin_directory(8, &EntryCompression::Unknown);
+        let file = pass.begin_entry(1, &EntryCompression::Unknown);
+
+        assert!(pass.is_admitted(directory));
+        assert!(!pass.is_admitted(file));
+    }
+
+    #[test]
     fn test_finish_without_unverified_items_adds_no_issue() {
         let config = SecurityConfig::default();
         let pass = IntegrityPass::new(&config, DecompressionBudget::DEFAULT);
@@ -970,7 +1014,7 @@ mod tests {
     fn test_trailer_drain_with_a_maximal_cap_does_not_overflow() {
         let config =
             SecurityConfig::default().with_max_tar_metadata_bytes(crate::non_zero!(u64::MAX - 1));
-        let mut buffer = Box::new(CopyBuffer::new());
+        let mut buffer = CopyBuffer::new();
 
         let drained = TarTrailer::DrainToDecoderEof.drain(
             &mut io::Cursor::new(vec![0u8; 8]),

@@ -10,7 +10,7 @@ tags:
   - security
   - rust
 created: 2026-11-04
-updated: 2026-12-23
+updated: 2026-12-29
 status: implemented
 related:
   - "[[constitution]]"
@@ -183,7 +183,7 @@ THEN it fails with InvalidConfiguration (setting exclude_pattern), exit 1, and n
 | FR-012 | `Replace` SHALL NOT preserve owner, ACLs or extended attributes of the replaced file; the doc comment SHALL say so | must |
 | FR-013 | `CreateNew` SHALL publish with `persist_noclobber`; a file that appeared between staging and publishing SHALL yield `OutputExists` with the file untouched | must |
 | FR-014 | WHEN `persist_noclobber` fails for a reason other than "already exists" (the hard-link primitive is missing on FAT and exFAT), THE SYSTEM SHALL reserve the name with `File::create_new` and rename the staged file over the reservation; a failed rename SHALL remove the reservation only after its identity (device and inode on Unix) is confirmed, and otherwise SHALL leave it and name it in the error | must |
-| FR-015 | The walker SHALL exclude the staged file and the target from the archive by path, before the hidden-file filter and without counting them as skips (a staged `.exarch-*` file is hidden, and must not appear as a `Hidden` skip): the entry's file name is compared first, then its canonical parent; file identity SHALL NOT be used because it is not stable on Windows. The name comparison is case-sensitive | must |
+| FR-015 | The walker SHALL exclude the staged file and the target from the archive by path, before the hidden-file filter and without counting them as skips (a staged `.exarch-*` file is hidden, and must not appear as a `Hidden` skip): the entry's file name is compared first, then its canonical parent; the name comparison is case-sensitive. An existing target SHALL also be excluded under another spelling its filesystem treats as the same name: an entry in the same canonical parent whose name folds to the target's under `PathModel::Host.name_key` and whose identity equals the existing target's (a hard link of the old output under a different name is still archived); identity alone decides nothing; where the host does not fold names (Linux, also on a case-insensitive mount) or gives no identity (Windows), only the exact name matches (known gap, #1618) (#1560) | must |
 | FR-016 | `create_archive(path, sources, config)` SHALL mean `OutputFile::replace(path)` with `FromExtension` | must |
 | FR-017 | `CreateRequest::write(ArchiveWriter, sources)` and `CreateRequest::to_bytes(CreatableFormat, sources)` SHALL be unaffected by staging; `CreationReport::bytes_compressed` for `create` SHALL be the size of the published file | must |
 | FR-018 | WHEN `create` writes a ZIP, THE SYSTEM SHALL read the staged file back to compute the extraction-ratio warning (`CreationWarning::ZipRatioOverDefaultLimit` / `ZipRatioCheckFailed`) before the rename | should |
@@ -211,7 +211,7 @@ THEN it fails with InvalidConfiguration (setting exclude_pattern), exit 1, and n
 | FR-040 | THE CLI `create` SHALL map `--force` to `OutputFile::replace` and its absence to `OutputFile::create_new`; it SHALL NOT call `exists()` or `remove_file`; `OutputExists` SHALL carry a hint naming `--force`; a directory, FIFO or device output SHALL be an `InvalidConfiguration` for `output_path` with and without `--force` | must |
 | FR-041 | THE CLI `create -x` SHALL parse patterns with `EntryPattern::try_from` after clap; a refused shape SHALL exit 1 with the JSON envelope (`setting: exclude_pattern`) and write no archive; the `-x` help text SHALL name the shapes | must |
 | FR-042 | Python `create_archive` and `create_archive_with_progress` SHALL take `format: str | None` and `overwrite: bool = True`; `overwrite=False` maps to `create_new` and raises `OutputExistsError` (a `FileExistsError`); a refused exclude pattern SHALL raise `InvalidConfigurationError` with `setting == "exclude_pattern"`; a progress callback that raises SHALL cancel the creation (nothing is committed, a previous archive stays); both take `durability: str = "synced"` (`"synced"` or `"unsynced"`, parsed with `ClosedEnum::parse_for`) | must |
-| FR-043 | Node `createArchive*` SHALL replace an existing output atomically (`OutputFile::replace`); it takes an optional trailing `CreateOptions { format?: CreatableFormat, overwrite?: boolean, durability?: Durability }` (`CreatableFormat` is a napi string enum without `'SevenZ'`, `Durability` is `'Synced' | 'Unsynced'`; a value outside either enum is refused by napi-rs with its own `InvalidArg` text, not `INVALID_CONFIGURATION`, the one intended divergence from the other bindings) (default replace; `overwrite: false` maps to `create_new`, `format` to `OutputFile::with_format`, `'SevenZ'` is refused); `addExcludePattern` SHALL throw `INVALID_CONFIGURATION` with `setting: 'exclude_pattern'` for a refused shape | must |
+| FR-043 | Node `createArchive*` SHALL replace an existing output atomically (`OutputFile::replace`); it takes an optional trailing `CreateOptions { format?: CreatableFormat, overwrite?: boolean, durability?: Durability }` (`CreatableFormat` is a napi string enum without `'SevenZ'`, `Durability` is `'synced' \| 'unsynced'` (#1561); a value outside either enum is refused by napi-rs with its own `InvalidArg` text, not `INVALID_CONFIGURATION`, the one intended divergence from the other bindings) (default replace; `overwrite: false` maps to `create_new`, `format` to `OutputFile::with_format`, `'SevenZ'` is refused); `addExcludePattern` SHALL throw `INVALID_CONFIGURATION` with `setting: 'exclude_pattern'` for a refused shape | must |
 | FR-044 | A creation stopped through `ProgressCallback::is_cancelled` SHALL return `ArchiveError::Cancelled` (no longer the `Io(Interrupted)` sentinel, so a real `Interrupted` failure is never masked); creation polls per entry, once after the loop and before publishing ([[004-progress-tracking/spec]] FR-056, FR-057; #990) | must |
 | FR-045 | `collect_entries` SHALL refuse two entries that produce the same archive name, before any write, as `InvalidConfiguration { SourcePaths, EntryNameCollision { name, first, second } }`, for TAR and ZIP alike; two same-named directories collide as well; a directory source contributes its contents only, so `create out proj other` collides on equal file names; the comparison is case-sensitive, so `A.txt` and `a.txt` still pass on a case-insensitive extraction target (#970) | must |
 | FR-046 | A leftover output reservation SHALL be `ArchiveError::OutputReservationLeft { path, error }` (error code `IoError`, `path` redacted in binding release builds); `Durability::Synced` that cannot sync the parent directory SHALL push `CreationWarning::DirectoryNotSynced { io_kind }` into the report (`CreateRequest::create`), and `Durability` documents that Windows and WASI do not flush the directory and raise no warning (#976) | must |
@@ -256,7 +256,7 @@ THEN it fails with InvalidConfiguration (setting exclude_pattern), exit 1, and n
 | `CreateNew` and a file appears after staging | `OutputExists`; the raced file is untouched; temporary file deleted |
 | Target path has no parent component or a missing parent | `InvalidConfiguration { OutputPath, NoParent }` or an I/O error from resolving the parent |
 | Output sits inside a source directory | Target and staged file skipped by path (FR-015) |
-| Output spelled in another case than its on-disk name on a case-insensitive filesystem | Not recognized by the name comparison; the old archive can be archived into the new one |
+| Output spelled in another case than its on-disk name on a case-insensitive filesystem | Excluded on macOS (FR-015, #1560); on Windows and on a case-insensitive mount under Linux the old archive can be archived into the new one (#1618) |
 | FAT or exFAT output with `CreateNew` | Reserve-then-rename fallback (FR-014); a crash between the two steps leaves an empty file at the target |
 | `Replace` over a symlink to a regular file | The link itself is replaced; the mode comes from the file it pointed to |
 | `Replace` of a read-only file | The new archive carries the read-only mode (set after the write); the rename still succeeds when the directory is writable |
@@ -296,7 +296,7 @@ THEN it fails with InvalidConfiguration (setting exclude_pattern), exit 1, and n
 ### Always (without asking)
 - Decide target refusals in `StagedOutput::begin` before reading sources
 - Keep `StagedOutput` crate-private; route creation through `CreateRequest::create`
-- Compare excluded names by path, never by file identity
+- Compare excluded names by path; file identity only confirms a case-folded match of the existing target (FR-015)
 - Open every source relative to its verified parent and verify its `FileIdentity` against the walk before reading (FR-048, FR-049)
 - Copy exactly the size the opened handle reported (FR-051)
 
@@ -315,7 +315,6 @@ THEN it fails with InvalidConfiguration (setting exclude_pattern), exit 1, and n
 
 ## 9. Open Questions
 
-- [NEEDS CLARIFICATION: Should `ExcludedOutput` add a platform identity check (device and inode on Unix) as a second test for case-insensitive filesystems?]
 - [NEEDS CLARIFICATION: Should Python `overwrite: bool` become a `Literal["replace", "create_new"]` to match `OutputPolicy`?]
 - [NEEDS CLARIFICATION: Should `Skip.io_kind` get a stable string table in Python (Node has `IoKind`)?]
 

@@ -355,11 +355,13 @@ impl<O: Write, E: Write> HumanFormatter<O, E> {
         }
 
         emit_blank(&mut self.out)?;
+        let entries = manifest.total_entries();
         emit_line(
             &mut self.out,
             format_args!(
-                "Total: {} files, {}",
-                Self::format_number(manifest.total_entries()),
+                "Total: {} {}, {}",
+                Self::format_number(entries),
+                if entries == 1 { "entry" } else { "entries" },
                 humanize_bytes(manifest.total_size())
             ),
         )
@@ -456,6 +458,15 @@ impl<O: Write, E: Write> OutputFormatter for HumanFormatter<O, E> {
                     Self::format_number(report.directories_added)
                 ),
             )?;
+            if f.verbosity == Verbosity::Verbose {
+                emit_line(
+                    &mut f.out,
+                    format_args!(
+                        "  Symlinks:         {}",
+                        Self::format_number(report.symlinks_added)
+                    ),
+                )?;
+            }
             emit_line(
                 &mut f.out,
                 format_args!(
@@ -784,6 +795,17 @@ mod tests {
         assert!(text.contains("Files added:      2"));
         assert!(text.contains("Directories:      1"));
         assert!(text.contains("Total size:       1.0 KiB"));
+        assert!(!text.contains("Symlinks:"));
+    }
+
+    #[test]
+    fn format_creation_result_verbose_counts_symlinks() {
+        let mut f = formatter(Verbosity::Verbose, false);
+        let mut report = sample_creation_report();
+        report.symlinks_added = 3;
+        f.format_creation_result(Path::new("out.tar.gz"), &report)
+            .unwrap();
+        assert!(out_text(&f).contains("Symlinks:         3"));
     }
 
     #[test]
@@ -885,9 +907,15 @@ mod tests {
         );
         link.mode = Some(exarch_core::RawMode::new(0o777));
 
+        let directory = ArchiveEntry::new(
+            std::path::PathBuf::from("dir"),
+            ManifestEntryKind::Directory,
+        );
+
         let mut manifest = ArchiveManifest::new(ArchiveType::TarGz);
         manifest.add_entry(file).unwrap();
         manifest.add_entry(link).unwrap();
+        manifest.add_entry(directory).unwrap();
         manifest
     }
 
@@ -929,7 +957,27 @@ mod tests {
         .unwrap();
         let text = out_text(&f);
         assert!(text.contains("1.0 KiB"));
-        assert!(text.contains("Total: 2 files, 1.0 KiB"));
+        assert!(text.contains("Total: 3 entries, 1.0 KiB"), "{text}");
+    }
+
+    #[test]
+    fn format_manifest_long_counts_one_entry_in_the_singular() {
+        let mut manifest = ArchiveManifest::new(exarch_core::ArchiveType::Tar);
+        manifest
+            .add_entry(exarch_core::ArchiveEntry::new(
+                std::path::PathBuf::from("dir"),
+                exarch_core::ManifestEntryKind::Directory,
+            ))
+            .unwrap();
+        let mut f = formatter(Verbosity::Normal, false);
+        f.format_manifest(
+            &manifest,
+            ManifestView::Long(SizeUnits::Human),
+            &Dispositions::none(),
+        )
+        .unwrap();
+        let text = out_text(&f);
+        assert!(text.contains("Total: 1 entry, "), "{text}");
     }
 
     #[test]

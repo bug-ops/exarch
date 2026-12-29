@@ -90,6 +90,16 @@ const _: () = assert!(
 /// * `InvalidArchiveError` - Archive is corrupted
 /// * `IOError` - I/O operation failed
 ///
+/// # Occupied destinations
+///
+/// A conflict with what the destination already holds (an occupant that the
+/// existing-files policy lets the entry neither skip nor replace, as under
+/// `"refuse"`) can be reported only when extraction reaches that entry. Entries
+/// written before it stay on disk and the error carries `writes = "kept"`.
+/// Unlike the `exarch` command line tool, this function does not check the
+/// destination before the first write. For all-or-nothing extraction into a new
+/// or empty directory use `ExtractionOptions().with_staging("atomic")`.
+///
 /// # Security Considerations
 ///
 /// ## GIL Release and TOCTOU
@@ -393,6 +403,63 @@ fn list_archive(
     destination: Option<&Bound<'_, PyAny>>,
     password: Option<&Bound<'_, PyByteArray>>,
 ) -> PyResult<PyArchiveManifest> {
+    list_archive_with_progress(
+        py,
+        archive_path,
+        config,
+        options,
+        destination,
+        None,
+        password,
+    )
+}
+
+/// List archive contents without extracting, with a progress callback.
+///
+/// Same as `list_archive`, plus `progress`, called once per entry with `(path:
+/// str, total: int | None, current: int, bytes_written: int)`. `total` is
+/// `None` when the entry count is not known up front (TAR streams), and
+/// `bytes_written` is always 0.
+///
+/// # Arguments
+///
+/// * `archive_path`, `config`, `options`, `destination`, `password` - As in
+///   `list_archive`
+/// * `progress` - Optional progress callback function
+///
+/// # Returns
+///
+/// `ArchiveManifest` with entry metadata
+///
+/// # Raises
+///
+/// * The exceptions of `list_archive`
+/// * Whatever `progress` itself raises: it cancels the listing at the next
+///   entry, and its exception is raised with a `progress_callback_error = True`
+///   marker. If listing failed for its own reason first, the core error is
+///   raised with the callback's exception as `__cause__`.
+///
+/// # Examples
+///
+/// ```python
+/// from exarch import list_archive_with_progress
+///
+/// def progress(path, total, current, bytes_written):
+///     print(f"{current}/{total}: {path}")
+///
+/// manifest = list_archive_with_progress("archive.zip", progress=progress)
+/// ```
+#[pyfunction]
+#[pyo3(signature = (archive_path, config=None, options=None, destination=None, progress=None, password=None))]
+fn list_archive_with_progress(
+    py: Python<'_>,
+    archive_path: &Bound<'_, PyAny>,
+    config: Option<PyRef<'_, PySecurityConfig>>,
+    options: Option<PyRef<'_, PyListOptions>>,
+    destination: Option<&Bound<'_, PyAny>>,
+    progress: Option<Py<PyAny>>,
+    password: Option<&Bound<'_, PyByteArray>>,
+) -> PyResult<PyArchiveManifest> {
     let archive_path = path_to_boundary(py, archive_path)?;
     let destination = destination
         .map(|destination| path_to_boundary(py, destination))
@@ -401,17 +468,21 @@ fn list_archive(
     let options = PyListOptions::snapshot(options);
     let password = password_of(password)?;
 
-    catch_panic_as_py_err("archive listing", || {
-        py.detach(|| {
+    run_with_optional_progress(
+        py,
+        "archive listing",
+        progress,
+        |progress| {
             let volume = VolumeIdentity::of_optional(destination.as_ref().map(AsRef::as_ref))?;
-            let request = ListRequest::new(&config)
+            ListRequest::new(&config)
                 .with_options(options)
-                .with_password(password);
-            request
+                .with_progress(progress)
+                .with_password(password)
                 .list(&archive_path)
                 .map(|manifest| PyArchiveManifest::new(manifest, &config, volume))
-        })
-    })
+        },
+        |_, _| {},
+    )
 }
 
 /// Verify archive security.
@@ -459,19 +530,71 @@ fn verify_archive(
     options: Option<PyRef<'_, PyVerificationOptions>>,
     password: Option<&Bound<'_, PyByteArray>>,
 ) -> PyResult<PyVerificationReport> {
+    verify_archive_with_progress(py, archive_path, config, options, None, password)
+}
+
+/// Verify archive security, with a progress callback.
+///
+/// Same as `verify_archive`, plus `progress`, called once per entry with
+/// `(path: str, total: int | None, current: int, bytes_written: int)`. `total`
+/// is `None` when the entry count is not known up front (TAR streams), and
+/// `bytes_written` is always 0.
+///
+/// # Arguments
+///
+/// * `archive_path`, `config`, `options`, `password` - As in `verify_archive`
+/// * `progress` - Optional progress callback function
+///
+/// # Returns
+///
+/// `VerificationReport` with validation results
+///
+/// # Raises
+///
+/// * The exceptions of `verify_archive`
+/// * Whatever `progress` itself raises: it cancels the verification at the next
+///   entry, and its exception is raised with a `progress_callback_error = True`
+///   marker. If verification errored for its own reason first, the core error
+///   is raised with the callback's exception as `__cause__`.
+///
+/// # Examples
+///
+/// ```python
+/// from exarch import verify_archive_with_progress
+///
+/// def progress(path, total, current, bytes_written):
+///     print(f"{current}/{total}: {path}")
+///
+/// report = verify_archive_with_progress("archive.zip", progress=progress)
+/// ```
+#[pyfunction]
+#[pyo3(signature = (archive_path, config=None, options=None, progress=None, password=None))]
+fn verify_archive_with_progress(
+    py: Python<'_>,
+    archive_path: &Bound<'_, PyAny>,
+    config: Option<PyRef<'_, PySecurityConfig>>,
+    options: Option<PyRef<'_, PyVerificationOptions>>,
+    progress: Option<Py<PyAny>>,
+    password: Option<&Bound<'_, PyByteArray>>,
+) -> PyResult<PyVerificationReport> {
     let archive_path = path_to_boundary(py, archive_path)?;
     let config = PySecurityConfig::snapshot(config);
     let options = PyVerificationOptions::snapshot(options);
     let password = password_of(password)?;
 
-    let report = catch_panic_as_py_err("archive verification", || {
-        py.detach(|| {
-            let request = VerifyRequest::new(&config)
+    let report = run_with_optional_progress(
+        py,
+        "archive verification",
+        progress,
+        |progress| {
+            VerifyRequest::new(&config)
                 .with_options(options)
-                .with_password(password);
-            request.verify(&archive_path)
-        })
-    })?;
+                .with_progress(progress)
+                .with_password(password)
+                .verify(&archive_path)
+        },
+        |_, _| {},
+    )?;
 
     Ok(PyVerificationReport::from(report))
 }
@@ -655,6 +778,9 @@ fn merge_progress_result<T>(
 /// * `config` - Optional `SecurityConfig` (uses secure defaults if None)
 /// * `options` - Optional `ExtractionOptions`, as in `extract_archive`
 /// * `progress` - Optional progress callback function
+///
+/// An occupied destination is handled as in `extract_archive`: entries written
+/// before it stay on disk unless `staging` is atomic.
 ///
 /// Progress callback signature: `(path: str, total: int | None, current: int,
 /// bytes_written: int) -> None`; `current` counts from 1 and `total` is `None`
@@ -844,7 +970,9 @@ fn exarch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(create_archive, m)?)?;
     m.add_function(wrap_pyfunction!(create_archive_with_progress, m)?)?;
     m.add_function(wrap_pyfunction!(list_archive, m)?)?;
+    m.add_function(wrap_pyfunction!(list_archive_with_progress, m)?)?;
     m.add_function(wrap_pyfunction!(verify_archive, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_archive_with_progress, m)?)?;
     m.add_function(wrap_pyfunction!(buffer::list_archive_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(buffer::verify_archive_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(buffer::extract_archive_to_memory, m)?)?;

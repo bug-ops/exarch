@@ -1,0 +1,106 @@
+//! #1597: extraction on a small thread stack returns instead of crashing the
+//! process. Each case runs in a child process, so a stack overflow fails one
+//! test with a message.
+
+#![cfg(unix)]
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
+#![expect(clippy::disallowed_methods, reason = "test fixture setup")]
+
+use std::io::Write as _;
+use std::path::Path;
+use std::process::Command;
+
+use exarch_core::SecurityConfig;
+use exarch_core::extract_archive;
+use tempfile::TempDir;
+
+const ARCHIVE: &str = "EXARCH_SMALL_STACK_ARCHIVE";
+const STACK: &str = "EXARCH_SMALL_STACK_BYTES";
+const CONTENT: &[u8] = b"data";
+
+fn tar_bytes() -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(CONTENT.len() as u64);
+    header.set_mode(0o644);
+    builder.append_data(&mut header, "a.txt", CONTENT).unwrap();
+    builder.into_inner().unwrap()
+}
+
+fn archive_bytes(name: &str) -> Vec<u8> {
+    match name {
+        "a.tar" => tar_bytes(),
+        "a.tar.gz" => {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(&tar_bytes()).unwrap();
+            e.finish().unwrap()
+        }
+        "a.tar.xz" => {
+            let mut e = liblzma::write::XzEncoder::new(Vec::new(), 6);
+            e.write_all(&tar_bytes()).unwrap();
+            e.finish().unwrap()
+        }
+        "a.tar.zst" => zstd::encode_all(tar_bytes().as_slice(), 3).unwrap(),
+        "a.zip" => {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            writer
+                .start_file("a.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(CONTENT).unwrap();
+            writer.finish().unwrap().into_inner()
+        }
+        _ => {
+            let mut writer =
+                sevenz_rust2::ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+            writer
+                .push_archive_entry(
+                    sevenz_rust2::ArchiveEntry::new_file("a.txt"),
+                    Some(std::io::Cursor::new(CONTENT)),
+                )
+                .unwrap();
+            writer.finish().unwrap().into_inner()
+        }
+    }
+}
+
+/// The body of the child: extracts on a thread of the requested size.
+#[test]
+fn child_extracts_on_a_small_stack() {
+    let (Ok(archive), Ok(bytes)) = (std::env::var(ARCHIVE), std::env::var(STACK)) else {
+        return;
+    };
+    let out = Path::new(&archive).with_file_name("out");
+    std::thread::Builder::new()
+        .stack_size(bytes.parse().unwrap())
+        .spawn(move || {
+            extract_archive(&archive, &out, &SecurityConfig::default()).unwrap();
+            assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), CONTENT);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[track_caller]
+fn assert_extracts_on(name: &str, kib: usize) {
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join(name);
+    std::fs::write(&archive, archive_bytes(name)).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["child_extracts_on_a_small_stack", "--exact", "--nocapture"])
+        .env(ARCHIVE, &archive)
+        .env(STACK, (kib * 1024).to_string())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{name} on {kib} KiB: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn tar_gz_extracts_on_a_192_kib_stack() {
+    assert_extracts_on("a.tar.gz", 192);
+}

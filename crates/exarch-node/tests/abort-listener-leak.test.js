@@ -4,19 +4,30 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const { getEventListeners } = require('node:events');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const {
   extractArchiveToCallback,
   extractArchiveToMemory,
   extractArchiveToMemoryWithProgress,
   listArchiveBytes,
   listArchiveBytesWithProgress,
+  listArchiveWithProgress,
   verifyArchiveBytes,
   verifyArchiveBytesWithProgress,
+  verifyArchiveWithProgress,
 } = require('../index.js');
 const { tarEntry, tarArchive } = require('./helpers/archives.js');
 
 const ARCHIVE = tarArchive([tarEntry({ name: 'a.txt', data: Buffer.from('alpha') })]);
 
+const ARCHIVE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'exarch-leak-'));
+const ARCHIVE_PATH = path.join(ARCHIVE_DIR, 'a.tar');
+fs.writeFileSync(ARCHIVE_PATH, ARCHIVE);
+process.on('exit', () => fs.rmSync(ARCHIVE_DIR, { recursive: true, force: true }));
+
+const pathBased = (fn) => (args) => fn(ARCHIVE_PATH, null, null, args);
 const positional =
   (fn) =>
   ({ signal, password, format }) =>
@@ -31,6 +42,8 @@ const CALLS = {
   extractArchiveToMemory: trailing(extractArchiveToMemory),
   extractArchiveToMemoryWithProgress: trailing(extractArchiveToMemoryWithProgress),
   extractArchiveToCallback: (args) => extractArchiveToCallback(ARCHIVE, () => {}, null, null, args),
+  listArchiveWithProgress: pathBased(listArchiveWithProgress),
+  verifyArchiveWithProgress: pathBased(verifyArchiveWithProgress),
 };
 
 const REFUSALS = {
@@ -38,6 +51,8 @@ const REFUSALS = {
   'a string password': { password: 'secret' },
   'an unknown format': { format: 'Rar' },
 };
+
+// A path-based call detects the format itself: `format` is an unknown key.
 
 const TAKES_ARGS_OBJECT = new Set(
   Object.keys(CALLS).filter((name) => !['listArchiveBytes', 'verifyArchiveBytes'].includes(name))

@@ -79,13 +79,44 @@ pub(super) enum Seed {
     /// elsewhere the parent's default ACL stays, as the mode's group bits mask
     /// it. The umask is probed either way (a failure is fatal).
     Absent,
-    /// An empty destination that is filled in place of: the parent's
-    /// inheritance is cleared, the umask probed (a failure is tolerated) and
-    /// the destination's inheritance seeded.
-    FillEmpty(FileIdentity, Inheritance),
-    /// A destination that is replaced: as [`FillEmpty`](Self::FillEmpty)
-    /// without the probe.
-    Replace(FileIdentity, Inheritance),
+    /// An existing destination, filled or replaced: the parent's inheritance
+    /// is cleared and the destination's seeded.
+    Existing {
+        id: FileIdentity,
+        inheritance: Inheritance,
+        probe: UmaskProbe,
+    },
+}
+
+/// Whether the umask is probed while a stage for an existing destination is
+/// prepared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UmaskProbe {
+    /// Probed, as the mode of a destination that vanishes before the publish;
+    /// a failure is tolerated.
+    Fallback,
+    /// Not probed.
+    Skip,
+}
+
+impl Seed {
+    /// An empty destination that is filled in place of.
+    pub(super) const fn fill_empty(id: FileIdentity, inheritance: Inheritance) -> Self {
+        Self::Existing {
+            id,
+            inheritance,
+            probe: UmaskProbe::Fallback,
+        }
+    }
+
+    /// A destination that is replaced.
+    pub(super) const fn replace(id: FileIdentity, inheritance: Inheritance) -> Self {
+        Self::Existing {
+            id,
+            inheritance,
+            probe: UmaskProbe::Skip,
+        }
+    }
 }
 
 /// Where the children of a staging directory got their inherited entries, and
@@ -695,7 +726,11 @@ impl StagingDir {
     fn prepared(mut self, seed: Seed, parent_path: &Path) -> Result<Self> {
         match seed {
             Seed::Absent => self = self.prepared_absent(parent_path)?,
-            Seed::FillEmpty(id, inheritance) => {
+            Seed::Existing {
+                id,
+                inheritance,
+                probe,
+            } => {
                 let stage;
                 (self, stage) = self.opened(parent_path)?;
                 self = self.cleared(&stage, parent_path)?.emptied(
@@ -705,19 +740,11 @@ impl StagingDir {
                 )?;
                 // Without a probe result the fallback for a vanished
                 // destination is a private root.
-                if let Ok(fresh) = Self::probe_umask(&stage, AclPlan::None) {
+                if probe == UmaskProbe::Fallback
+                    && let Ok(fresh) = Self::probe_umask(&stage, AclPlan::None)
+                {
                     self.fresh = Some(fresh);
                 }
-                self = self.seeded(SeedSource::Destination(id), &inheritance, parent_path)?;
-            }
-            Seed::Replace(id, inheritance) => {
-                let stage;
-                (self, stage) = self.opened(parent_path)?;
-                self = self.cleared(&stage, parent_path)?.emptied(
-                    &stage,
-                    OnUnlistable::Continue,
-                    parent_path,
-                )?;
                 self = self.seeded(SeedSource::Destination(id), &inheritance, parent_path)?;
             }
         }
@@ -769,8 +796,13 @@ impl StagingDir {
         reason = "keeps the call site platform-neutral"
     )]
     fn prepared(mut self, seed: Seed, _parent_path: &Path) -> Result<Self> {
-        if !matches!(seed, Seed::Replace(..))
-            && let Ok(fresh) = self.probe_umask()
+        if !matches!(
+            seed,
+            Seed::Existing {
+                probe: UmaskProbe::Skip,
+                ..
+            }
+        ) && let Ok(fresh) = self.probe_umask()
         {
             self.fresh = Some(fresh);
         }
@@ -1062,8 +1094,8 @@ mod tests {
     fn seeds() -> [Seed; 3] {
         [
             Seed::Absent,
-            Seed::FillEmpty(FileIdentity::Unknown, Inheritance::None),
-            Seed::Replace(FileIdentity::Unknown, Inheritance::None),
+            Seed::fill_empty(FileIdentity::Unknown, Inheritance::None),
+            Seed::replace(FileIdentity::Unknown, Inheritance::None),
         ]
     }
 
@@ -1382,7 +1414,8 @@ mod tests {
                 .extract(&archive, &out)
                 .unwrap();
             let actual_mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
-            assert_eq!(actual_mode, expected_mode);
+            // The published root also gets owner write and search.
+            assert_eq!(actual_mode, expected_mode | 0o300);
             assert_eq!(staging_names(&parent), Vec::<std::ffi::OsString>::new());
 
             // Restore owner access so we can verify contents and let TempDir
@@ -1400,11 +1433,11 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&extracted_file).unwrap(), "hello");
 
             // Also verify StagingDir::create produces a usable 0700 stage for
-            // FillEmpty and Replace under the same umask.
+            // Fill-empty and replace under the same umask.
             let pin = Rc::new(VettedDir::open_path(&parent).unwrap());
             for seed in [
-                Seed::FillEmpty(FileIdentity::Unknown, Inheritance::None),
-                Seed::Replace(FileIdentity::Unknown, Inheritance::None),
+                Seed::fill_empty(FileIdentity::Unknown, Inheritance::None),
+                Seed::replace(FileIdentity::Unknown, Inheritance::None),
             ] {
                 let stage =
                     StagingDir::create(Rc::clone(&pin), StagingSite::at(&parent), seed).unwrap();
@@ -1448,7 +1481,7 @@ mod tests {
             match result {
                 Ok(_) => {
                     let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
-                    assert_eq!(mode, 0o000);
+                    assert_eq!(mode, 0o300);
                     std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o700)).unwrap();
                     let extracted_file = out.join("hello.txt");
                     std::fs::set_permissions(

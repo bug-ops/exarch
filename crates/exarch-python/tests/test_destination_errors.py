@@ -249,6 +249,27 @@ def test_other_security_violations_have_no_maker(temp_dir):
     assert getattr(info.value, "by", None) is None
 
 
+def test_entries_before_an_occupied_path_stay_written(temp_dir):
+    archive = temp_dir / "a.tar"
+    with tarfile.open(archive, "w") as tar:
+        for name in ("y", "x"):
+            info = tarfile.TarInfo(name)
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"n"))
+
+    for staging, left in (("in_place", ["x", "y"]), ("atomic", ["x"])):
+        options = exarch.ExtractionOptions().with_existing_files("refuse").with_staging(staging)
+        out = temp_dir / staging
+        out.mkdir()
+        (out / "x").write_bytes(b"old")
+
+        with pytest.raises(exarch.OutputExistsError):
+            exarch.extract_archive(archive, out, options=options)
+
+        assert sorted(entry.name for entry in out.iterdir()) == left
+        assert (out / "x").read_bytes() == b"old"
+
+
 def test_atomic_refusal_names_the_caller_destination(temp_dir):
     archive = _file_entry_archive(temp_dir, "d")
     destination = temp_dir / "out"

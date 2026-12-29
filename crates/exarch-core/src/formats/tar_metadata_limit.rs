@@ -1503,6 +1503,7 @@ mod sparse_skip_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::raw_tar::RawHeader;
     use std::assert_matches;
     use std::io::Cursor;
 
@@ -1953,27 +1954,6 @@ mod tests {
         );
     }
 
-    fn octal_field(n: u64, width: usize) -> Option<Vec<u8>> {
-        let digits = format!("{n:o}").into_bytes();
-        if digits.len() > width - 1 {
-            return None;
-        }
-        let mut out = vec![b'0'; width - 1 - digits.len()];
-        out.extend_from_slice(&digits);
-        out.push(0);
-        Some(out)
-    }
-    fn base256_field(n: u64, width: usize) -> Vec<u8> {
-        let mut out = vec![0u8; width];
-        let bytes = n.to_be_bytes();
-        out[width - bytes.len()..].copy_from_slice(&bytes);
-        out[0] |= 0x80;
-        out
-    }
-    fn num_field(n: u64, width: usize) -> Vec<u8> {
-        octal_field(n, width).unwrap_or_else(|| base256_field(n, width))
-    }
-
     const HDR_BLOCK: usize = 512;
 
     /// Builds a raw GNU old-format sparse header + one-block physical
@@ -1987,25 +1967,10 @@ mod tests {
             "test helper: name field is 100 bytes, {name:?} does not fit"
         );
         let gap = realsize - HDR_BLOCK as u64;
-        let mut h = vec![0u8; HDR_BLOCK];
-        h[..name.len()].copy_from_slice(name);
-        h[100..108].copy_from_slice(&num_field(0o644, 8));
-        h[108..116].copy_from_slice(&num_field(0, 8));
-        h[116..124].copy_from_slice(&num_field(0, 8));
-        h[124..136].copy_from_slice(&num_field(HDR_BLOCK as u64, 12));
-        h[136..148].copy_from_slice(&num_field(0, 12));
-        h[156] = b'S';
-        h[257..263].copy_from_slice(b"ustar ");
-        h[263..265].copy_from_slice(b" \0");
-        h[386..398].copy_from_slice(&num_field(gap, 12));
-        h[398..410].copy_from_slice(&num_field(HDR_BLOCK as u64, 12));
-        h[482] = 0;
-        h[483..495].copy_from_slice(&num_field(realsize, 12));
-        h[148..156].copy_from_slice(b"        ");
-        let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
-        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-
-        let mut out = h;
+        let mut out =
+            RawHeader::sparse(name, HDR_BLOCK as u64, realsize, &[(gap, HDR_BLOCK as u64)])
+                .finish()
+                .to_vec();
         out.extend(std::iter::repeat_n(0u8, HDR_BLOCK)); // one real backing block
         out
     }

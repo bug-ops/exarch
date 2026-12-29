@@ -17,7 +17,11 @@
 | `--sandbox`, `--password-file` / `--password-fd` / `--password-prompt` | as `extract` | See [extract.md](extract.md). |
 | `--parallel-decode-memory`, `--max-files`, `--max-total-size`, `--max-file-size`, `--max-compression-ratio`, `--allow-solid-archives` | as `list` | File count and total size fail with `QuotaExceeded` past the cap. With `--allow-hardlinks`, a hardlink whose copy of its target passes `--max-total-size` is instead a `HIGH` `Quota Exceeded` issue on that link (exit `1`), as `extract` refuses it. |
 
-`verify` has no `--max-path-depth`, `--banned-component`, `--allow-absolute-paths`, or `--allow-world-writable`; those are evaluated by `extract` alone.
+`verify` has no `--max-path-depth`, `--banned-component`, `--allow-absolute-paths`, `--allow-world-writable`, or `--allowed-extensions`. It applies the defaults of the first four, so it can disagree with an `extract` that changes them:
+
+- a banned component (`.git/config`) or more than 32 path components is a `HIGH` issue (`FAIL`), also when `extract --max-path-depth 64` accepts the path;
+- an absolute path or a `..` name aborts the run: `status` `"error"`, `PathTraversal`, no `data`, exit `1`;
+- a world-writable mode is a `MEDIUM` `Invalid Permissions` issue (`WARNING`), while `extract` only removes the bit.
 
 ## Result
 
@@ -74,7 +78,7 @@ Targets live in compressed data: plain `verify --allow-symlinks` of a 7z with sy
 
 ## Limitations
 
-- `verify` models only the archive's entries; it cannot see files already in the destination, so `PASS` does not guarantee extraction into a non-empty destination.
+- `verify` models only the archive's entries; it cannot see files already in the destination, so `PASS` does not guarantee extraction into a non-empty destination. It judges a repeated name as `extract` without `--force` does (hardlink copies charged to `--max-total-size` included).
 - Symlink chains use a per-OS hop limit (macOS 33, Linux glibc 40, musl 39, Windows 63, other Unix 32); a deep chain can still disagree with the real filesystem.
 - A hardlink whose target is absent fails `InvalidArchive`/`LINK_TARGET` (`hardlink target does not exist: <target>`), like `extract`; absent includes a path below a file, a path through a symlink that dangles, and a target no entry writes (a destination file does not count). `./t` and `t` name the same target. A target whose `..` leaves a file or a missing name is not absent but `cannot be resolved` (below).
 - A symlink or hardlink entry with no linkname is a `HIGH` `Invalid Archive` issue (`InvalidArchive`/`LINK_TARGET`, `hardlink missing target` or `symlink missing target`), even when `--include`/`--exclude` leave the entry out; `list` and `extract` fail the same way.

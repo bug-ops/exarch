@@ -30,6 +30,7 @@ use exarch_core::Disposition;
 use exarch_core::ExtractionReport;
 use exarch_core::LinkTarget;
 use exarch_core::ManifestEntryKind;
+use exarch_core::UnixTime;
 use exarch_core::VerificationReport;
 use exarch_core::path_text;
 use serde::Serialize;
@@ -38,6 +39,7 @@ use std::io::Stdout;
 use std::io::Write;
 use std::io::{self};
 use std::path::Path;
+use std::time::SystemTime;
 
 /// A link entry's target as `--json` reports it: its state, with the path
 /// only when the archive recorded one.
@@ -223,6 +225,12 @@ fn short_manifest(
     }
 }
 
+/// Whole seconds since the Unix epoch, rounded toward negative infinity so a
+/// time before 1970 keeps its sign; `None` when the number does not fit.
+fn epoch_seconds(time: SystemTime) -> Option<i64> {
+    i64::try_from(UnixTime::from(time).as_millis().div_euclid(1000)).ok()
+}
+
 fn long_manifest(
     manifest: &ArchiveManifest,
     dispositions: &Dispositions,
@@ -238,7 +246,7 @@ fn long_manifest(
         #[serde(skip_serializing_if = "Option::is_none")]
         mode: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        modified: Option<u64>,
+        modified: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         link_target: Option<JsonLinkTarget>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -268,11 +276,7 @@ fn long_manifest(
                 encrypted: e.is_encrypted(),
                 compressed_size: e.compressed_size(),
                 mode: e.mode.map(exarch_core::RawMode::get),
-                modified: e.modified.and_then(|t| {
-                    t.duration_since(std::time::UNIX_EPOCH)
-                        .ok()
-                        .map(|d| d.as_secs())
-                }),
+                modified: e.modified.and_then(epoch_seconds),
                 link_target: link_target_of(&e.kind),
                 disposition: dispositions.get(index).map(JsonDisposition::from),
             })
@@ -1172,6 +1176,21 @@ mod tests {
         let mut manifest = ArchiveManifest::new(ArchiveType::TarGz);
         manifest.add_entry(entry).unwrap();
         manifest
+    }
+
+    #[test]
+    fn epoch_seconds_round_down_and_keep_the_sign() {
+        use std::time::Duration;
+        use std::time::UNIX_EPOCH;
+
+        let half = Duration::from_millis(1500);
+        assert_eq!(epoch_seconds(UNIX_EPOCH + half), Some(1));
+        assert_eq!(epoch_seconds(UNIX_EPOCH), Some(0));
+        assert_eq!(epoch_seconds(UNIX_EPOCH - half), Some(-2));
+        assert_eq!(
+            epoch_seconds(UNIX_EPOCH - Duration::from_secs(315_622_801)),
+            Some(-315_622_801)
+        );
     }
 
     #[test]

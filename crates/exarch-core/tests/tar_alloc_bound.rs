@@ -40,6 +40,8 @@ use std::io::Cursor;
 use std::io::Read;
 use std::io::Write;
 use testkit::pax::record as pax_record;
+use testkit::raw_tar::Magic;
+use testkit::raw_tar::RawHeader;
 
 const BLOCK: usize = 512;
 
@@ -50,30 +52,11 @@ const BLOCK: usize = 512;
 const PEAK_BYTES_CEILING: usize = 32 * 1024 * 1024;
 
 fn header(name: &[u8], size: u64, typeflag: u8, magic: Magic) -> Vec<u8> {
-    let mut h = vec![0u8; BLOCK];
-    let name_len = name.len().min(100);
-    h[..name_len].copy_from_slice(&name[..name_len]);
-    h[100..108].copy_from_slice(b"0000644\0");
-    h[108..116].copy_from_slice(b"0000000\0");
-    h[116..124].copy_from_slice(b"0000000\0");
-    h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
-    h[136..148].copy_from_slice(b"00000000000\0");
-    h[156] = typeflag;
-    match magic {
-        Magic::Gnu => {
-            h[257..263].copy_from_slice(b"ustar ");
-            h[263..265].copy_from_slice(b" \0");
-        }
-        Magic::Ustar => {
-            h[257..263].copy_from_slice(b"ustar\0");
-            h[263..265].copy_from_slice(b"00");
-        }
-        Magic::Invalid => {} // left zeroed
-    }
-    h[148..156].copy_from_slice(b"        ");
-    let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
-    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    h
+    RawHeader::new(name, typeflag.into())
+        .magic(magic)
+        .size(size)
+        .finish()
+        .to_vec()
 }
 
 fn pad_to_block(out: &mut Vec<u8>, data: &[u8]) {
@@ -84,72 +67,14 @@ fn pad_to_block(out: &mut Vec<u8>, data: &[u8]) {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Magic {
-    Gnu,
-    Ustar,
-    Invalid,
-}
-
-/// Encodes `n` as a classic octal numeric field of `width` bytes (including
-/// the trailing NUL), or `None` if it does not fit in `width - 1` digits.
-fn octal_field(n: u64, width: usize) -> Option<Vec<u8>> {
-    let digits = format!("{n:o}").into_bytes();
-    if digits.len() > width - 1 {
-        return None;
-    }
-    let mut out = vec![b'0'; width - 1 - digits.len()];
-    out.extend_from_slice(&digits);
-    out.push(0);
-    Some(out)
-}
-
-/// Encodes `n` as a GNU base-256 numeric field (big-endian, high bit of the
-/// first byte set) — how a GNU sparse entry's `realsize` reaches values
-/// beyond octal's digit capacity, up to `u64::MAX`.
-fn base256_field(n: u64, width: usize) -> Vec<u8> {
-    let mut out = vec![0u8; width];
-    let bytes = n.to_be_bytes();
-    out[width - bytes.len()..].copy_from_slice(&bytes);
-    out[0] |= 0x80;
-    out
-}
-
-fn num_field(n: u64, width: usize) -> Vec<u8> {
-    octal_field(n, width).unwrap_or_else(|| base256_field(n, width))
-}
-
-/// Builds a raw GNU old-format sparse header (typeflag `'S'`) with real,
-/// non-empty sparse fields: an inline `(offset, numbytes)` block at byte
-/// offset 386 and a `realsize` at offset 483 that may vastly exceed
-/// `size_field` (the physical/allocated size). Without genuine sparse
-/// fields, `tar`'s `GnuSparseHeader::is_empty()` (`offset[0] == 0`) treats
-/// the entry as non-sparse and never materializes the zero-padding this
-/// module exists to bound — this is what the plain `header()` builder above
-/// produces for typeflag `'S'`, which is why the random generator below
-/// previously never exercised the padding path at all.
+/// An old GNU sparse member whose `size_field` stored bytes sit after `gap`
+/// bytes of hole, in a file declared as `realsize` bytes. Without a used slot
+/// `tar` treats the entry as not sparse and never generates the zero padding
+/// this module bounds, which is why the plain [`header`] is not enough.
 fn gnu_sparse_header(name: &[u8], size_field: u64, realsize: u64, gap: u64) -> Vec<u8> {
-    let mut h = vec![0u8; BLOCK];
-    let name_len = name.len().min(100);
-    h[..name_len].copy_from_slice(&name[..name_len]);
-    h[100..108].copy_from_slice(&num_field(0o644, 8));
-    h[108..116].copy_from_slice(&num_field(0, 8));
-    h[116..124].copy_from_slice(&num_field(0, 8));
-    h[124..136].copy_from_slice(&num_field(size_field, 12));
-    h[136..148].copy_from_slice(&num_field(0, 12));
-    h[156] = b'S';
-    h[257..263].copy_from_slice(b"ustar ");
-    h[263..265].copy_from_slice(b" \0");
-    // One inline sparse block: `gap` bytes of synthesized zeros followed by
-    // `size_field` bytes of real backing data.
-    h[386..398].copy_from_slice(&num_field(gap, 12));
-    h[398..410].copy_from_slice(&num_field(size_field, 12));
-    h[482] = 0; // isextended: no further sparse-header blocks follow
-    h[483..495].copy_from_slice(&num_field(realsize, 12));
-    h[148..156].copy_from_slice(b"        ");
-    let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
-    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    h
+    RawHeader::sparse(name, size_field, realsize, &[(gap, size_field)])
+        .finish()
+        .to_vec()
 }
 
 /// Runs `bytes` through `ExtractRequest::extract` inside a fresh, scoped `dhat`
@@ -254,7 +179,7 @@ fn s2_shape(bomb_real_bytes: usize) -> Vec<u8> {
         b"PaxHeaders/decoy",
         pax_body.len() as u64,
         b'x',
-        Magic::Invalid,
+        Magic::Absent,
     ));
     pad_to_block(&mut out, &pax_body);
     out.extend_from_slice(&header(b"decoy.txt", 512, b'0', Magic::Gnu));
@@ -343,7 +268,7 @@ fn magic_from_u8(m: u8) -> Magic {
     match m {
         0 => Magic::Gnu,
         1 => Magic::Ustar,
-        _ => Magic::Invalid,
+        _ => Magic::Absent,
     }
 }
 

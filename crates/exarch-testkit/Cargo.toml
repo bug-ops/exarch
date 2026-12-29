@@ -1,6 +1,6 @@
 [package]
 name = "exarch-testkit"
-description = "Test fixtures for exarch: hand-built ZIP archives (not published)"
+description = "Test fixtures for exarch: hand-built archives (not published)"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

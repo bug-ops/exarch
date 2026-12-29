@@ -88,7 +88,7 @@ fn deflate_header_behind_the_stream_end_is_found_with_duplicate_names() {
 #[test]
 fn deflate_stream_holding_a_header_signature_is_not_a_hidden_header() {
     let inner = RawZip::new(vec![
-        RawEntry::stored("x.txt", b"inner x").with_descriptor(true, false),
+        RawEntry::stored("x.txt", b"inner x").with_descriptor(Signature::Present, Sizes::Zip32),
     ])
     .build()
     .bytes;
@@ -100,7 +100,8 @@ fn deflate_stream_holding_a_header_signature_is_not_a_hidden_header() {
             .array_windows::<4>()
             .any(|&window| window == LFH_SIGNATURE)
     );
-    let mut entry = RawEntry::stored("a.txt", &inner).with_descriptor(true, false);
+    let mut entry =
+        RawEntry::stored("a.txt", &inner).with_descriptor(Signature::Present, Sizes::Zip32);
     entry.method = 8;
     entry.data = stored_blocks;
     let built = RawZip::new(vec![entry, RawEntry::stored("b.txt", b"world")]).build();
@@ -144,7 +145,8 @@ fn zstd_header_behind_a_descriptor_signature_in_the_frame_is_found_without_integ
     content.extend_from_slice(&[0; 12]);
     content.extend(unmapped_local());
     assert!(content.len() < 256);
-    let mut entry = RawEntry::stored("a.txt", &content).with_descriptor(true, false);
+    let mut entry =
+        RawEntry::stored("a.txt", &content).with_descriptor(Signature::Present, Sizes::Zip32);
     entry.method = 93;
     entry.data = zstd_raw_frame(&content);
     let built = RawZip::new(vec![entry]).build();
@@ -163,7 +165,7 @@ fn bzip2_and_zstd_entries_with_an_honest_descriptor_have_no_findings() {
     for method in [0u16, 8, 12, 93] {
         let built = RawZip::new(vec![
             descriptor_entry(method, payload, &[]),
-            RawEntry::stored("b.txt", b"world").with_descriptor(true, false),
+            RawEntry::stored("b.txt", b"world").with_descriptor(Signature::Present, Sizes::Zip32),
         ])
         .build();
         let found = findings_of(&built);
@@ -454,7 +456,7 @@ fn a_nameless_header_with_an_extra_field_is_a_hidden_header_wherever_it_sits() {
 #[test]
 fn a_stored_entry_holding_a_nested_archive_without_signed_descriptors_has_no_findings() {
     let inner = RawZip::new(vec![
-        RawEntry::stored("x.txt", b"inner x").with_descriptor(false, false),
+        RawEntry::stored("x.txt", b"inner x").with_descriptor(Signature::Absent, Sizes::Zip32),
         RawEntry::stored("y.txt", b"inner y"),
     ])
     .build();

@@ -886,6 +886,26 @@ fn verify_refuses_a_link_without_a_target_as_extraction_does() {
     }
 }
 
+/// Under a strip, a case variant of a link's landing is its own target only
+/// while no symlink can stand at that name.
+#[test]
+fn a_case_variant_target_stays_in_step_with_extraction_under_a_strip() {
+    let cases = [
+        vec![hard("x/a", "x/a"), sym("x/a", "g"), hard("x/a", "y/A")],
+        vec![
+            hard("x/a", "x/a"),
+            hard("x/a", "y/A"),
+            sym("y/A", "."),
+            file("x/a"),
+        ],
+    ];
+    for items in cases {
+        for order in permutations(&items) {
+            assert_eq!(stripped_disagreement(&order), None, "{order:?}");
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(Config { cases: 96, ..property() })]
 

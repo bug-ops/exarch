@@ -12,6 +12,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use common::run_json;
+use exarch_testkit::raw_tar::RawHeader;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -65,23 +66,9 @@ fn tar_with_oversized_global_header() -> Vec<u8> {
 
 /// A GNU old-format sparse entry: 1024 bytes of hole, then 512 bytes of data.
 fn gnu_sparse_tar() -> Vec<u8> {
-    let mut h = vec![0u8; BLOCK];
-    h[..6].copy_from_slice(b"sparse");
-    h[100..108].copy_from_slice(b"0000644\0");
-    h[108..116].copy_from_slice(b"0000000\0");
-    h[116..124].copy_from_slice(b"0000000\0");
-    h[124..136].copy_from_slice(b"00000001000\0");
-    h[136..148].copy_from_slice(b"00000000000\0");
-    h[156] = b'S';
-    h[257..263].copy_from_slice(b"ustar ");
-    h[263..265].copy_from_slice(b" \0");
-    h[386..398].copy_from_slice(b"00000002000\0");
-    h[398..410].copy_from_slice(b"00000001000\0");
-    h[483..495].copy_from_slice(b"00000003000\0");
-    h[148..156].copy_from_slice(b"        ");
-    let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
-    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    let mut out = h;
+    let mut out = RawHeader::sparse(b"sparse", 512, 1536, &[(1024, 512)])
+        .finish()
+        .to_vec();
     out.extend(std::iter::repeat_n(b'D', 512));
     out.resize(out.len().div_ceil(BLOCK) * BLOCK, 0);
     out.extend(std::iter::repeat_n(0u8, BLOCK * 2));

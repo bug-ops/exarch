@@ -140,7 +140,7 @@ Fields, sub-codes, `error.kind` enum, skip kinds, warnings, examples: [reference
 
 ## Defaults at a glance
 
-50 MiB per file, 500 MiB total, 100x compression ratio, 10,000 files, depth 32. Symlinks, hardlinks, absolute paths, world-writable files, and solid 7z are rejected. setuid/setgid/sticky are always stripped on Unix. Decoder-memory and 7z header limits have no CLI flag; see [references/security-model.md](references/security-model.md).
+50 MiB per file, 500 MiB total, 100x compression ratio, 10,000 files, depth 32. Symlinks, hardlinks, absolute paths, and solid 7z are rejected. The world-write bit is removed unless `--allow-world-writable`; setuid/setgid/sticky are always stripped on Unix. Decoder-memory and 7z header limits have no CLI flag; see [references/security-model.md](references/security-model.md).
 
 ## References
 

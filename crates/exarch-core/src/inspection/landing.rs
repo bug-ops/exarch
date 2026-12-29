@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -18,7 +19,6 @@ use crate::EntrySelection;
 use crate::ExistingFiles;
 use crate::Malformation;
 use crate::OccupiedBy;
-use crate::QuotaResource;
 use crate::RepeatedPaths;
 use crate::Result;
 use crate::SecurityConfig;
@@ -42,14 +42,16 @@ use crate::inspection::manifest::ArchiveEntry;
 use crate::inspection::manifest::ArchiveManifest;
 use crate::inspection::manifest::LinkTarget;
 use crate::inspection::manifest::ManifestEntryKind;
-use crate::security::Compressed;
+use crate::listed::destination::DestinationProbe;
+use crate::listed::destination::LaterLandings;
 use crate::security::EntrySize;
 use crate::security::context::ValidationContext;
 use crate::security::fs_view::CollisionRecording;
 use crate::security::fs_view::Conflict;
 use crate::security::fs_view::FsView as _;
-use crate::security::fs_view::LandingLimits;
+use crate::security::fs_view::LinkBase;
 use crate::security::fs_view::LinkKind;
+use crate::security::fs_view::ModelRoot;
 use crate::security::fs_view::Node;
 use crate::security::fs_view::NodeBudget;
 use crate::security::fs_view::Occupant;
@@ -58,6 +60,7 @@ use crate::security::fs_view::PlaceError;
 use crate::security::fs_view::Placement;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
+use crate::security::fs_view::first_blocking_ancestor;
 use crate::security::hardlink::HardlinkPlan;
 use crate::security::hardlink::HardlinkTarget;
 use crate::security::hardlink::LinkNames;
@@ -68,6 +71,7 @@ use crate::security::hardlink::settle_on_tree;
 use crate::security::quota::LandedSizes;
 use crate::security::quota::QuotaTracker;
 use crate::security::validator::Gated;
+use crate::security::validator::NodeKind;
 use crate::security::validator::route_validated;
 use crate::selection::Claimant;
 use crate::selection::Collisions;
@@ -407,20 +411,59 @@ impl JudgeRun {
 }
 
 /// The tree a listing judges entries against: what earlier entries created,
-/// detached from any destination.
+/// detached from any destination. A file stays under a later symlink unless
+/// `existing` says extraction replaces it.
 fn listing_tree(
     root: &VirtualRoot,
     config: &SecurityConfig,
     selection: &EntrySelection,
+    existing: Option<ExistingFiles>,
 ) -> VirtualTree {
-    VirtualTree::new(
+    let tree = VirtualTree::new(
         root,
         PathModel::Host,
         NodeBudget::from_config(config),
         CollisionRecording::Discard,
     )
-    .keeping_files_under_links()
-    .tracking_collisions(Collisions::of(config.allowed.hardlinks, selection))
+    .tracking_collisions(Collisions::of(config.allowed.hardlinks, selection));
+    if existing == Some(ExistingFiles::Overwrite) {
+        tree
+    } else {
+        tree.keeping_files_under_links()
+    }
+}
+
+/// Appends to `out` the parents of `landing` that `seen` lacks, outermost
+/// first, then `entry` at `landing`, and records them all as seen.
+pub(crate) fn push_with_parents<'a>(
+    out: &mut Vec<Landing<'a>>,
+    seen: &mut HashSet<PathBuf>,
+    landing: LandingPath,
+    entry: &'a ArchiveEntry,
+) {
+    // `seen` is closed under ancestors (a path is inserted only after its
+    // parents), so the first ancestor already in it ends the walk and only new
+    // parents allocate.
+    let fresh: Vec<PathBuf> = landing
+        .as_path()
+        .ancestors()
+        .skip(1)
+        .filter(|p| !p.is_empty())
+        .take_while(|p| !seen.contains(*p))
+        .map(Path::to_path_buf)
+        .collect();
+    for parent in fresh.into_iter().rev() {
+        seen.insert(parent.clone());
+        out.push(Landing {
+            path: LandingPath(parent),
+            kind: LandingKind::ImplicitParent,
+        });
+    }
+    seen.insert(landing.as_path().to_path_buf());
+    out.push(Landing {
+        path: landing,
+        kind: LandingKind::Entry(entry),
+    });
 }
 
 /// The paths the run created, in the spelling extraction records them under
@@ -630,6 +673,10 @@ impl ArchiveManifest {
     /// Charges `quota`, which holds the listed entries, the bytes an extraction
     /// into an empty destination copies for each hardlink it creates.
     ///
+    /// Repeated names are kept first, as under the default existing-files
+    /// policy, which a listing is not told; under
+    /// [`ExistingFiles::Overwrite`] extraction copies the last one instead.
+    ///
     /// # Errors
     ///
     /// Returns [`ArchiveError::QuotaExceeded`] at the first link over a limit.
@@ -668,7 +715,7 @@ impl ArchiveManifest {
     ) -> Vec<(&'a ArchiveEntry, Result<Disposition>)> {
         let root = VirtualRoot::new();
         let selection = self.selection();
-        let mut tree = listing_tree(&root, config, selection);
+        let mut tree = listing_tree(&root, config, selection, None);
         let mut state = JudgeRun::new(config, selection, volume);
         // Extraction validates every path at the entry's own position but
         // creates hardlinks after every other entry, so a target that appears
@@ -747,25 +794,26 @@ impl ArchiveManifest {
     /// the entry it stopped inside and the error it stopped on, judged after
     /// them by what extraction checks before quota and link target. The answer
     /// is `None` from the first entry
-    /// whose effect on an earlier one is unknown (a replacement, under
-    /// [`ExistingFiles::Overwrite`] or with `existing` unknown), and from a
-    /// symlink whose target the listing did not read, which extraction must
-    /// read first. Refusals of the second hardlink pass and quota refusals are
-    /// never returned. The destination's own content is unknown, and nothing
-    /// is read or written.
+    /// whose effect on an earlier one is unknown (a repeat that may replace,
+    /// with `existing` unknown), and from a symlink whose target the listing
+    /// did not read, which extraction must read first. Refusals of the second
+    /// hardlink pass and quota refusals are never returned. The content of the
+    /// destination is known only through `destination`, which judges each
+    /// entry that passed and answers for a refusal below an archive symlink,
+    /// and judging ends at a link it keeps out; nothing is written.
     pub(crate) fn first_pass_refusal(
         &self,
         config: &SecurityConfig,
         existing: Option<ExistingFiles>,
-        declared_sizes: &DeclaredSizes,
+        mut destination: Option<&mut DestinationProbe<'_>>,
         unlisted: Option<(&UnlistedEntry, &ArchiveError)>,
     ) -> Option<ArchiveError> {
         let root = VirtualRoot::new();
         let selection = self.selection();
-        let mut tree = listing_tree(&root, config, selection);
+        let mut tree = listing_tree(&root, config, selection, existing);
         let mut state = JudgeRun::new(config, selection, VolumeIdentity::default());
         for (index, entry) in self.entries().iter().enumerate() {
-            let size = declared_sizes.declared_size(index, entry);
+            let size = self.declared_size(index, entry);
             let shape = entry.kind.shape();
             let unvetted = match screen(&entry.path, shape, selection, config, &root, &tree) {
                 Ok(Gated::Admit(unvetted)) => unvetted,
@@ -793,7 +841,16 @@ impl ArchiveManifest {
             }
             let safe = match vet(&unvetted, config, &root, &tree) {
                 Ok(safe) => safe,
-                Err(error) => return Some(error),
+                Err(error) => {
+                    return refusal_below(
+                        unvetted.as_path(),
+                        shape,
+                        error,
+                        &root,
+                        &tree,
+                        destination.as_deref(),
+                    );
+                }
             };
             // A directory's ratio, and a file's once its name passed the
             // extension filter, is checked before the repeat is judged.
@@ -820,13 +877,37 @@ impl ArchiveManifest {
                 }
             }
             match land(entry, &safe, config, &root, &mut tree, &mut state) {
-                Ok(_) => {}
+                Ok(disposition) => {
+                    if let Some(probe) = destination.as_deref_mut()
+                        && let ControlFlow::Break(outcome) =
+                            ask_destination(probe, disposition, &safe, entry, &tree)
+                    {
+                        return outcome;
+                    }
+                }
                 Err(ArchiveError::QuotaExceeded { .. }) => return None,
-                Err(error) => return Some(error),
+                Err(error) => {
+                    return refusal_below(
+                        safe.as_path(),
+                        shape,
+                        error,
+                        &root,
+                        &tree,
+                        destination.as_deref(),
+                    );
+                }
             }
         }
         let (unlisted, stopped_on) = unlisted?;
-        judge_unlisted(unlisted, stopped_on, selection, config, &root, &tree).err()
+        unlisted_refusal(
+            unlisted,
+            stopped_on,
+            selection,
+            config,
+            &root,
+            &tree,
+            destination.as_deref(),
+        )
     }
 
     /// Everything extraction would create, entries and the directories it
@@ -876,29 +957,7 @@ impl ArchiveManifest {
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut out = Vec::new();
         for (entry, landing) in self.landing_paths(config) {
-            // `seen` is closed under ancestors (a path is inserted only after
-            // its parents), so the first ancestor already in it ends the walk
-            // and only new parents allocate.
-            let fresh: Vec<PathBuf> = landing
-                .as_path()
-                .ancestors()
-                .skip(1)
-                .filter(|p| !p.is_empty())
-                .take_while(|p| !seen.contains(*p))
-                .map(Path::to_path_buf)
-                .collect();
-            for parent in fresh.into_iter().rev() {
-                seen.insert(parent.clone());
-                out.push(Landing {
-                    path: LandingPath(parent),
-                    kind: LandingKind::ImplicitParent,
-                });
-            }
-            seen.insert(landing.as_path().to_path_buf());
-            out.push(Landing {
-                path: landing,
-                kind: LandingKind::Entry(entry),
-            });
+            push_with_parents(&mut out, &mut seen, landing, entry);
         }
         out.into_iter()
     }
@@ -906,7 +965,7 @@ impl ArchiveManifest {
 
 /// The uncompressed sizes of the listed symlinks and directories, by their
 /// position in the manifest, whose entries carry none.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct DeclaredSizes(HashMap<usize, Uncompressed>);
 
 impl DeclaredSizes {
@@ -914,15 +973,12 @@ impl DeclaredSizes {
         self.0.insert(position, size);
     }
 
-    /// The sizes extraction checks the ratio of the entry at `position` with.
-    fn declared_size(&self, position: usize, entry: &ArchiveEntry) -> EntrySize {
-        let uncompressed = self
-            .0
+    /// The declared size of the entry at `position`, or the size it carries.
+    pub(crate) fn uncompressed(&self, position: usize, entry: &ArchiveEntry) -> Uncompressed {
+        self.0
             .get(&position)
             .copied()
-            .unwrap_or_else(|| Uncompressed(entry.size()));
-        let compressed = entry.compression.entry_compressed_size().map(Compressed);
-        EntrySize::new(uncompressed, compressed)
+            .unwrap_or_else(|| Uncompressed(entry.size()))
     }
 }
 
@@ -969,28 +1025,103 @@ fn judge_unlisted(
         EntryShape::Link(LinkKind::Hardlink) => require_hardlinks_allowed(config),
         // Extraction reserves a file's quota before its ratio, so a quota
         // refusal of the listing stands.
-        EntryShape::File
+        EntryShape::File | EntryShape::Directory
             if !matches!(stopped_on, ArchiveError::QuotaExceeded { .. })
-                && is_extension_allowed(unvetted.as_path(), config) =>
-        {
-            vet(&unvetted, config, root, tree)?;
-            entry.size.check_ratio(config)
-        }
-        // Extraction only counts a directory before its ratio, so a size
-        // refusal of the listing does not stand.
-        EntryShape::Directory
-            if !matches!(
-                stopped_on,
-                ArchiveError::QuotaExceeded {
-                    resource: QuotaResource::FileCount { .. }
-                }
-            ) =>
+                && (entry.shape == EntryShape::Directory
+                    || is_extension_allowed(unvetted.as_path(), config)) =>
         {
             vet(&unvetted, config, root, tree)?;
             entry.size.check_ratio(config)
         }
         EntryShape::Directory | EntryShape::File => Ok(()),
     }
+}
+
+/// What the destination says about `entry`, disposed of as `disposition`.
+/// `Break` ends the judging: with its refusal, or with none where it no longer
+/// says where later entries land.
+fn ask_destination(
+    probe: &mut DestinationProbe<'_>,
+    disposition: Disposition,
+    safe: &SafePath,
+    entry: &ArchiveEntry,
+    tree: &VirtualTree,
+) -> ControlFlow<Option<ArchiveError>> {
+    let outcome = match disposition {
+        Disposition::Extract(landing) => match probe.entry(landing, entry) {
+            Ok(LaterLandings::Known) => return ControlFlow::Continue(()),
+            Ok(LaterLandings::Unknown) => None,
+            Err(refusal) => Some(refusal),
+        },
+        // Behind a link of the archive the destination is not where the write
+        // would go.
+        Disposition::Skip(SkipKind::ExtensionNotAllowed) if !below_a_link(safe.as_path(), tree) => {
+            match probe.unwritten(&LandingName::of(safe)) {
+                Ok(()) => return ControlFlow::Continue(()),
+                Err(refusal) => Some(refusal),
+            }
+        }
+        Disposition::Skip(_) | Disposition::Refuse => return ControlFlow::Continue(()),
+    };
+    ControlFlow::Break(outcome)
+}
+
+/// Whether a parent of `rel` is a link of the archive.
+fn below_a_link(rel: &Path, tree: &VirtualTree) -> bool {
+    rel.ancestors().skip(1).any(|parent| {
+        matches!(
+            tree.node_at(parent),
+            Some(Node::Symlink(_) | Node::OpaqueSymlink)
+        )
+    })
+}
+
+/// What [`judge_unlisted`] refuses `entry` for, at its landing.
+fn unlisted_refusal(
+    entry: &UnlistedEntry,
+    stopped_on: &ArchiveError,
+    selection: &EntrySelection,
+    config: &SecurityConfig,
+    root: &VirtualRoot,
+    tree: &VirtualTree,
+    destination: Option<&DestinationProbe<'_>>,
+) -> Option<ArchiveError> {
+    let error = judge_unlisted(entry, stopped_on, selection, config, root, tree).err()?;
+    let landing = selection.lexical_landing(
+        &entry.path,
+        NodeKind::directory_if(entry.shape == EntryShape::Directory),
+    )?;
+    refusal_below(&landing, entry.shape, error, root, tree, destination)
+}
+
+/// The refusal `error` of the entry at `rel`, unless it lies below an archive
+/// symlink that leads to something only the destination holds. A directory
+/// entry follows a link at its own path too.
+fn refusal_below(
+    rel: &Path,
+    shape: EntryShape,
+    error: ArchiveError,
+    root: &VirtualRoot,
+    tree: &VirtualTree,
+    destination: Option<&DestinationProbe<'_>>,
+) -> Option<ArchiveError> {
+    let unknown = destination.is_some_and(|probe| {
+        let link = match first_blocking_ancestor(tree, root, rel) {
+            Some((link, _)) => link,
+            None if shape == EntryShape::Directory => rel.to_path_buf(),
+            None => return false,
+        };
+        let Some(Node::Symlink(target)) = tree.node_at(&link) else {
+            return false;
+        };
+        tree.resolve_link_target(&link, target, LinkBase::LinkDirectory, root)
+            .is_ok_and(|place| {
+                place
+                    .strip_prefix(root.as_path())
+                    .is_ok_and(|place| probe.holds(place))
+            })
+    });
+    (!unknown).then_some(error)
 }
 
 /// What the first pass can say about an entry that lands on a path an earlier
@@ -1002,7 +1133,7 @@ enum Repeat {
     Skipped,
     /// Extraction refuses to replace a symlink, which the tree would replace.
     KeptSymlink,
-    /// Extraction replaces the occupant, or may: the tree does not model that.
+    /// Extraction may replace the occupant, which only the policy tells.
     Unknown,
 }
 
@@ -1029,18 +1160,14 @@ fn repeat_over(
         // Skip leaves a directory in place of a file or link too, where `land`
         // would refuse it.
         Some(ExistingFiles::Skip) if held == Occupant::Directory && !directory => Repeat::Skipped,
-        Some(ExistingFiles::Skip | ExistingFiles::Refuse) => Repeat::Judged,
         Some(ExistingFiles::Overwrite) if held == Occupant::Symlink && !directory => {
             Repeat::KeptSymlink
         }
-        // Overwrite replaces only a file, by a symlink.
-        Some(ExistingFiles::Overwrite)
-            if !(held == Occupant::File
-                && matches!(arriving, ManifestEntryKind::Symlink { .. })) =>
-        {
+        // Overwrite replaces only a file, by a symlink, as the tree does.
+        Some(ExistingFiles::Skip | ExistingFiles::Refuse | ExistingFiles::Overwrite) => {
             Repeat::Judged
         }
-        Some(ExistingFiles::Overwrite) | None => Repeat::Unknown,
+        None => Repeat::Unknown,
     }
 }
 
@@ -1263,6 +1390,7 @@ fn land(
     let is_file = matches!(entry.kind, ManifestEntryKind::File { .. });
     if is_file && !is_extension_allowed(safe.as_path(), config) {
         tree.vet_unwritten_parents(&LandingName::of(safe), root)?;
+        state.claims.note_left_out(safe.as_path());
         return Ok(Disposition::Skip(SkipKind::ExtensionNotAllowed));
     }
     claim_landing(entry, safe.as_path(), &state.claims, tree);
@@ -1276,7 +1404,7 @@ fn land(
             Err(unusable) => return Err(unusable.refusal(LinkKind::Symlink)),
         },
     };
-    match tree.project_landing_found(safe, node.clone(), LandingLimits::Enforced) {
+    match tree.project_landing_found(safe, node.clone()) {
         Ok(Placement::Held { occupant, .. }) if shape != EntryShape::Directory => {
             refuse_tree_repeat(
                 shape,
@@ -1930,17 +2058,16 @@ mod tests {
 
     #[test]
     fn first_pass_refusal_is_the_first_refusal_before_any_occupied_path() {
-        let sizes = DeclaredSizes::default();
         let refused = manifest_of(&[("a", file()), ("../evil", file())]);
         assert_matches!(
-            refused.first_pass_refusal(&config(), None, &sizes, None),
+            refused.first_pass_refusal(&config(), None, None, None),
             Some(ArchiveError::PathTraversal { .. })
         );
 
         let blocked = manifest_of(&[("a", file()), ("a/x", file())]);
         assert!(
             blocked
-                .first_pass_refusal(&config(), None, &sizes, None)
+                .first_pass_refusal(&config(), None, None, None)
                 .is_some()
         );
 
@@ -1951,13 +2078,13 @@ mod tests {
         ]);
         assert!(
             merged
-                .first_pass_refusal(&config(), None, &sizes, None)
+                .first_pass_refusal(&config(), None, None, None)
                 .is_some()
         );
 
         let repeated = manifest_of(&[("a", file()), ("a", file()), ("../evil", file())]);
         assert_matches!(
-            repeated.first_pass_refusal(&config(), None, &sizes, None),
+            repeated.first_pass_refusal(&config(), None, None, None),
             Some(ArchiveError::PathTraversal { .. })
         );
 
@@ -1966,7 +2093,7 @@ mod tests {
             ("d", file()),
             ("../evil", file()),
         ]);
-        let under = |existing| replaced.first_pass_refusal(&config(), existing, &sizes, None);
+        let under = |existing| replaced.first_pass_refusal(&config(), existing, None, None);
         assert_matches!(
             under(Some(ExistingFiles::Skip)),
             Some(ArchiveError::PathTraversal { .. })
@@ -1988,7 +2115,7 @@ mod tests {
             manifest_of(&[("a", file())]).first_pass_refusal(
                 &config(),
                 None,
-                &sizes,
+                None,
                 Some((&unlisted, &stopped_on))
             ),
             Some(ArchiveError::SecurityViolation {
@@ -1999,7 +2126,7 @@ mod tests {
         let clean = manifest_of(&[("a", file()), ("b", file())]);
         assert!(
             clean
-                .first_pass_refusal(&config(), None, &sizes, None)
+                .first_pass_refusal(&config(), None, None, None)
                 .is_none()
         );
     }

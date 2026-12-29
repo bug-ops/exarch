@@ -208,7 +208,7 @@ The walk is sorted by file name and ZIP entries carry the source modification ti
 | [`list_archive`](https://docs.rs/exarch-core/latest/exarch_core/fn.list_archive.html) | List archive contents |
 | [`verify_archive`](https://docs.rs/exarch-core/latest/exarch_core/fn.verify_archive.html) | Verify archive security without extracting |
 | [`ExtractRequest`](https://docs.rs/exarch-core/latest/exarch_core/struct.ExtractRequest.html) | Extraction with options and progress |
-| [`ListRequest`](https://docs.rs/exarch-core/latest/exarch_core/struct.ListRequest.html) | Listing with `ListOptions` and progress, from a path or a reader; `for_extraction` keeps what extraction can reuse and, when the listing fails, reports the refusal extraction would raise (set `ListOptions::with_existing_files` to the policy the extraction will use) |
+| [`ListRequest`](https://docs.rs/exarch-core/latest/exarch_core/struct.ListRequest.html) | Listing with `ListOptions` and progress, from a path or a reader; `for_extraction` keeps what extraction can reuse and, when the listing fails, reports the refusal extraction into an empty destination would raise; `for_extraction_into` also judges the destination of a run in place (set `ListOptions::with_existing_files` to the policy the extraction will use) |
 | [`VerifyRequest`](https://docs.rs/exarch-core/latest/exarch_core/struct.VerifyRequest.html) | Verification with `VerificationOptions` (e.g. decoding the payload to check integrity) and progress |
 | [`SinkExtractRequest`](https://docs.rs/exarch-core/latest/exarch_core/struct.SinkExtractRequest.html) | Extraction into an `EntrySink` |
 | [`CreateRequest`](https://docs.rs/exarch-core/latest/exarch_core/struct.CreateRequest.html) | Creation into an `OutputFile`, a writer or memory |

@@ -4,7 +4,9 @@ import {
   extractArchiveWithProgress,
   listArchiveBytes,
   listArchiveBytesWithProgress,
+  listArchiveWithProgress,
   verifyArchiveBytesWithProgress,
+  verifyArchiveWithProgress,
 } from '../../index'
 import type {
   CreateOptions,
@@ -212,6 +214,13 @@ export function progressTotals(data: Uint8Array): Promise<unknown>[] {
       // @ts-expect-error total is number | null
       total.toFixed(0)
     } }),
+    listArchiveWithProgress('a', null, null, { destination: 'b', progress: (_err, [, total]) => {
+      // @ts-expect-error total is number | null
+      total.toFixed(0)
+    } }),
+    verifyArchiveWithProgress('a', null, null, { signal: new AbortController().signal }),
+    // @ts-expect-error verification takes no destination
+    verifyArchiveWithProgress('a', null, null, { destination: 'b' }),
   ]
 }
 

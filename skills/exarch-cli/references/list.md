@@ -6,10 +6,10 @@
 
 | Flag | Default | Notes |
 |---|---|---|
-| `-l, --long` | off | Per-entry type, size, mode, timestamps, link targets. Sizes count regular files only (links and directories show `0`). |
+| `-l, --long` | off | Per-entry type, size, mode, timestamps, link targets. Sizes count regular files only (links and directories show `0`). Text ends with `Total: N entries, SIZE`; `N` counts directories and links too. With `--json`, `modified` is whole seconds since the Unix epoch, negative before 1970, absent when the archive stores no time. |
 | `-H, --human-readable` | off | Text mode only; requires `--long` (`-H` alone is exit `2`). `--json` always emits raw bytes. |
-| `--max-files` / `--max-total-size` / `--max-file-size` | 10000 / 500 MiB / 50 MiB | Hard limits; `QuotaExceeded` past them, never truncation. Entries that `extract --allowed-extensions` skips still count toward `--max-files`, but not toward size limits. With `--allow-hardlinks`, each hardlink `extract` would create in an empty destination also counts the size of its target toward `--max-total-size`, as `extract` copies it. |
-| `--max-compression-ratio` | 100 | As `extract`. |
+| `--max-files` / `--max-total-size` / `--max-file-size` | 10000 / 500 MiB / 50 MiB | Hard limits; `QuotaExceeded` past them, never truncation. Entries that `extract --allowed-extensions` skips still count toward `--max-files`, but not toward size limits. With `--allow-hardlinks`, each hardlink `extract` would create in an empty destination also counts the size of its target toward `--max-total-size`, as `extract` copies it. `list` and `verify` model the default keep-first handling of a repeated name (no `--force`), so they can refuse such an archive for size although `extract --force` accepts it. |
+| `--max-compression-ratio` | 100 | Accepted and validated, but `list` does not judge ZIP or 7z entry ratios: a zip bomb is listed with exit `0`. Use `verify` for that verdict. |
 | `--allow-solid-archives` | off | List solid 7z (higher memory). |
 | `--allow-symlinks` / `--allow-hardlinks` | off | As `extract`: they set the link dispositions of the [selection preview](#selection-preview), so a link shows `[refused]` unless `extract` with the same flags would place it. `--allow-symlinks` implies `--read-link-targets`. |
 | `--read-link-targets` | off | Read 7z symlink targets (decodes the blocks that hold them, in a large solid block most of the archive). Otherwise `link_target` state is `unread`. TAR and ZIP always show targets. |
@@ -24,7 +24,7 @@
 
 Under any selection flag `list` shows what extraction would do:
 
-- Text: `  [lands at <path>]` (written under another name), `  [skipped: <kind>]` (`not_selected`, `stripped_away`, `extension_not_allowed`, or `duplicate`), or `  [refused]`.
+- Text: `  [lands at <path>]` (written under another name), `  [skipped: <kind>]` (`not_selected`, `stripped_away`, or `duplicate`), or `  [refused]`. `list` has no `--allowed-extensions`, so it does not preview the allowlist.
 - `--json`: each entry gets `disposition`: `{"action": "extract", "landing": "x.txt"}`, `{"action": "skip", "kind": "not_selected"}`, or `{"action": "refuse"}`.
 - `duplicate` marks a file, symlink or hardlink entry whose name an earlier file or symlink entry took. It models default extraction, which skips it (`--force` replaces the file instead). A symlink is a duplicate only on hosts that create symlinks (Unix; elsewhere every symlink is `refuse`, as `extract` fails with it) and only when its target was read and validated: TAR and ZIP targets always are, 7z targets only with `--read-link-targets` or `--allow-symlinks`. An unread target stays `refuse`.
 - `refuse` marks an entry that validation refuses or extraction cannot place (for example `f/g` below a file entry `f`, or a file `d` after `d/g` made the directory `d`). `list` reports and does not judge: it still exits `0` while `extract` fails and `verify` reports the issue.

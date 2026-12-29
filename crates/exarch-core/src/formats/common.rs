@@ -1104,9 +1104,9 @@ pub(crate) fn landing_is_free_or_directory(root: &PinnedRoot, rel: &Path) -> boo
 /// resolve to a directory inside the destination; every other outcome,
 /// including a policy refusal of an inside link, is left to the write phase.
 ///
-/// The one rule for a directory entry over a symlink, shared by
-/// [`check_directory_occupant`] and the 7z pre-pass.
-pub(crate) fn refuse_unadmitted_symlink_landing(
+/// The rule for a directory entry over a symlink, for
+/// [`check_directory_occupant`].
+fn refuse_unadmitted_symlink_landing(
     root: &PinnedRoot,
     dirs: DirWalker,
     rel: &Path,
@@ -2259,35 +2259,38 @@ mod tests {
     }
 
     /// Verify that `create_file_with_mode` bypasses umask by explicitly setting
-    /// a strict umask (0o077) before creating the file. Without the
-    /// `set_permissions` call, umask 0o077 would reduce 0o755 to 0o700.
-    /// With the fix, the file must retain the full 0o755 mode.
+    /// permissions: under umask 0o077 a file created with 0o755 alone would
+    /// keep 0o700.
     ///
-    /// Uses `libc::umask` to set and restore the process umask around the test.
-    /// nextest runs each test in its own process, so umask mutation is safe.
+    /// The umask belongs to the whole process, so the file is created by a
+    /// child process that `sh` started under it.
     #[cfg(unix)]
     #[test]
-    #[expect(unsafe_code, reason = "the test swaps the process umask through libc")]
     fn test_create_file_with_mode_bypasses_strict_umask() {
         use std::os::unix::fs::PermissionsExt;
 
+        const TEST_NAME: &str =
+            "formats::common::tests::test_create_file_with_mode_bypasses_strict_umask";
+        const CHILD_FILE: &str = "EXARCH_STRICT_UMASK_FILE";
+
+        if let Some(file_path) = std::env::var_os(CHILD_FILE) {
+            create_file_with_mode(Path::new(&file_path), Some(sanitized(0o755)))
+                .expect("should create file under strict umask");
+            return;
+        }
+
         let temp = TempDir::new().expect("failed to create temp dir");
         let file_path = temp.path().join("strict_umask_test.txt");
+        let output = std::process::Command::new("sh")
+            .args(["-c", "umask 077; exec \"$0\" --exact \"$1\""])
+            .arg(std::env::current_exe().expect("test binary path"))
+            .arg(TEST_NAME)
+            .env(CHILD_FILE, &file_path)
+            .output()
+            .expect("failed to run the child test");
+        assert!(output.status.success(), "child failed: {output:?}");
 
-        // Set a strict umask that would strip group+other bits entirely.
-        // Without set_permissions(), 0o755 & ~0o077 = 0o700.
-        // SAFETY: single-threaded test process (nextest isolation), umask is
-        // process-global but safe to mutate here. Restored unconditionally.
-        let previous_umask = unsafe { libc::umask(0o077) };
-
-        let result = create_file_with_mode(&file_path, Some(sanitized(0o755)));
-
-        // Restore previous umask unconditionally before any assert.
-        unsafe { libc::umask(previous_umask) };
-
-        let file = result.expect("should create file under strict umask");
-        drop(file);
-
+        // A missing file means the child ran no test.
         let metadata = std::fs::metadata(&file_path).expect("should read metadata");
         let permission_bits = metadata.permissions().mode() & 0o777;
 

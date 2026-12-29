@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `exarch-cli`: `--password-fd` on Linux reads the inherited descriptor from its current offset and moves it (open it again for each run), and fails on an empty nonblocking pipe (#1611).
 - A destination that is a file is `InvalidConfiguration` from `extract --sandbox` and `DestDir::new_or_create`, as without `--sandbox` (#1611).
 - With absolute paths allowed, an absolute hardlink target is relocated into the destination with or without a selection (#1611).
+- A hardlink whose target the extension allowlist leaves out is `SecurityViolation` (`Violation::HardlinkTargetExtensionSkipped`), not `InvalidArchive` (#PR).
+- `verify` checks the compression ratio of ZIP symlink data and can fail an archive it passed before (#PR).
 
 ### Added
 
@@ -22,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Python `CreationConfig.with_strip_prefix` and Node `CreationConfig.withStripPrefix` (#1611).
 - musl artifacts for the CLI and npm, Windows arm64 artifacts, and free-threaded Python wheels (#1611).
 - Build provenance for the CLI release archives (#1611).
+- `ListRequest::for_extraction_into`: a failed listing reports the refusal an in-place extraction would raise first (#PR).
+- Python and Node: `list` and `verify` with progress for archive paths; Node also takes an `AbortSignal` (#PR).
+- Release binaries, addons and wheels embed their dependency list (`cargo auditable`) and trim build-machine paths (#PR).
 
 ### Changed
 
@@ -30,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `exarch-cli`: `--sandbox` denies UDP on Landlock ABI 10 (#1611).
 - CI and release use pinned pnpm 12, and the publish cooldown check covers `pnpm-lock.yaml` and `uv.lock` (#1611).
 - Dependabot updates `sevenz-rust2` and `lzma-rust2` together and proposes `windows-sys` updates again (#1611).
+- A failed in-place extraction removes the empty directories it created (#PR).
+- A destination published from staging gives its owner write and search access (#PR).
+- TAR creation stores a modification time before 1970 in a PAX `mtime` record instead of 0 (#PR).
+- `exarch-cli`: `list --json` reports a negative `modified` for entries before 1970, `list -l` counts entries, `create --verbose` shows symlinks (#PR).
+- Node `listArchiveBytesWithProgress` and `verifyArchiveBytesWithProgress` honor an abort without a progress callback (#PR).
+- crates.io publishing builds and tests in a job without the publish identity (#PR).
 
 ### Fixed
 
@@ -38,6 +49,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 7z extraction reports a file in place of a destination directory as `DestinationOccupied` before writing (#1611).
 - Extraction under a restrictive umask gives owner access to the parent directories it creates and to a destination it writes in place, and names the umask when it still fails (#1611).
 - `exarch-cli`: `--sandbox` reports the Landlock ABI of the running kernel (#1611).
+- Extraction no longer overflows a small thread stack through its copy buffer (#PR).
+- `verify` and `list` report the refusals extraction gives for hardlink collisions under a strip, replaced entries and 7z links (#PR).
+- `list` does not charge the data of a ZIP directory entry to size limits (#PR).
+- A self-link spelled in another case no longer makes a later hardlink ambiguous (#PR).
+- A damaged gzip trailer is reported as such (#PR).
+- The 7z pre-pass agrees with TAR and ZIP about parents under earlier symlinks (#PR).
+- `--atomic --force` removes the backup of an empty mode 000 destination (#PR).
+- `create` no longer archives the previous output spelled in another case (#PR).
 
 ## [0.15.0] - 2026-12-24
 

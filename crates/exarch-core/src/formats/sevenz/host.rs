@@ -4,13 +4,16 @@
 //! existing regular file through a temp file and a rename, so a decode failure
 //! cannot leave a truncated file where the original stood.
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::path::Path;
+use std::path::PathBuf;
 
 use super::extract::FilePlan;
 use super::extract::PrePass;
 use super::extract::SevenZTarget;
+use super::sink::with_detached_pre_pass;
 use super::write::Destination;
 use super::write::lstat_dest;
 use super::write::refuse_undecoded_target_in;
@@ -18,7 +21,9 @@ use super::write::write_file_direct;
 use super::write::write_file_with_permit;
 use crate::ArchiveError;
 use crate::ExistingFiles;
+use crate::LinkKind;
 use crate::OccupiedBy;
+use crate::PathModel;
 use crate::Result;
 use crate::SecurityConfig;
 use crate::SinkOptions;
@@ -30,6 +35,7 @@ use crate::formats::occupant::OccupantAction;
 use crate::formats::occupant::OccupantPolicy;
 use crate::formats::occupant::OccupiedSite;
 use crate::formats::occupant::ReplacePermit;
+use crate::formats::occupant::kept_occupant_refusal;
 use crate::formats::occupant::replaces_symlink;
 use crate::formats::output_root::OutputRoot;
 use crate::formats::pinned_dir::Leaf;
@@ -44,10 +50,14 @@ use crate::formats::target::FileRequest;
 use crate::formats::target::HostParent;
 use crate::formats::target::HostTarget;
 use crate::formats::target::Tally;
+use crate::listed::destination::InPlace;
+use crate::listed::destination::open_destination;
 use crate::security::admitted::EntrySize;
 use crate::security::admitted::ValidatedFile;
 use crate::security::admitted::ValidatedHardlink;
 use crate::security::context::ValidationContext;
+use crate::security::fs_view::Containment;
+use crate::security::fs_view::FsView;
 use crate::security::fs_view::HostFs;
 use crate::security::fs_view::Occupant;
 use crate::security::hardlink::HardlinkPlan;
@@ -57,6 +67,7 @@ use crate::security::validator::LinkTargetSource;
 use crate::security::validator::ValidatorCore;
 use crate::selection::EntryShape;
 use crate::selection::LandingName;
+use crate::types::DestDir;
 use crate::types::SafePath;
 use crate::types::SafeSymlink;
 use crate::types::safe_path::Unvetted;
@@ -327,18 +338,108 @@ impl ExtractTarget for SevenZHostTarget<'_> {
     }
 }
 
+/// Where the symlink entries that passed the pre-pass land, folded as the host
+/// compares names. The write may put a link there and resolve a later entry
+/// through it, so the disk says nothing about such an entry yet.
+#[derive(Debug, Default)]
+struct EarlierLinks {
+    landings: HashSet<PathBuf>,
+    /// A link lands below an earlier one, so where it ends up is not known.
+    nested: bool,
+}
+
+impl EarlierLinks {
+    fn folded(rel: &Path) -> PathBuf {
+        rel.components()
+            .map(|component| PathModel::Host.name_key(component.as_os_str()))
+            .collect()
+    }
+
+    /// Whether a link of the archive may be at `rel` or above it.
+    fn reach(&self, rel: &Path) -> bool {
+        // Folding allocates, and most archives hold no link.
+        !self.landings.is_empty()
+            && (self.nested
+                || Self::folded(rel)
+                    .ancestors()
+                    .any(|path| self.landings.contains(path)))
+    }
+
+    fn insert(&mut self, rel: &Path) {
+        let landing = Self::folded(rel);
+        self.nested |= landing
+            .ancestors()
+            .skip(1)
+            .any(|parent| self.landings.contains(parent));
+        self.landings.insert(landing);
+    }
+}
+
+/// The disk as far as the pre-pass can know it: what an earlier link of the
+/// archive may replace or redirect reads as absent.
+struct LinkBlindFs<'a> {
+    dest: &'a Path,
+    links: &'a EarlierLinks,
+}
+
+impl LinkBlindFs<'_> {
+    fn check_known(&self, path: &Path) -> std::io::Result<()> {
+        if path
+            .strip_prefix(self.dest)
+            .is_ok_and(|rel| self.links.reach(rel))
+        {
+            return Err(ErrorKind::NotFound.into());
+        }
+        Ok(())
+    }
+}
+
+impl FsView for LinkBlindFs<'_> {
+    type Root = DestDir;
+
+    fn path_model(&self) -> PathModel {
+        HostFs.path_model()
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.check_known(path).is_ok() && HostFs.exists(path)
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        self.check_known(path).is_ok() && HostFs.is_dir(path)
+    }
+
+    fn is_symlink(&self, path: &Path) -> std::io::Result<bool> {
+        self.check_known(path)?;
+        HostFs.is_symlink(path)
+    }
+
+    fn canonicalize(&self, path: &Path, root: &DestDir) -> std::io::Result<Containment> {
+        self.check_known(path)?;
+        HostFs.canonicalize(path, root)
+    }
+}
+
 /// The host's pre-pass: paths against the disk as it is now.
 struct HostPrePass<'a> {
     core: ValidatorCore<'a>,
     root: &'a PinnedRoot,
     config: &'a SecurityConfig,
     options: SinkOptions,
-    /// A symlink entry passed: under overwrite it may replace a file that a
-    /// later directory entry finds in its place.
-    symlink_seen: bool,
+    earlier_links: EarlierLinks,
 }
 
-impl HostPrePass<'_> {
+impl<'a> HostPrePass<'a> {
+    fn new(root: &'a PinnedRoot, config: &'a SecurityConfig, options: SinkOptions) -> Self {
+        Self {
+            core: ValidatorCore::new(config),
+            root,
+            config,
+            options,
+            earlier_links: EarlierLinks::default(),
+        }
+    }
+
     /// Only a file is final; an earlier entry may yet complete a refused link.
     fn refuse_file_parent(&self, landing: &SafePath) -> Result<()> {
         match DirWalker::new(self.config).vet_unwritten(self.root, &LandingName::of(landing)) {
@@ -347,21 +448,39 @@ impl HostPrePass<'_> {
         }
     }
 
-    /// The symlink half of [`common::check_directory_occupant`].
-    fn refuse_symlink_at_directory(&self, rel: &Path) -> Result<()> {
-        if common::landing_is_free_or_directory(self.root, rel) {
-            return Ok(());
+    /// Judges what holds a symlink's own landing as the write will, and says
+    /// whether the link gets written. An existing symlink there is left to the
+    /// write, which alone compares the targets.
+    fn judge_link_landing(&self, landing: &SafePath) -> Result<bool> {
+        let dest_path = self.root.dest().join(landing);
+        let Ok(occupancy) = DestOccupancy::probe_path(&dest_path) else {
+            return Ok(true);
+        };
+        match occupancy {
+            DestOccupancy::Vacant => Ok(true),
+            DestOccupancy::Symlink => Ok(self.options.existing_files != ExistingFiles::Skip),
+            DestOccupancy::RegularFile | DestOccupancy::Directory => {
+                let site = OccupiedSite::Host(self.root);
+                match OccupantPolicy::of(self.options).on_occupant(
+                    EntryShape::Link(LinkKind::Symlink),
+                    landing.as_path(),
+                    || Ok(occupancy.occupant()),
+                    || Maker::Foreign,
+                    site,
+                )? {
+                    OccupantAction::Skip => Ok(false),
+                    OccupantAction::Replace(permit) => match occupancy.replace_mode(permit) {
+                        Ok(_) => Ok(true),
+                        Err(kept) => Err(kept_occupant_refusal(
+                            kept,
+                            landing.as_path(),
+                            || false,
+                            site,
+                        )),
+                    },
+                }
+            }
         }
-        let dirs = DirWalker::new(self.config);
-        let held_by_symlink = dirs
-            .open_parent(self.root, rel)
-            .is_ok_and(|(parent, leaf)| matches!(parent.probe(leaf), Ok(Some(Occupant::Symlink))));
-        if held_by_symlink {
-            common::refuse_unadmitted_symlink_landing(self.root, dirs, rel, || {
-                OccupiedBy::Existing
-            })?;
-        }
-        Ok(())
     }
 
     /// Refuses, before anything is written, a path that names an existing
@@ -389,40 +508,47 @@ impl PrePass for HostPrePass<'_> {
         path: &Path,
         shape: EntryShape,
     ) -> Result<Gated<EntryPath<SafePath>>> {
-        let ctx: ValidationContext<HostFs> = self.core.context().deferring_leaf_symlink();
+        let ctx: ValidationContext<LinkBlindFs<'_>> = self.core.context().deferring_leaf_symlink();
+        let view = LinkBlindFs {
+            dest: self.root.dest().as_path(),
+            links: &self.earlier_links,
+        };
         self.core
-            .route_entry_in(path, shape, self.root.dest(), &HostFs, &ctx)
+            .route_entry_in(path, shape, self.root.dest(), &view, &ctx)
     }
 
     fn directory(&mut self, landing: &SafePath) -> Result<()> {
         let rel = landing.as_path();
         #[cfg(windows)]
         self.refuse_alternate_spellings(rel)?;
-        let dirs = DirWalker::new(self.config);
-        if self.options.existing_files == ExistingFiles::Overwrite && self.symlink_seen {
-            self.refuse_symlink_at_directory(rel)?;
-        } else {
-            common::check_directory_occupant(
-                self.root,
-                dirs,
-                rel,
-                OccupantPolicy::of(self.options),
-                |_| OccupiedBy::Existing,
-            )?;
+        if self.earlier_links.reach(rel) {
+            return Ok(());
         }
+        common::check_directory_occupant(
+            self.root,
+            DirWalker::new(self.config),
+            rel,
+            OccupantPolicy::of(self.options),
+            |_| OccupiedBy::Existing,
+        )?;
         self.refuse_file_parent(landing)
     }
 
     fn symlink(&mut self, link: &SafePath, file: &sevenz_rust2::ArchiveEntry) -> Result<()> {
         common::require_symlink_creation()?;
         refuse_undecoded_target_in(link, file, self.root.dest(), self.config, &HostFs)?;
-        self.symlink_seen = true;
+        if self.earlier_links.reach(link.as_path()) || self.judge_link_landing(link)? {
+            self.earlier_links.insert(link.as_path());
+        }
         Ok(())
     }
 
     fn file(&mut self, safe_path: &SafePath) -> Result<FilePlan> {
         #[cfg(windows)]
         self.refuse_alternate_spellings(safe_path.as_path())?;
+        if self.earlier_links.reach(safe_path.as_path()) {
+            return Ok(FilePlan::Reserve);
+        }
         let dest_path = self.root.dest().join(safe_path);
         let probed = DestOccupancy::probe_path(&dest_path);
         match &probed {
@@ -477,15 +603,25 @@ impl SevenZTarget for SevenZHostTarget<'_> {
         options: SinkOptions,
         run: &mut dyn FnMut(&mut dyn PrePass) -> Result<()>,
     ) -> Result<()> {
-        let mut pre = HostPrePass {
-            core: ValidatorCore::new(config),
-            root: self.inner.root(),
-            config,
-            options,
-            symlink_seen: false,
-        };
-        run(&mut pre)
+        run(&mut HostPrePass::new(self.inner.root(), config, options))
     }
+}
+
+/// Runs `run` against the host pre-pass over the destination of `in_place`,
+/// for a listing that precedes that extraction. Nothing is written, and a
+/// missing destination holds nothing.
+pub(super) fn with_destination_pre_pass(
+    in_place: InPlace<'_>,
+    config: &SecurityConfig,
+    run: &mut dyn FnMut(&mut dyn PrePass) -> Result<()>,
+) -> Result<()> {
+    let Some(root) = open_destination(in_place.dest)? else {
+        return with_detached_pre_pass(config, run);
+    };
+    let options = SinkOptions::default()
+        .with_existing_files(in_place.existing_files)
+        .under(config);
+    run(&mut HostPrePass::new(&root, config, options))
 }
 
 #[cfg(test)]

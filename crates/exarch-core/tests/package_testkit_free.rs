@@ -70,7 +70,7 @@ fn the_manifest_has_no_testkit_dependency() {
 
 #[test]
 fn the_fixture_builders_ship_inside_the_package() {
-    for file in ["mod.rs", "raw_zip.rs", "pax.rs"] {
+    for file in ["mod.rs", "raw_zip.rs", "raw_tar.rs", "pax.rs"] {
         let path = package_root().join("src/testkit").join(file);
 
         assert!(path.is_file(), "{}", path.display());

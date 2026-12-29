@@ -247,6 +247,8 @@ call_args_fields! {
     crate::memory::MemoryProgressSyncCallArgs =>
         ["maxBytes", "pathModel", "format", "progress", "password"],
     crate::buffer::ProgressCallArgs => ["format", "progress", "password", "signal"],
+    crate::ListProgressCallArgs => ["destination", "progress", "password", "signal"],
+    crate::VerifyProgressCallArgs => ["progress", "password", "signal"],
 }
 
 #[cfg(test)]
@@ -283,5 +285,7 @@ mod tests {
         assert_fields::<crate::memory::MemoryProgressCallArgs>("MemoryProgressCallArgs");
         assert_fields::<crate::memory::MemoryProgressSyncCallArgs>("MemoryProgressSyncCallArgs");
         assert_fields::<crate::buffer::ProgressCallArgs>("ProgressCallArgs");
+        assert_fields::<crate::ListProgressCallArgs>("ListProgressCallArgs");
+        assert_fields::<crate::VerifyProgressCallArgs>("VerifyProgressCallArgs");
     }
 }

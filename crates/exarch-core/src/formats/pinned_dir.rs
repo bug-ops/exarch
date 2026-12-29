@@ -457,11 +457,11 @@ impl PinnedRoot {
     pub(crate) fn open_output(output: OutputRoot<'_>) -> Result<Self> {
         let mark = output.mark();
         let root = match output.place() {
-            Place::Path(path) => Self::open_with(
-                DestDir::new_or_create(path.to_path_buf())?,
-                output.record_budget(),
-            )
-            .map_err(ArchiveError::Io)?,
+            Place::Path(path) => {
+                let (dest, made) = DestDir::new_or_create_recording(path.to_path_buf())?;
+                output.keep_created(made);
+                Self::open_with(dest, output.record_budget()).map_err(ArchiveError::Io)?
+            }
             Place::Staged(staged) => {
                 // The stage path is internal; the user's destination is named
                 // instead.

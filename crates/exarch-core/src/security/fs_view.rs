@@ -1008,16 +1008,6 @@ pub(crate) fn blocked_parent_error<V: FsView>(
         .map(|(parent, blocker)| blocker.error(rel, &parent, view.occupant_maker()))
 }
 
-/// Whether a projected landing is held to the model's name limits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LandingLimits {
-    /// The landing must fit the model.
-    Enforced,
-    /// The entry is never created (a regular file the extension allowlist
-    /// skips), so its name cannot be refused.
-    Exempt,
-}
-
 /// A failed [`VirtualTree::project_landing`].
 #[derive(Debug)]
 pub(crate) struct Conflict {
@@ -1555,14 +1545,13 @@ impl VirtualTree {
     /// occupant the node cannot replace; the failure names what occupies the
     /// path), [`PlaceError::Budget`] when the tree is full, or
     /// [`PlaceError::LandingTooLong`] when the landing exceeds the model's
-    /// limits and `limits` is [`LandingLimits::Enforced`].
+    /// limits.
     pub(crate) fn project_landing<P: ParentCheck>(
         &mut self,
         rel: &SafePath<P>,
         node: Node,
-        limits: LandingLimits,
     ) -> Result<SafePath, PlaceError> {
-        self.project_landing_found(rel, node, limits)
+        self.project_landing_found(rel, node)
             .map(Placement::into_landing)
     }
 
@@ -1576,20 +1565,17 @@ impl VirtualTree {
         &mut self,
         rel: &SafePath<P>,
         node: Node,
-        limits: LandingLimits,
     ) -> Result<Placement, PlaceError> {
-        self.guard_landing(rel.as_path(), limits)?;
+        self.guard_landing(rel.as_path())?;
         let landed = self.insert_node(rel.as_path(), node)?;
         let occupant = landed
             .as_ref()
             .and_then(|l| l.existing)
             .map(|id| self.nodes.node(id).kind.occupant());
         let landing = self.landing_path(rel.as_path(), landed);
-        if limits == LandingLimits::Enforced {
-            self.model
-                .check_name_lengths(&landing)
-                .map_err(|_| PlaceError::LandingTooLong)?;
-        }
+        self.model
+            .check_name_lengths(&landing)
+            .map_err(|_| PlaceError::LandingTooLong)?;
         let landing = SafePath::from_normalized(landing)?;
         Ok(match occupant {
             None => Placement::New(landing),
@@ -1612,12 +1598,11 @@ impl VirtualTree {
         &mut self,
         rel: &SafePath<P>,
         node: Node,
-        limits: LandingLimits,
     ) -> Result<(), PlaceError> {
         let links_before = self.links_seen;
-        self.guard_landing(rel.as_path(), limits)?;
+        self.guard_landing(rel.as_path())?;
         let landed = self.insert_node(rel.as_path(), node)?;
-        if limits == LandingLimits::Enforced && (links_before || self.aliases_seen) {
+        if links_before || self.aliases_seen {
             let landing = self.landing_path(rel.as_path(), landed);
             self.model
                 .check_name_lengths(&landing)
@@ -1627,10 +1612,7 @@ impl VirtualTree {
     }
 
     /// Refuses, before anything is inserted, a landing the model cannot hold.
-    fn guard_landing(&self, rel: &Path, limits: LandingLimits) -> Result<(), PlaceError> {
-        if limits != LandingLimits::Enforced {
-            return Ok(());
-        }
+    fn guard_landing(&self, rel: &Path) -> Result<(), PlaceError> {
         let too_long = if self.links_seen {
             self.projected_landing(rel)
                 .is_some_and(|landing| self.model.check_name_lengths(&landing).is_err())
@@ -2595,11 +2577,9 @@ mod tests {
         setup(&mut t);
         let safe = SafePath::for_test(rel);
         let outcome = if verdict_only {
-            t.check_landing(&safe, Node::File, LandingLimits::Enforced)
-                .map(drop)
+            t.check_landing(&safe, Node::File).map(drop)
         } else {
-            t.project_landing(&safe, Node::File, LandingLimits::Enforced)
-                .map(drop)
+            t.project_landing(&safe, Node::File).map(drop)
         };
         let tag = match outcome {
             Ok(()) => "accepted",
@@ -2702,21 +2682,18 @@ mod tests {
         let name = format!("dir/{}", "n".repeat(MAX_PATH_LEN));
         let long = SafePath::for_test(&name);
 
-        let refused = t.check_landing(&long, Node::File, LandingLimits::Enforced);
+        let refused = t.check_landing(&long, Node::File);
 
         assert_matches!(refused, Err(PlaceError::LandingTooLong));
         assert_eq!(t.occupant(Path::new(&name)), None);
         let fits = SafePath::for_test("dir/ok");
-        assert!(
-            t.check_landing(&fits, Node::File, LandingLimits::Enforced)
-                .is_ok()
-        );
+        assert!(t.check_landing(&fits, Node::File).is_ok());
         assert_eq!(t.occupant(Path::new("dir/ok")), Some(Occupant::File));
         // Once a link is stored, the landing is projected through it.
         put(&mut t, "alias", sym("dir"));
         let through = SafePath::for_test(&format!("alias/{}", "n".repeat(MAX_PATH_LEN)));
         assert_matches!(
-            t.check_landing(&through, Node::File, LandingLimits::Enforced),
+            t.check_landing(&through, Node::File),
             Err(PlaceError::LandingTooLong)
         );
     }
@@ -2728,16 +2705,12 @@ mod tests {
         put(&mut t, "alias", sym("real"));
 
         let landed = t
-            .project_landing(
-                &SafePath::for_test("alias/f"),
-                Node::File,
-                LandingLimits::Enforced,
-            )
+            .project_landing(&SafePath::for_test("alias/f"), Node::File)
             .unwrap();
         assert_eq!(landed.as_path(), Path::new("real/f"));
 
         let long = SafePath::for_test(&format!("alias/{}", "n".repeat(MAX_PATH_LEN)));
-        let refused = t.project_landing(&long, Node::File, LandingLimits::Enforced);
+        let refused = t.project_landing(&long, Node::File);
         assert_matches!(refused, Err(PlaceError::LandingTooLong));
         let name = format!("real/{}", "n".repeat(MAX_PATH_LEN));
         assert_eq!(
@@ -2748,16 +2721,10 @@ mod tests {
         let missing_parents =
             SafePath::for_test(&format!("alias/p/q/{}", "n".repeat(MAX_PATH_LEN)));
         assert_matches!(
-            t.project_landing(&missing_parents, Node::File, LandingLimits::Enforced),
+            t.project_landing(&missing_parents, Node::File),
             Err(PlaceError::LandingTooLong)
         );
         assert_eq!(t.occupant(Path::new("real/p")), None);
-        let exempt = t.project_landing(
-            &SafePath::for_test(&format!("alias/{}", "m".repeat(MAX_PATH_LEN))),
-            Node::File,
-            LandingLimits::Exempt,
-        );
-        assert!(exempt.is_ok());
     }
 
     #[test]

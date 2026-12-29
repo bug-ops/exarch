@@ -87,7 +87,6 @@ use crate::inspection::integrity::DecodeOutcome;
 use crate::inspection::integrity::IntegrityPass;
 use crate::inspection::integrity::Slot;
 use crate::inspection::integrity::TarTrailer;
-use crate::inspection::landing::DeclaredSizes;
 use crate::inspection::landing::UnlistedEntry;
 use crate::inspection::manifest::ArchiveEntry;
 use crate::inspection::manifest::ArchiveManifest;
@@ -98,6 +97,9 @@ use crate::inspection::manifest::LongNameRefusal;
 use crate::inspection::manifest::ManifestEntryKind;
 use crate::inspection::manifest::ManifestEntryType;
 use crate::inspection::report::UnverifiedReason;
+use crate::listed::destination::DestinationProbe;
+use crate::listed::destination::InPlace;
+use crate::listed::destination::open_destination;
 use crate::reader::SeekableFormat;
 use crate::security::Compressed;
 use crate::security::EntrySize;
@@ -243,12 +245,12 @@ pub(crate) struct ListPass<'a, 'c> {
     mode: PassMode<'a, 'c>,
     progress: Progress<'a>,
     credentials: Credentials,
-    purpose: PassPurpose,
+    purpose: PassPurpose<'a>,
 }
 
 /// Why a listing runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum PassPurpose {
+pub(crate) enum PassPurpose<'a> {
     /// A listing or a verification of its own.
     #[default]
     Listing,
@@ -258,10 +260,28 @@ pub(crate) enum PassPurpose {
     Extraction {
         /// What that extraction does with an occupied path, if known.
         existing_files: Option<ExistingFiles>,
+        /// The directory it writes into in place, whose occupants then count
+        /// among its refusals.
+        destination: Option<&'a Path>,
     },
 }
 
-impl PassPurpose {
+impl<'a> PassPurpose<'a> {
+    /// The in-place run into a destination this listing precedes. An unknown
+    /// policy is judged as the default one, which refuses the least.
+    fn in_place(self) -> Option<InPlace<'a>> {
+        match self {
+            Self::Extraction {
+                existing_files,
+                destination: Some(dest),
+            } => Some(InPlace {
+                dest,
+                existing_files: existing_files.unwrap_or_default(),
+            }),
+            Self::Listing | Self::Extraction { .. } => None,
+        }
+    }
+
     const fn is_extraction(self) -> bool {
         matches!(self, Self::Extraction { .. })
     }
@@ -303,9 +323,16 @@ impl<'a, 'c> ListPass<'a, 'c> {
     }
 
     /// Makes this the listing that precedes an extraction under
-    /// `existing_files`.
-    pub(crate) const fn before_extraction(mut self, existing_files: Option<ExistingFiles>) -> Self {
-        self.purpose = PassPurpose::Extraction { existing_files };
+    /// `existing_files`, into `destination` in place when given.
+    pub(crate) const fn before_extraction(
+        mut self,
+        existing_files: Option<ExistingFiles>,
+        destination: Option<&'a Path>,
+    ) -> Self {
+        self.purpose = PassPurpose::Extraction {
+            existing_files,
+            destination,
+        };
         self
     }
 
@@ -346,10 +373,10 @@ enum ListMode {
 /// Reserves quota for a listed entry; the pre-flight lifts only the per-file
 /// size limit.
 ///
-/// An entry the selection leaves out, and a regular file the extension
-/// allowlist excludes, are skipped by extraction before they charge any bytes,
-/// so they are charged to `max_file_count` alone: the manifest stays bounded
-/// without counting bytes never written.
+/// An entry the selection leaves out, a regular file the extension allowlist
+/// excludes, and a directory are charged to `max_file_count` alone, as
+/// extraction charges them no bytes: the manifest stays bounded without
+/// counting bytes never written.
 fn reserve_entry(
     quota: &mut QuotaTracker,
     size: u64,
@@ -363,10 +390,16 @@ fn reserve_entry(
         .selection
         .lexical_landing(path, kind)
         .is_none_or(|landing| is_file && !is_extension_allowed(&landing, config));
-    match (skipped, mode) {
-        (true, _) => quota.reserve_count(config).map(|_| Reservation::Skipped),
-        (false, ListMode::Strict) => quota.reserve(size, config).map(|_| Reservation::Charged),
-        (false, ListMode::VerifyPreflight) => quota
+    if skipped {
+        return quota.reserve_count(config).map(|_| Reservation::Skipped);
+    }
+    // Extraction only counts a directory, whatever data it carries.
+    if kind == NodeKind::Directory {
+        return quota.reserve_count(config).map(|_| Reservation::Charged);
+    }
+    match mode {
+        ListMode::Strict => quota.reserve(size, config).map(|_| Reservation::Charged),
+        ListMode::VerifyPreflight => quota
             .reserve_without_file_limit(size, config)
             .map(|_| Reservation::Charged),
     }
@@ -393,7 +426,6 @@ struct Scan {
     manifest: ArchiveManifest,
     /// The quota the listed entries were reserved against.
     quota: QuotaTracker,
-    declared_sizes: DeclaredSizes,
     /// The entry the scan stopped inside, which never reached the manifest.
     unlisted: Option<UnlistedEntry>,
 }
@@ -403,7 +435,7 @@ impl Scan {
     /// before an extraction judges.
     fn stopped_inside(
         &mut self,
-        purpose: PassPurpose,
+        purpose: PassPurpose<'_>,
         entry: impl FnOnce() -> Option<UnlistedEntry>,
     ) {
         if purpose.is_extraction() {
@@ -427,7 +459,6 @@ fn scan_listing<'a, 'c>(
     let mut scanned = Scan {
         manifest: ArchiveManifest::with_selection(format, config.selection.clone()),
         quota: QuotaTracker::new(),
-        declared_sizes: DeclaredSizes::default(),
         unlisted: None,
     };
     let outcome = scan(&mut scanned, listing)
@@ -435,7 +466,6 @@ fn scan_listing<'a, 'c>(
     let Scan {
         manifest,
         mut quota,
-        declared_sizes,
         unlisted,
     } = scanned;
     // The listing before an extraction leaves the links to it: whether a link
@@ -450,16 +480,40 @@ fn scan_listing<'a, 'c>(
     match outcome {
         Ok(()) => Ok(manifest),
         Err(error)
-            if let PassPurpose::Extraction { existing_files } = listing.purpose
+            if let PassPurpose::Extraction { existing_files, .. } = listing.purpose
                 && !error.is_cancelled() =>
         {
             let unlisted = unlisted.as_ref().map(|unlisted| (unlisted, &error));
-            Err(manifest
-                .first_pass_refusal(config, existing_files, &declared_sizes, unlisted)
-                .unwrap_or(error))
+            Err(first_refusal(
+                &manifest,
+                config,
+                existing_files,
+                listing.purpose.in_place(),
+                unlisted,
+            )
+            .unwrap_or(error))
         }
         Err(error) => Err(error),
     }
+}
+
+/// The refusal the extraction this listing precedes raises first, as far as
+/// the listed entries and the destination it writes into tell.
+fn first_refusal(
+    manifest: &ArchiveManifest,
+    config: &SecurityConfig,
+    existing_files: Option<ExistingFiles>,
+    in_place: Option<InPlace<'_>>,
+    unlisted: Option<(&UnlistedEntry, &ArchiveError)>,
+) -> Option<ArchiveError> {
+    let root = match in_place.map(|run| open_destination(run.dest)).transpose() {
+        Ok(root) => root.flatten(),
+        Err(refusal) => return Some(refusal),
+    };
+    let mut probe = in_place
+        .zip(root.as_ref())
+        .map(|(run, root)| DestinationProbe::new(root, config, run.existing_files));
+    manifest.first_pass_refusal(config, existing_files, probe.as_mut(), unlisted)
 }
 
 /// Charges the bytes the hardlinks of a whole listing copy, so a listing
@@ -1014,6 +1068,25 @@ pub(crate) fn list_tar_reader<R: Read>(
     )
 }
 
+/// Adds `entry` and, for a symlink or directory, whose entry carries no size,
+/// keeps the `size` of its data.
+fn add_with_declared_size(
+    manifest: &mut ArchiveManifest,
+    entry: ArchiveEntry,
+    entry_type: ManifestEntryType,
+    size: u64,
+) -> Result<()> {
+    let position = manifest.next_position();
+    manifest.add_entry(entry)?;
+    if matches!(
+        entry_type,
+        ManifestEntryType::Symlink | ManifestEntryType::Directory
+    ) {
+        manifest.record_declared_size(position, Uncompressed(size));
+    }
+    Ok(())
+}
+
 /// Lists entries from an already-opened ZIP archive.
 ///
 /// Used by `ArchiveFormat::list()` and `verify()`. Taking the crate's own
@@ -1070,10 +1143,7 @@ fn scan_zip_entries<R: Read + Seek>(
 ) -> Result<()> {
     let list_mode = listing.mode();
     let Scan {
-        manifest,
-        quota,
-        declared_sizes,
-        ..
+        manifest, quota, ..
     } = scan;
     let reported = archive.structure().findings().to_vec();
     let credentials = archive.credentials().clone();
@@ -1163,7 +1233,11 @@ fn scan_zip_entries<R: Read + Seek>(
         } = &mut *listing;
         let in_flight = progress.begin(&path)?;
         let mut tracked = pass_mode.integrity().map(|pass| {
-            let slot = pass.begin_entry(size, &compression);
+            let slot = if entry_type == ManifestEntryType::Directory {
+                pass.begin_directory(size, &compression)
+            } else {
+                pass.begin_entry(size, &compression)
+            };
             (pass, slot)
         });
         // Symlink targets are decoded below, through the target read.
@@ -1242,15 +1316,7 @@ fn scan_zip_entries<R: Read + Seek>(
             encryption,
         };
 
-        let position = manifest.entries().len();
-        manifest.add_entry(archive_entry)?;
-        let keeps_no_size = matches!(
-            entry_type,
-            ManifestEntryType::Symlink | ManifestEntryType::Directory
-        );
-        if keeps_no_size && manifest.entries().len() > position {
-            declared_sizes.record(position, Uncompressed(size));
-        }
+        add_with_declared_size(manifest, archive_entry, entry_type, size)?;
     }
 
     Ok(())
@@ -1293,7 +1359,14 @@ pub(crate) fn list_sevenz_parsed<R: Read + Seek>(
     );
     match listed {
         Err(error) if listing.purpose.is_extraction() && !error.is_cancelled() => {
-            Err(first_sevenz_refusal(header, source_len, config, refused_link).unwrap_or(error))
+            Err(first_sevenz_refusal(
+                header,
+                source_len,
+                config,
+                refused_link,
+                listing.purpose.in_place(),
+            )
+            .unwrap_or(error))
         }
         listed => listed,
     }
@@ -1577,7 +1650,7 @@ fn list_sevenz_archive(
         if kind == SevenZKind::UnixSymlink {
             links.push(index, manifest.next_position())?;
         }
-        manifest.add_entry(archive_entry)?;
+        add_with_declared_size(&mut manifest, archive_entry, entry_type, size)?;
     }
 
     Ok(ListedSevenZ {
@@ -1841,6 +1914,9 @@ mod tests {
     use crate::test_utils::path_of_len;
     use crate::test_utils::tar_with_pax_linkpath;
     use crate::test_utils::tar_with_pax_nul_path;
+    use crate::testkit::raw_tar::Magic;
+    use crate::testkit::raw_tar::RawHeader;
+    use crate::testkit::raw_tar::TypeFlag;
     use flate2::write::GzEncoder;
     use std::io::Write;
     use tempfile::NamedTempFile;
@@ -1853,41 +1929,13 @@ mod tests {
     /// header block to create adversarial archives for testing path
     /// traversal detection.
     fn tar_with_raw_path(path: &str) -> Vec<u8> {
-        // A TAR header is exactly 512 bytes. The name field is bytes 0..100.
-        // We start with a zeroed block and fill in the minimal fields:
-        // name (0), mode (100), uid (108), gid (116), size (124), mtime (136),
-        // checksum (148), typeflag (156). All numeric fields are NUL-terminated
-        // octal strings as per the POSIX ustar spec.
-        let mut block = [0u8; 512];
-
-        // Name field: first 100 bytes, NUL-terminated.
-        let name_bytes = path.as_bytes();
         debug_assert!(
-            name_bytes.len() <= 99,
+            path.len() <= 99,
             "tar_with_raw_path: path exceeds POSIX TAR name field limit (99 bytes)"
         );
-        let name_len = name_bytes.len().min(99);
-        block[..name_len].copy_from_slice(&name_bytes[..name_len]);
-
-        // Mode: 0000644
-        block[100..107].copy_from_slice(b"0000644");
-        // UID: 0000000
-        block[108..115].copy_from_slice(b"0000000");
-        // GID: 0000000
-        block[116..123].copy_from_slice(b"0000000");
-        // Size: 0 bytes (empty file)
-        block[124..135].copy_from_slice(b"00000000000");
-        // Mtime: 0
-        block[136..147].copy_from_slice(b"00000000000");
-        // Typeflag: '0' (regular file)
-        block[156] = b'0';
-
-        // Checksum: sum of all bytes in the header (checksum field treated as
-        // spaces).
-        block[148..156].copy_from_slice(b"        ");
-        let checksum: u32 = block.iter().map(|&b| u32::from(b)).sum();
-        let checksum_str = format!("{checksum:06o}\0 ");
-        block[148..156].copy_from_slice(checksum_str.as_bytes());
+        let block = RawHeader::new(&path.as_bytes()[..path.len().min(99)], TypeFlag::Regular)
+            .magic(Magic::Absent)
+            .finish();
 
         // Two 512-byte zero blocks mark end-of-archive.
         let mut tar = block.to_vec();

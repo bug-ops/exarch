@@ -82,7 +82,7 @@ use crate::reader::SeekableFormat;
 use crate::reader::decode_tar_stream;
 use crate::staging::extract_staged;
 
-mod destination;
+pub(crate) mod destination;
 
 /// The most decoded TAR bytes a list pass keeps for extraction (256 MiB).
 ///
@@ -175,7 +175,8 @@ impl Spool {
 ///
 /// What the list pass kept (the ZIP census output, the TAR spool) depends on
 /// the policy and on the [`DecodeReuse`] mode given to
-/// [`ListRequest::for_extraction`](crate::ListRequest::for_extraction), so
+/// [`ListRequest::for_extraction`](crate::ListRequest::for_extraction) or
+/// [`for_extraction_into`](crate::ListRequest::for_extraction_into), so
 /// neither is an option here.
 ///
 /// # Examples
@@ -273,8 +274,9 @@ closed_enum! {
 /// again where that is possible.
 ///
 /// Created by
-/// [`ListRequest::for_extraction`](crate::ListRequest::for_extraction),
-/// which fixes the policy the extraction runs under: the archive is listed
+/// [`ListRequest::for_extraction`](crate::ListRequest::for_extraction) or
+/// [`for_extraction_into`](crate::ListRequest::for_extraction_into), which
+/// fix the policy the extraction runs under: the archive is listed
 /// under the same quotas, path rules, allowlist and decoder limits, and
 /// extracted under the config the request was built with. Extracting from it
 /// gives the same result as [`ExtractRequest`](crate::ExtractRequest) on the
@@ -562,6 +564,14 @@ fn replay_spool<R: Read>(
     )
 }
 
+/// The extraction a list pass precedes, beside its security config.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ListedRun<'a> {
+    pub(crate) options: ListOptions,
+    /// Where it writes in place; `None` when it is staged or not yet decided.
+    pub(crate) destination: Option<&'a Path>,
+}
+
 impl ListedArchive {
     /// Lists `archive` for an extraction under `extraction`.
     ///
@@ -571,7 +581,7 @@ impl ListedArchive {
     pub(crate) fn list(
         archive: &Path,
         extraction: &SecurityConfig,
-        options: ListOptions,
+        run: ListedRun<'_>,
         reuse: DecodeReuse,
         progress: Option<&mut dyn ProgressCallback>,
         credentials: Credentials,
@@ -579,7 +589,7 @@ impl ListedArchive {
         Self::list_within(
             archive,
             extraction,
-            options,
+            run,
             reuse,
             REPLAY_LIMIT,
             progress,
@@ -591,7 +601,7 @@ impl ListedArchive {
     fn list_within(
         archive: &Path,
         extraction: &SecurityConfig,
-        options: ListOptions,
+        run: ListedRun<'_>,
         reuse: DecodeReuse,
         limit: u64,
         progress: Option<&mut dyn ProgressCallback>,
@@ -600,7 +610,7 @@ impl ListedArchive {
         let mut listed = list_with_limit(
             archive,
             &extraction.for_listing(),
-            options,
+            run,
             limit,
             reuse,
             progress,
@@ -614,16 +624,16 @@ impl ListedArchive {
 fn list_with_limit(
     archive: &Path,
     config: &SecurityConfig,
-    options: ListOptions,
+    run: ListedRun<'_>,
     limit: u64,
     reuse: DecodeReuse,
     progress: Option<&mut dyn ProgressCallback>,
     credentials: Credentials,
 ) -> Result<ListedArchive> {
     let format = detect_format(archive)?;
-    let mut pass = ListPass::strict_with(options.stored_targets)
+    let mut pass = ListPass::strict_with(run.options.stored_targets)
         .with_credentials(credentials.clone())
-        .before_extraction(options.existing_files);
+        .before_extraction(run.options.existing_files, run.destination);
     if let Some(progress) = progress {
         pass = pass.with_progress(progress);
     }
@@ -848,7 +858,7 @@ mod tests {
         ListedArchive::list_within(
             archive,
             config,
-            ListOptions::default(),
+            ListedRun::default(),
             DecodeReuse::default(),
             limit,
             None,

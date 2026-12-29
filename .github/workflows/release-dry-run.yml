@@ -13,6 +13,13 @@ on:
       - '.github/scripts/release-*.sh'
       - '.github/scripts/check-glibc-floor.sh'
       - '.github/scripts/check-pnpm-pinned.sh'
+      - '.github/scripts/check-dependency-list.py'
+      # A dependency change can break a cross target
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/exarch-core/Cargo.toml'
+      - 'crates/exarch-cli/Cargo.toml'
+      - 'crates/exarch-node/Cargo.toml'
       # The files that pin the build tools and the npm package gate
       - 'crates/exarch-python/pyproject.toml'
       - 'crates/exarch-python/uv.lock'

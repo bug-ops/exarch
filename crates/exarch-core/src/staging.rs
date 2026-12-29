@@ -28,6 +28,7 @@ mod sweep;
 #[expect(clippy::unwrap_used, reason = "tests assert by panicking")]
 mod test_acl;
 
+use std::cell::OnceCell;
 use std::ffi::OsString;
 use std::io;
 use std::path::Path;
@@ -349,14 +350,33 @@ pub(crate) fn extract_staged(
         });
     }
     match options.staging {
-        Staging::InPlace => extract(output_dir.into(), options, progress)
-            .map_err(|error| explaining_umask_in_place(output_dir, error)),
+        Staging::InPlace => extract_in_place(output_dir, options, progress, extract),
         Staging::Atomic => extract_atomic(output_dir, options, progress, extract),
         Staging::AtomicReplace => match replace::resolve(output_dir, archive)? {
             Some(target) => replace::run(target, options, progress, extract),
             None => extract_atomic(output_dir, options, progress, extract),
         },
     }
+}
+
+/// Runs `extract` straight into `output_dir`. When it fails, the directories
+/// it made to reach the destination are removed again if still empty.
+fn extract_in_place(
+    output_dir: &Path,
+    options: &ExtractionOptions,
+    progress: &mut dyn ProgressCallback,
+    extract: impl StagedRun,
+) -> Result<ExtractionReport> {
+    let made = OnceCell::new();
+    let output = OutputRoot::from(output_dir).recording_created(&made);
+    extract(output, options, progress).map_err(|error| {
+        // The explanation opens the destination, so it comes first.
+        let error = explaining_umask_in_place(output_dir, error);
+        if let Some(made) = made.into_inner() {
+            made.remove();
+        }
+        error
+    })
 }
 
 /// The umask explanation for an extraction straight into `output_dir`; the
@@ -490,6 +510,15 @@ fn io_context(error: &io::Error, context: &'static str, path: &Path) -> io::Erro
     )
 }
 
+/// The failure of reading the access control list of the destination.
+fn acl_read_failed(error: &io::Error, output_dir: &Path) -> ArchiveError {
+    ArchiveError::Io(io_context(
+        error,
+        "failed to read the destination's access control list",
+        output_dir,
+    ))
+}
+
 /// The error of an extraction that finished into a staging directory and was
 /// then discarded without publishing, keeping what it extracted; `leftover` is
 /// the staging directory that survived its removal.
@@ -537,14 +566,8 @@ fn atomic_seed(
         &destination.parent,
         status.identity,
     )
-    .map_err(|e| {
-        ArchiveError::Io(io_context(
-            &e,
-            "failed to read the destination's access control list",
-            output_dir,
-        ))
-    })?;
-    Ok((Seed::FillEmpty(status.identity, inheritance), hold))
+    .map_err(|e| acl_read_failed(&e, output_dir))?;
+    Ok((Seed::fill_empty(status.identity, inheritance), hold))
 }
 
 fn extract_atomic(
@@ -633,13 +656,7 @@ fn adoption_for(
         &destination.parent,
         status.identity,
     )
-    .map_err(|e| {
-        ArchiveError::Io(io_context(
-            &e,
-            "failed to read the destination's access control list",
-            output_dir,
-        ))
-    })?;
+    .map_err(|e| acl_read_failed(&e, output_dir))?;
     Ok(Some(Adoption::of_empty_destination(&status, acl)))
 }
 

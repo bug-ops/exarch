@@ -796,17 +796,25 @@ pub(crate) fn ambiguous_target(link: &Path, target: &Path) -> ArchiveError {
 pub(crate) enum DiskLinks<'a> {
     /// The run has no destination.
     Unknown,
-    /// Where a path relative to the destination leads on disk; `None` when it
-    /// cannot be followed.
-    Standing(&'a dyn Fn(&Path) -> Option<PathBuf>),
+    /// The run writes into a destination.
+    Standing {
+        /// Where a path relative to the destination leads on disk; `None` when
+        /// it cannot be followed.
+        follow: &'a dyn Fn(&Path) -> Option<PathBuf>,
+        /// Whether two paths relative to the destination open one file, which
+        /// is how the volume, not the spelling, identifies a case variant.
+        same_file: &'a dyn Fn(&Path, &Path) -> bool,
+    },
 }
 
 /// Whether a hardlink at `landing` to `target` reads its own place, where
-/// `follow` says where a path leads.
+/// `follow` says where a path leads and `alike` whether two paths are one
+/// place.
 fn sits_on_target(
     landing: &Path,
     target: &Path,
     follow: impl Fn(&Path) -> Option<PathBuf>,
+    alike: impl Fn(&Path, &Path) -> bool,
 ) -> bool {
     // A path with the symlinks above its last name followed.
     let place = |path: &Path| match (path.parent(), path.file_name()) {
@@ -816,7 +824,8 @@ fn sits_on_target(
         _ => Some(path.to_path_buf()),
     };
     place(landing).is_some_and(|landed| {
-        place(target).as_ref() == Some(&landed) || follow(target).as_ref() == Some(&landed)
+        place(target).is_some_and(|read| alike(&read, &landed))
+            || follow(target).is_some_and(|read| alike(&read, &landed))
     })
 }
 
@@ -842,8 +851,11 @@ fn sits_on_target(
 /// a repeated name is a duplicate, handled by the existing-files policy.
 /// These claims compare landings as spelled, except that a hardlink's own
 /// target is followed through the symlinks the entries name and those
-/// standing in the destination ([`DiskLinks`]); names that only the
-/// destination treats as one are found by the caller.
+/// standing in the destination ([`DiskLinks`]). A target spelled in another
+/// case than the link's landing is the link's own when the host folds them to
+/// one name and the destination opens both as one file, or, without a
+/// destination, a file or directory entry landed there; other names that only
+/// the destination treats as one are found by the caller.
 ///
 /// Where the host folds names, a target spelled in another case or
 /// normalization than its entry is found through a second index keyed by the
@@ -865,6 +877,15 @@ pub(crate) struct LandingClaims {
     /// sits on its own target is known once every symlink is claimed and
     /// written.
     pending_links: RefCell<Vec<(PathBuf, PathBuf)>>,
+    /// Links whose target is a case variant of their landing, by landing: the
+    /// destination says whether that is one file once the landing is a target.
+    case_variants: RefCell<HashMap<PathBuf, Vec<PathBuf>>>,
+    /// The folded landings of the files the allowlist left out. Kept apart from
+    /// `landed`, so none of them implies a directory or counts as written.
+    left_out: RefCell<HashSet<PathBuf>>,
+    /// The folded landings of the admitted symlinks, kept where the host folds
+    /// names.
+    symlinked: RefCell<HashSet<PathBuf>>,
     /// The landings of the admitted link entries, which `landed` does not
     /// hold. An ordered set, so a directory is implied when the first key
     /// after it lies below it: one key per entry, whatever the depth.
@@ -890,6 +911,9 @@ impl LandingClaims {
             landed: RefCell::default(),
             claimants: RefCell::default(),
             pending_links: RefCell::default(),
+            case_variants: RefCell::default(),
+            left_out: RefCell::default(),
+            symlinked: RefCell::default(),
             linked: RefCell::default(),
             model: PathModel::Host,
             folded: OnceCell::new(),
@@ -970,6 +994,40 @@ impl LandingClaims {
         })
     }
 
+    /// Records that the extension allowlist left out the file at `landing`.
+    pub(crate) fn note_left_out(&self, landing: &Path) {
+        if !self.hardlinks.is_allowed() {
+            return;
+        }
+        self.left_out
+            .borrow_mut()
+            .insert(self.folded_key(landing_key(landing)));
+    }
+
+    /// The refusal of the hardlink `link` whose target `target` is absent:
+    /// the allowlist left it out, or no entry writes it at all. `resolved` is
+    /// where `target` leads through symlinks, when that could be followed.
+    pub(crate) fn missing_target(
+        &self,
+        link: &Path,
+        target: &Path,
+        resolved: Option<&Path>,
+    ) -> ArchiveError {
+        let left_out = self.left_out.borrow();
+        if [Some(target), resolved]
+            .into_iter()
+            .flatten()
+            .any(|path| left_out.contains(&self.folded_key(landing_key(path))))
+        {
+            return Violation::HardlinkTargetExtensionSkipped {
+                link: crate::path_text(link).into(),
+                target: crate::path_text(target).into(),
+            }
+            .into();
+        }
+        hardlink_target_missing(target)
+    }
+
     /// Records that a file entry is admitted for `landing`.
     pub(crate) fn claim(&self, landing: &Path) {
         if !self.hardlinks.is_allowed() {
@@ -1001,16 +1059,64 @@ impl LandingClaims {
         }
     }
 
+    /// Whether `a` and `b` are one name to the host.
+    fn spelled_alike(&self, a: &Path, b: &Path) -> bool {
+        a == b || (self.model.folds_names() && self.folded_key(a) == self.folded_key(b))
+    }
+
+    /// Whether a destination that folds names would open a file or directory
+    /// entry at `landing` under any spelling: one landed there, and no symlink
+    /// that could stand in its place.
+    fn holds_content(&self, landing: &Path) -> bool {
+        let key = self.folded_key(landing);
+        !self.symlinked.borrow().contains(&key)
+            && self.folded().is_some_and(|index| {
+                matches!(
+                    index.borrow().get(&key),
+                    Some(Folded::Claimed | Folded::Written(_) | Folded::Directory)
+                )
+            })
+    }
+
     /// Counts the pending hardlinks that do not sit on their own target,
     /// through the symlinks the entries name or through those on `disk`.
-    fn count_pending_links(&self, disk: &DiskLinks<'_>) {
+    /// `asked` is the target about to be judged.
+    fn count_pending_links(&self, asked: &Path, disk: &DiskLinks<'_>) {
         let mut colliding = self.pending_links.take();
+        let follow = |path: &Path| Some(self.followed(path));
         // All judged before any is counted, so their order does not matter.
-        colliding.retain(|(landing, target)| {
-            !sits_on_target(landing, target, |path| Some(self.followed(path)))
-        });
-        if let DiskLinks::Standing(follow) = disk {
-            self.drop_standing_self_links(&mut colliding, follow);
+        match disk {
+            DiskLinks::Unknown => colliding.retain(|(landing, target)| {
+                let as_spelled = sits_on_target(landing, target, follow, |a, b| a == b);
+                let as_folded = self.spelled_alike(landing, target) && self.holds_content(landing);
+                !(as_spelled || as_folded)
+            }),
+            DiskLinks::Standing {
+                follow: standing,
+                same_file,
+            } => {
+                colliding.retain(|(landing, target)| {
+                    !sits_on_target(landing, target, follow, |a, b| a == b)
+                });
+                let mut variants = self.case_variants.borrow_mut();
+                colliding.retain(|(landing, target)| {
+                    let variant = self.spelled_alike(landing, target);
+                    if variant {
+                        variants
+                            .entry(landing.clone())
+                            .or_default()
+                            .push(target.clone());
+                    }
+                    !variant
+                });
+                self.drop_standing_self_links(&mut colliding, standing);
+                // Each link is asked once, and only about its own landing.
+                for target in variants.remove(asked).unwrap_or_default() {
+                    if !same_file(asked, &target) {
+                        colliding.push((asked.to_path_buf(), target));
+                    }
+                }
+            }
         }
         for (landing, _) in colliding {
             self.count(&landing, Claimant::Content);
@@ -1034,7 +1140,7 @@ impl LandingClaims {
         let claims = self.claimants.borrow();
         pending.retain(|(landing, target)| {
             let contested = claims.contains_key(landing) || shared.contains(landing);
-            !(contested && sits_on_target(landing, target, &follow))
+            !(contested && sits_on_target(landing, target, &follow, |a, b| a == b))
         });
     }
 
@@ -1068,7 +1174,11 @@ impl LandingClaims {
 
     /// Records that a symlink to `target` is admitted for `landing`.
     pub(crate) fn claim_symlink(&self, landing: &Path, target: Option<&Path>) {
-        self.count(landing_key(landing), Claimant::Symlink(target));
+        let landing = landing_key(landing);
+        if self.hardlinks.is_allowed() && self.model.folds_names() {
+            self.symlinked.borrow_mut().insert(self.folded_key(landing));
+        }
+        self.count(landing, Claimant::Symlink(target));
     }
 
     fn count(&self, landing: &Path, claimant: Claimant<'_>) {
@@ -1180,7 +1290,7 @@ impl LandingClaims {
         target: &Path,
         disk: &DiskLinks<'_>,
     ) -> Result<()> {
-        self.count_pending_links(disk);
+        self.count_pending_links(landing_key(target), disk);
         let claims = self.claimants.borrow();
         if claims.get(landing_key(target)) == Some(&PlaceClaims::Collided) {
             return Err(ambiguous_target(link, target));
@@ -1674,10 +1784,12 @@ mod tests {
         let strip = StripComponents::new(non_zero!(1), non_zero!(32)).unwrap();
         let selection = EntrySelection::default().with_strip(Some(strip));
         let through_s = |path: &Path| Some(path.strip_prefix("s").unwrap_or(path).to_path_buf());
-        for (disk, collides) in [
-            (DiskLinks::Unknown, true),
-            (DiskLinks::Standing(&through_s), false),
-        ] {
+        let apart = |_: &Path, _: &Path| false;
+        let standing = DiskLinks::Standing {
+            follow: &through_s,
+            same_file: &apart,
+        };
+        for (disk, collides) in [(DiskLinks::Unknown, true), (standing, false)] {
             let claims = LandingClaims::new(Admit::Allow, &selection);
             claims.claim(Path::new("x"));
             claims.claim_hardlink(Path::new("x"), Some(Path::new("s/x")));
@@ -1708,11 +1820,104 @@ mod tests {
                 .require_unambiguous(
                     Path::new("h"),
                     Path::new("x"),
-                    &DiskLinks::Standing(&through_s),
+                    &DiskLinks::Standing {
+                        follow: &through_s,
+                        same_file: &|_, _| false,
+                    },
                 )
                 .unwrap();
 
             assert_eq!(asked.get() > 0, disk_is_asked, "{self_links}");
+        }
+    }
+
+    /// A case variant of a link's landing is its own target only where names
+    /// are folded and the destination opens both as one file; without a
+    /// destination, only where they are folded and a file entry landed there.
+    #[test]
+    fn a_case_variant_target_is_the_link_only_on_a_folding_destination() {
+        let strip = StripComponents::new(non_zero!(1), non_zero!(32)).unwrap();
+        let selection = EntrySelection::default().with_strip(Some(strip));
+        let through = |path: &Path| Some(path.to_path_buf());
+        for (model, same) in [PathModel::Portable, PathModel::Host]
+            .into_iter()
+            .flat_map(|model| [(model, true), (model, false)])
+        {
+            let claims = LandingClaims {
+                model,
+                ..LandingClaims::new(Admit::Allow, &selection)
+            };
+            claims.claim(Path::new("x"));
+            claims.claim_hardlink(Path::new("x"), Some(Path::new("X")));
+            let one_file = |_: &Path, _: &Path| same;
+            let disk = DiskLinks::Standing {
+                follow: &through,
+                same_file: &one_file,
+            };
+
+            let judged = claims.require_unambiguous(Path::new("h"), Path::new("x"), &disk);
+
+            assert_eq!(
+                judged.is_ok(),
+                same && model.folds_names(),
+                "{model:?} {same}"
+            );
+        }
+
+        for model in [PathModel::Portable, PathModel::Host] {
+            let claims = LandingClaims {
+                model,
+                ..LandingClaims::new(Admit::Allow, &selection)
+            };
+            claims.claim(Path::new("x"));
+            claims.claim_hardlink(Path::new("x"), Some(Path::new("X")));
+
+            let judged =
+                claims.require_unambiguous(Path::new("h"), Path::new("x"), &DiskLinks::Unknown);
+
+            assert_eq!(judged.is_ok(), model.folds_names(), "{model:?}");
+        }
+    }
+
+    #[test]
+    fn a_case_variant_is_judged_only_when_its_own_landing_is_asked() {
+        let strip = StripComponents::new(non_zero!(1), non_zero!(32)).unwrap();
+        let selection = EntrySelection::default().with_strip(Some(strip));
+        let through = |path: &Path| Some(path.to_path_buf());
+        for same in [true, false] {
+            let claims = LandingClaims {
+                model: PathModel::Portable,
+                ..LandingClaims::new(Admit::Allow, &selection)
+            };
+            for index in 0..100 {
+                let landing = PathBuf::from(format!("x{index}"));
+                let target = PathBuf::from(format!("X{index}"));
+                claims.claim(&landing);
+                claims.claim_hardlink(&landing, Some(&target));
+            }
+            let asked = Cell::new(0);
+            let one_file = |_: &Path, _: &Path| {
+                asked.set(asked.get() + 1);
+                same
+            };
+            let disk = DiskLinks::Standing {
+                follow: &through,
+                same_file: &one_file,
+            };
+            let judge =
+                |target: &str| claims.require_unambiguous(Path::new("h"), Path::new(target), &disk);
+
+            for _ in 0..3 {
+                judge("other").unwrap();
+            }
+            assert!(claims.pending_links.borrow().is_empty());
+            assert_eq!(claims.case_variants.borrow().len(), 100);
+            assert_eq!(asked.get(), 0);
+
+            assert_eq!(judge("x7").is_ok(), same);
+            assert_eq!(judge("x7").is_ok(), same);
+            assert_eq!(asked.get(), 1);
+            assert_eq!(claims.case_variants.borrow().len(), 99);
         }
     }
 

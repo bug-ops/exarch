@@ -287,35 +287,35 @@ fn banned_component_help() -> String {
     )
 }
 
-/// The flags `extract`, `list` and `verify` share, as far as each declares
-/// them.
-///
-/// A flag a command does not declare is `None`;
-/// [`crate::commands::security_config`] is the one place that applies them, in
-/// the order that matters (the path-depth limit before the selection).
-pub trait PolicyFlags {
-    /// Quota and ratio flags.
-    fn limits(&self) -> LimitArgs;
-    /// ZIP structure policy.
-    fn zip(&self) -> ZipPolicyArgs;
-    /// Old GNU sparse TAR entry policy.
-    fn tar_sparse(&self) -> TarSparseArgs;
-    /// Repeated-landing policy.
-    fn repeated(&self) -> RepeatedPathsArgs;
-    /// Entry selection and path rewrite.
-    fn selection(&self) -> &SelectionArgs;
-    /// Link policy, for the commands that extract or check links.
-    fn links(&self) -> Option<LinkPolicyArgs> {
-        None
-    }
-    /// Lookahead memory, for the commands that decode 7z payloads.
-    fn parallel(&self) -> Option<ParallelDecodeArgs> {
-        None
-    }
-    /// `--max-path-depth`, for the command that declares it.
-    fn max_path_depth(&self) -> Option<usize> {
-        None
-    }
+/// Policy flags shared by `extract`, `list` and `verify`, so a flag declared
+/// here reaches all three through [`crate::commands::security_config`].
+#[derive(clap::Args)]
+pub struct PolicyArgs {
+    #[command(flatten)]
+    pub limits: LimitArgs,
+
+    #[command(flatten)]
+    pub selection: SelectionArgs,
+
+    #[command(flatten)]
+    pub links: LinkPolicyArgs,
+
+    #[command(flatten)]
+    pub zip: ZipPolicyArgs,
+
+    #[command(flatten)]
+    pub tar_sparse: TarSparseArgs,
+
+    #[command(flatten)]
+    pub repeated: RepeatedPathsArgs,
+}
+
+/// `value` as the command line spells it (`--flag <VALUE>`), so hints name
+/// the spelling clap accepts.
+pub fn value_name<T: clap::ValueEnum>(value: &T) -> String {
+    value
+        .to_possible_value()
+        .map_or_default(|value| value.get_name().to_owned())
 }
 
 /// Quota and ratio flags shared by `extract`, `list` and `verify`.
@@ -408,15 +408,6 @@ pub enum ZipConsistencyArg {
     Ignore,
 }
 
-impl ZipConsistencyArg {
-    /// The value as the command line spells it (`--zip-consistency <VALUE>`).
-    pub fn value_name(self) -> String {
-        use clap::ValueEnum as _;
-        self.to_possible_value()
-            .map_or_default(|value| value.get_name().to_owned())
-    }
-}
-
 impl From<ZipConsistencyArg> for ZipConsistencyPolicy {
     fn from(arg: ZipConsistencyArg) -> Self {
         match arg {
@@ -433,15 +424,6 @@ pub enum TarSparseArg {
     Refuse,
     /// Read a GNU sparse entry as a regular file of its real size
     Expand,
-}
-
-impl TarSparseArg {
-    /// The value as the command line spells it (`--tar-sparse <VALUE>`).
-    pub fn value_name(self) -> String {
-        use clap::ValueEnum as _;
-        self.to_possible_value()
-            .map_or_default(|value| value.get_name().to_owned())
-    }
 }
 
 impl From<TarSparseArg> for TarSparsePolicy {
@@ -461,15 +443,6 @@ pub enum RepeatedPathsArg {
     KeepFirst,
     /// Refuse an entry whose landing already holds an occupant the run made
     Refuse,
-}
-
-impl RepeatedPathsArg {
-    /// The value as the command line spells it (`--repeated-paths <VALUE>`).
-    pub fn value_name(self) -> String {
-        use clap::ValueEnum as _;
-        self.to_possible_value()
-            .map_or_default(|value| value.get_name().to_owned())
-    }
 }
 
 impl From<RepeatedPathsArg> for RepeatedPaths {
@@ -676,22 +649,7 @@ pub struct ExtractArgs {
     pub output_dir: Option<PathBuf>,
 
     #[command(flatten)]
-    pub limits: LimitArgs,
-
-    #[command(flatten)]
-    pub selection: SelectionArgs,
-
-    #[command(flatten)]
-    pub links: LinkPolicyArgs,
-
-    #[command(flatten)]
-    pub zip: ZipPolicyArgs,
-
-    #[command(flatten)]
-    pub tar_sparse: TarSparseArgs,
-
-    #[command(flatten)]
-    pub repeated: RepeatedPathsArgs,
+    pub policy: PolicyArgs,
 
     #[command(flatten)]
     pub password: PasswordArgs,
@@ -761,40 +719,6 @@ pub struct ExtractArgs {
         value_parser = parse_list_token
     )]
     pub allowed_extensions: Vec<ListToken>,
-}
-
-impl PolicyFlags for ExtractArgs {
-    fn limits(&self) -> LimitArgs {
-        self.limits
-    }
-
-    fn zip(&self) -> ZipPolicyArgs {
-        self.zip
-    }
-
-    fn tar_sparse(&self) -> TarSparseArgs {
-        self.tar_sparse
-    }
-
-    fn repeated(&self) -> RepeatedPathsArgs {
-        self.repeated
-    }
-
-    fn selection(&self) -> &SelectionArgs {
-        &self.selection
-    }
-
-    fn links(&self) -> Option<LinkPolicyArgs> {
-        Some(self.links)
-    }
-
-    fn parallel(&self) -> Option<ParallelDecodeArgs> {
-        Some(self.parallel)
-    }
-
-    fn max_path_depth(&self) -> Option<usize> {
-        self.max_path_depth
-    }
 }
 
 #[derive(clap::Args)]
@@ -872,13 +796,7 @@ pub struct ListArgs {
     pub human_readable: bool,
 
     #[command(flatten)]
-    pub limits: LimitArgs,
-
-    #[command(flatten)]
-    pub selection: SelectionArgs,
-
-    #[command(flatten)]
-    pub links: LinkPolicyArgs,
+    pub policy: PolicyArgs,
 
     /// Read 7z symlink targets, which decodes the blocks that hold them
     /// (implied by --allow-symlinks)
@@ -893,45 +811,10 @@ pub struct ListArgs {
     pub destination: Option<PathBuf>,
 
     #[command(flatten)]
-    pub zip: ZipPolicyArgs,
-
-    #[command(flatten)]
-    pub tar_sparse: TarSparseArgs,
-
-    #[command(flatten)]
-    pub repeated: RepeatedPathsArgs,
-
-    #[command(flatten)]
     pub password: PasswordArgs,
 
     #[command(flatten)]
     pub sandbox: SandboxArgs,
-}
-
-impl PolicyFlags for ListArgs {
-    fn limits(&self) -> LimitArgs {
-        self.limits
-    }
-
-    fn zip(&self) -> ZipPolicyArgs {
-        self.zip
-    }
-
-    fn tar_sparse(&self) -> TarSparseArgs {
-        self.tar_sparse
-    }
-
-    fn repeated(&self) -> RepeatedPathsArgs {
-        self.repeated
-    }
-
-    fn selection(&self) -> &SelectionArgs {
-        &self.selection
-    }
-
-    fn links(&self) -> Option<LinkPolicyArgs> {
-        Some(self.links)
-    }
 }
 
 #[derive(clap::Args)]
@@ -941,22 +824,7 @@ pub struct VerifyArgs {
     pub archive: PathBuf,
 
     #[command(flatten)]
-    pub limits: LimitArgs,
-
-    #[command(flatten)]
-    pub selection: SelectionArgs,
-
-    #[command(flatten)]
-    pub links: LinkPolicyArgs,
-
-    #[command(flatten)]
-    pub zip: ZipPolicyArgs,
-
-    #[command(flatten)]
-    pub tar_sparse: TarSparseArgs,
-
-    #[command(flatten)]
-    pub repeated: RepeatedPathsArgs,
+    pub policy: PolicyArgs,
 
     #[command(flatten)]
     pub password: PasswordArgs,
@@ -988,36 +856,6 @@ pub struct VerifyArgs {
     /// Treat warnings as errors and exit with status code 3
     #[arg(long)]
     pub strict: bool,
-}
-
-impl PolicyFlags for VerifyArgs {
-    fn limits(&self) -> LimitArgs {
-        self.limits
-    }
-
-    fn zip(&self) -> ZipPolicyArgs {
-        self.zip
-    }
-
-    fn tar_sparse(&self) -> TarSparseArgs {
-        self.tar_sparse
-    }
-
-    fn repeated(&self) -> RepeatedPathsArgs {
-        self.repeated
-    }
-
-    fn selection(&self) -> &SelectionArgs {
-        &self.selection
-    }
-
-    fn links(&self) -> Option<LinkPolicyArgs> {
-        Some(self.links)
-    }
-
-    fn parallel(&self) -> Option<ParallelDecodeArgs> {
-        Some(self.parallel)
-    }
 }
 
 /// One comma-separated item of a list flag, trimmed.
@@ -1257,7 +1095,7 @@ mod tests {
         let Commands::Extract(args) = Cli::parse_from(args).command else {
             panic!("expected extract command");
         };
-        args.limits
+        args.policy.limits
     }
 
     #[test]
@@ -1307,7 +1145,11 @@ mod tests {
             let Commands::Extract(args) = cli.command else {
                 panic!("expected extract command");
             };
-            let err = args.limits.apply(SecurityConfig::default()).unwrap_err();
+            let err = args
+                .policy
+                .limits
+                .apply(SecurityConfig::default())
+                .unwrap_err();
             assert_eq!(err.ffi_kind().setting().unwrap().as_str(), setting);
         }
     }
@@ -1331,9 +1173,9 @@ mod tests {
             ])
             .unwrap();
             let limits = match cli.command {
-                Commands::Extract(a) => a.limits,
-                Commands::List(a) => a.limits,
-                Commands::Verify(a) => a.limits,
+                Commands::Extract(a) => a.policy.limits,
+                Commands::List(a) => a.policy.limits,
+                Commands::Verify(a) => a.policy.limits,
                 _ => panic!("unexpected command"),
             };
             assert_eq!(limits.max_files, Some(7));
@@ -1351,7 +1193,7 @@ mod tests {
         let Commands::Extract(args) = cli.command else {
             panic!("expected Extract command");
         };
-        assert!(args.limits.allow_solid_archives);
+        assert!(args.policy.limits.allow_solid_archives);
     }
 
     #[test]
@@ -1482,8 +1324,8 @@ mod tests {
         let Commands::List(args) = cli.command else {
             panic!("expected list command");
         };
-        assert_eq!(args.limits.max_files, None);
-        assert!(args.limits.max_total_size.is_none());
+        assert_eq!(args.policy.limits.max_files, None);
+        assert!(args.policy.limits.max_total_size.is_none());
     }
 
     #[test]
@@ -1492,7 +1334,7 @@ mod tests {
         let Commands::List(args) = cli.command else {
             panic!("expected list command");
         };
-        assert_eq!(args.limits.max_files, Some(99999));
+        assert_eq!(args.policy.limits.max_files, Some(99999));
     }
 
     #[test]
@@ -1501,7 +1343,10 @@ mod tests {
         let Commands::List(args) = cli.command else {
             panic!("expected list command");
         };
-        assert_eq!(args.limits.max_total_size, Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(
+            args.policy.limits.max_total_size,
+            Some(2 * 1024 * 1024 * 1024)
+        );
     }
 
     #[test]
@@ -1510,8 +1355,8 @@ mod tests {
         let Commands::Verify(args) = cli.command else {
             panic!("expected verify command");
         };
-        assert_eq!(args.limits.max_files, None);
-        assert!(args.limits.max_total_size.is_none());
+        assert_eq!(args.policy.limits.max_files, None);
+        assert!(args.policy.limits.max_total_size.is_none());
     }
 
     #[test]
@@ -1520,7 +1365,7 @@ mod tests {
         let Commands::Verify(args) = cli.command else {
             panic!("expected verify command");
         };
-        assert_eq!(args.limits.max_files, Some(65537));
+        assert_eq!(args.policy.limits.max_files, Some(65537));
     }
 
     #[test]
@@ -1535,7 +1380,7 @@ mod tests {
         let Commands::Verify(args) = cli.command else {
             panic!("expected verify command");
         };
-        assert_eq!(args.limits.max_total_size, Some(500 * 1024 * 1024));
+        assert_eq!(args.policy.limits.max_total_size, Some(500 * 1024 * 1024));
     }
 
     #[test]
@@ -1600,7 +1445,7 @@ mod tests {
         let Commands::List(args) = cli.command else {
             panic!("expected list command");
         };
-        assert_eq!(args.limits.max_file_size, Some(100 * 1024 * 1024));
+        assert_eq!(args.policy.limits.max_file_size, Some(100 * 1024 * 1024));
     }
 
     #[test]
@@ -1609,7 +1454,7 @@ mod tests {
         let Commands::Verify(args) = cli.command else {
             panic!("expected verify command");
         };
-        assert_eq!(args.limits.max_file_size, Some(100 * 1024 * 1024));
+        assert_eq!(args.policy.limits.max_file_size, Some(100 * 1024 * 1024));
     }
 
     #[test]
@@ -1693,8 +1538,11 @@ mod tests {
         let Commands::List(args) = cli.command else {
             panic!("expected list command");
         };
-        assert_eq!(args.limits.max_files, Some(1_000_000));
-        assert_eq!(args.limits.max_total_size, Some(10 * 1024 * 1024 * 1024));
+        assert_eq!(args.policy.limits.max_files, Some(1_000_000));
+        assert_eq!(
+            args.policy.limits.max_total_size,
+            Some(10 * 1024 * 1024 * 1024)
+        );
     }
 
     #[test]

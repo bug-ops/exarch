@@ -37,6 +37,8 @@
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
 use crate::sink_support::testkit::pax::record as pax_record;
+use crate::sink_support::testkit::raw_tar::Magic;
+use crate::sink_support::testkit::raw_tar::RawHeader;
 use exarch_core::ArchiveError;
 use exarch_core::ExtractionOptions;
 use exarch_core::NoopProgress;
@@ -49,47 +51,22 @@ use tempfile::TempDir;
 
 const BLOCK: usize = 512;
 
-/// Builds a raw 512-byte TAR header block.
 fn header(name: &[u8], size: u64, typeflag: u8, gnu_magic: bool) -> Vec<u8> {
-    let mut h = vec![0u8; BLOCK];
-    let name_len = name.len().min(100);
-    h[..name_len].copy_from_slice(&name[..name_len]);
-    h[100..108].copy_from_slice(b"0000644\0");
-    h[108..116].copy_from_slice(b"0000000\0");
-    h[116..124].copy_from_slice(b"0000000\0");
-    h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
-    h[136..148].copy_from_slice(b"00000000000\0");
-    h[156] = typeflag;
-    if gnu_magic {
-        h[257..263].copy_from_slice(b"ustar ");
-        h[263..265].copy_from_slice(b" \0");
-    } else {
-        h[257..263].copy_from_slice(b"ustar\0");
-        h[263..265].copy_from_slice(b"00");
-    }
-    h[148..156].copy_from_slice(b"        ");
-    let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
-    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    h
+    let magic = if gnu_magic { Magic::Gnu } else { Magic::Ustar };
+    RawHeader::new(name, typeflag.into())
+        .magic(magic)
+        .size(size)
+        .finish()
+        .to_vec()
 }
 
-/// Builds a raw header with the magic/version field left zeroed — neither
-/// valid ustar nor valid GNU magic.
+/// A header with the magic and version left zero: neither ustar nor GNU.
 fn header_invalid_magic(name: &[u8], size: u64, typeflag: u8) -> Vec<u8> {
-    let mut h = vec![0u8; BLOCK];
-    let name_len = name.len().min(100);
-    h[..name_len].copy_from_slice(&name[..name_len]);
-    h[100..108].copy_from_slice(b"0000644\0");
-    h[108..116].copy_from_slice(b"0000000\0");
-    h[116..124].copy_from_slice(b"0000000\0");
-    h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
-    h[136..148].copy_from_slice(b"00000000000\0");
-    h[156] = typeflag;
-    // magic bytes (257..265) intentionally left zeroed: invalid.
-    h[148..156].copy_from_slice(b"        ");
-    let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
-    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    h
+    RawHeader::new(name, typeflag.into())
+        .magic(Magic::Absent)
+        .size(size)
+        .finish()
+        .to_vec()
 }
 
 fn pad_to_block(out: &mut Vec<u8>, data: &[u8]) {
@@ -536,84 +513,18 @@ fn legitimate_pax_global_header_does_not_false_positive() {
 // hang scaling linearly with the attacker-chosen `realsize`.
 // ─────────────────────────────────────────────────────────────────────────
 
-/// Encodes `n` as a classic octal numeric field of `width` bytes (including
-/// the trailing NUL), or `None` if `n` does not fit in `width - 1` octal
-/// digits.
-fn octal_field(n: u64, width: usize) -> Option<Vec<u8>> {
-    let digits = format!("{n:o}").into_bytes();
-    if digits.len() > width - 1 {
-        return None;
-    }
-    let mut out = vec![b'0'; width - 1 - digits.len()];
-    out.extend_from_slice(&digits);
-    out.push(0);
-    Some(out)
-}
-
-/// Encodes `n` as a GNU base-256 numeric field: big-endian bytes with the
-/// high bit of the first byte set, used whenever a value is too large for
-/// the field's octal digit capacity (this is exactly how a GNU sparse
-/// entry's `realsize` reaches values up to `u64::MAX`).
-fn base256_field(n: u64, width: usize) -> Vec<u8> {
-    let mut out = vec![0u8; width];
-    let bytes = n.to_be_bytes();
-    out[width - bytes.len()..].copy_from_slice(&bytes);
-    out[0] |= 0x80;
-    out
-}
-
-fn num_field(n: u64, width: usize) -> Vec<u8> {
-    octal_field(n, width).unwrap_or_else(|| base256_field(n, width))
-}
-
-/// Builds a raw GNU old-format sparse header (typeflag `'S'`) declaring a
-/// `realsize` (logical size) that may vastly exceed `size_field` (the
-/// physical/allocated size backing it), with up to 4 inline sparse
-/// `(offset, numbytes)` blocks — mirroring the actual GNU tar on-disk layout
-/// (inline sparse array at byte offset 386, `isextended` at 482, `realsize`
-/// at 483).
-fn gnu_sparse_header(
-    name: &[u8],
-    size_field: u64,
-    realsize: u64,
-    blocks: &[(u64, u64)],
-) -> Vec<u8> {
-    let mut h = vec![0u8; BLOCK];
-    let name_len = name.len().min(100);
-    h[..name_len].copy_from_slice(&name[..name_len]);
-    h[100..108].copy_from_slice(&num_field(0o644, 8));
-    h[108..116].copy_from_slice(&num_field(0, 8));
-    h[116..124].copy_from_slice(&num_field(0, 8));
-    h[124..136].copy_from_slice(&num_field(size_field, 12));
-    h[136..148].copy_from_slice(&num_field(0, 12));
-    h[156] = b'S';
-    h[257..263].copy_from_slice(b"ustar ");
-    h[263..265].copy_from_slice(b" \0");
-    let mut off = 386;
-    for &(offset, numbytes) in blocks.iter().take(4) {
-        h[off..off + 12].copy_from_slice(&num_field(offset, 12));
-        h[off + 12..off + 24].copy_from_slice(&num_field(numbytes, 12));
-        off += 24;
-    }
-    h[482] = 0; // isextended: no additional sparse-header blocks follow
-    h[483..495].copy_from_slice(&num_field(realsize, 12));
-    h[148..156].copy_from_slice(b"        ");
-    let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
-    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    h
-}
-
 /// Builds a complete single-entry TAR whose one GNU sparse entry declares
 /// `realsize` logical bytes backed by exactly one physical block.
 fn sparse_realsize_bomb(realsize: u64) -> Vec<u8> {
     let gap = realsize - BLOCK as u64;
-    let hdr = gnu_sparse_header(
+    let mut out = RawHeader::sparse(
         b"sparsebomb.bin",
         BLOCK as u64,
         realsize,
         &[(gap, BLOCK as u64)],
-    );
-    let mut out = hdr;
+    )
+    .finish()
+    .to_vec();
     out.extend(std::iter::repeat_n(0u8, BLOCK)); // the one backing block
     out.extend(std::iter::repeat_n(0u8, BLOCK * 2)); // end-of-archive trailer
     out
@@ -703,12 +614,14 @@ fn gnu_sparse_entry_with_a_large_hole_is_refused_by_every_entry_point() {
     // size, small or large, reaches the synthetic-byte accounting.
     let gap = 12 * 1024 * 1024u64;
     let real_trailing = 6 * 1024 * 1024u64;
-    let mut bomb = gnu_sparse_header(
+    let mut bomb = RawHeader::sparse(
         b"sparse.bin",
         real_trailing,
         gap + real_trailing,
         &[(gap, real_trailing)],
-    );
+    )
+    .finish()
+    .to_vec();
     pad_to_block(&mut bomb, &vec![b'D'; real_trailing as usize]);
     bomb.extend(std::iter::repeat_n(0u8, BLOCK * 2));
     let config = SecurityConfig::default();
@@ -880,12 +793,13 @@ fn many_sparse_bombs_tar(n: usize, gap: u64) -> Vec<u8> {
     for i in 0..n {
         let name = format!("spam{i}.bin");
         let realsize = BLOCK as u64 + gap;
-        let hdr = gnu_sparse_header(
+        let hdr = RawHeader::sparse(
             name.as_bytes(),
             BLOCK as u64,
             realsize,
             &[(gap, BLOCK as u64)],
-        );
+        )
+        .finish();
         out.extend(hdr);
         out.extend(std::iter::repeat_n(0u8, BLOCK)); // one real backing block
     }

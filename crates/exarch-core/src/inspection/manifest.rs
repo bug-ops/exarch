@@ -13,7 +13,9 @@ use crate::Result;
 use crate::ZipEntryIndex;
 use crate::closed_enum::closed_enum;
 use crate::formats::detect::ArchiveType;
+use crate::inspection::landing::DeclaredSizes;
 use crate::security::Compressed;
+use crate::security::EntrySize;
 use crate::security::RawMode;
 use crate::security::Uncompressed;
 use crate::security::fs_view::LinkKind;
@@ -75,6 +77,7 @@ pub struct ArchiveManifest {
     total_size: u64,
     format: ArchiveType,
     selection: EntrySelection,
+    declared_sizes: DeclaredSizes,
 }
 
 /// The position of an entry in an [`ArchiveManifest`], only obtainable from
@@ -165,6 +168,7 @@ impl ArchiveManifest {
             total_size: 0,
             format,
             selection,
+            declared_sizes: DeclaredSizes::default(),
         }
     }
 
@@ -253,6 +257,28 @@ impl ArchiveManifest {
             .ok_or_else(|| ArchiveError::from(Malformation::TotalSizeOverflow))?;
         self.entries.push(entry);
         Ok(())
+    }
+
+    /// Keeps the uncompressed size the archive declares for the data of the
+    /// symlink or directory at `position`, whose entry carries none.
+    pub(crate) fn record_declared_size(&mut self, position: EntryPosition, size: Uncompressed) {
+        self.declared_sizes.record(position.0, size);
+    }
+
+    /// The uncompressed size extraction checks the ratio of the entry at
+    /// `position` with.
+    pub(crate) fn declared_uncompressed(
+        &self,
+        position: usize,
+        entry: &ArchiveEntry,
+    ) -> Uncompressed {
+        self.declared_sizes.uncompressed(position, entry)
+    }
+
+    /// The sizes extraction checks the ratio of the entry at `position` with.
+    pub(crate) fn declared_size(&self, position: usize, entry: &ArchiveEntry) -> EntrySize {
+        let compressed = entry.compression.entry_compressed_size().map(Compressed);
+        EntrySize::new(self.declared_uncompressed(position, entry), compressed)
     }
 
     /// The position the next added entry takes.

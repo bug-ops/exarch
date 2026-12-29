@@ -11,6 +11,11 @@
 
 use assert_cmd::Command;
 use assert_cmd::cargo::cargo_bin_cmd;
+use exarch_testkit::raw_tar::Magic;
+use exarch_testkit::raw_tar::RawHeader;
+use exarch_testkit::raw_tar::TypeFlag;
+use exarch_testkit::raw_tar::number;
+use exarch_testkit::raw_tar::slot;
 use exarch_testkit::raw_zip::RawEntry;
 use exarch_testkit::raw_zip::RawZip;
 use exarch_testkit::raw_zip::SYMLINK_MODE;
@@ -4396,77 +4401,20 @@ fn test_extract_allowed_extension_inner_dot_is_an_error_and_padding_is_trimmed()
         .stdout(predicate::str::contains("Files skipped: 2"));
 }
 
-/// Encodes `n` as a classic octal numeric field of `width` bytes (including
-/// the trailing NUL), or `None` if it does not fit in `width - 1` digits.
-fn octal_field(n: u64, width: usize) -> Option<Vec<u8>> {
-    let digits = format!("{n:o}").into_bytes();
-    if digits.len() > width - 1 {
-        return None;
-    }
-    let mut out = vec![b'0'; width - 1 - digits.len()];
-    out.extend_from_slice(&digits);
-    out.push(0);
-    Some(out)
-}
-
-/// Encodes `n` as a GNU base-256 numeric field (big-endian, high bit of the
-/// first byte set) — used for values beyond octal's digit capacity.
-fn base256_field(n: u64, width: usize) -> Vec<u8> {
-    let mut out = vec![0u8; width];
-    let bytes = n.to_be_bytes();
-    out[width - bytes.len()..].copy_from_slice(&bytes);
-    out[0] |= 0x80;
-    out
-}
-
-fn num_field(n: u64, width: usize) -> Vec<u8> {
-    octal_field(n, width).unwrap_or_else(|| base256_field(n, width))
-}
-
-/// Builds a raw GNU old-format sparse header (typeflag `'S'`) with a real
-/// inline `(offset, numbytes)` block and a `realsize` at offset 483.
-fn gnu_sparse_header(
-    name: &[u8],
-    size_field: u64,
-    realsize: u64,
-    offset: u64,
-    numbytes: u64,
-) -> Vec<u8> {
-    const BLOCK: usize = 512;
-    let mut h = vec![0u8; BLOCK];
-    let name_len = name.len().min(100);
-    h[..name_len].copy_from_slice(&name[..name_len]);
-    h[100..108].copy_from_slice(&num_field(0o644, 8));
-    h[108..116].copy_from_slice(&num_field(0, 8));
-    h[116..124].copy_from_slice(&num_field(0, 8));
-    h[124..136].copy_from_slice(&num_field(size_field, 12));
-    h[136..148].copy_from_slice(&num_field(0, 12));
-    h[156] = b'S';
-    h[257..263].copy_from_slice(b"ustar ");
-    h[263..265].copy_from_slice(b" \0");
-    h[386..398].copy_from_slice(&num_field(offset, 12));
-    h[398..410].copy_from_slice(&num_field(numbytes, 12));
-    h[482] = 0;
-    h[483..495].copy_from_slice(&num_field(realsize, 12));
-    h[148..156].copy_from_slice(b"        ");
-    let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
-    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    h
-}
-
 /// Builds a raw single-entry TAR with a GNU sparse header declaring a large
 /// hole followed by a real data segment.
 fn gnu_sparse_fixture() -> Vec<u8> {
     const BLOCK: usize = 512;
     let gap = 12 * 1024 * 1024u64;
     let real_trailing = 6 * 1024 * 1024u64;
-    let mut out = gnu_sparse_header(
+    let mut out = RawHeader::sparse(
         b"sparse.bin",
         real_trailing,
         gap + real_trailing,
-        gap,
-        real_trailing,
-    );
+        &[(gap, real_trailing)],
+    )
+    .finish()
+    .to_vec();
     out.extend(std::iter::repeat_n(
         b'D',
         usize::try_from(real_trailing).unwrap(),
@@ -5544,40 +5492,21 @@ fn test_zip_consistency_rejects_unknown_value() {
 /// A TAR holding an old GNU sparse member `hole.bin` (5 stored bytes, real
 /// size 1000, a trailing hole) followed by a regular `after.txt`.
 fn create_sparse_tar(dir: &std::path::Path, slot_after_end: bool) -> PathBuf {
-    fn octal(value: u64) -> [u8; 12] {
-        let mut field = [0u8; 12];
-        field[..11].copy_from_slice(format!("{value:011o}").as_bytes());
-        field
-    }
-    fn seal(header: &mut [u8; 512]) {
-        header[148..156].fill(b' ');
-        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
-        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    }
-    fn header(name: &str, typeflag: u8, size: u64) -> [u8; 512] {
-        let mut header = [0u8; 512];
-        header[..name.len()].copy_from_slice(name.as_bytes());
-        header[100..108].copy_from_slice(b"0000644\0");
-        header[108..116].copy_from_slice(b"0000000\0");
-        header[116..124].copy_from_slice(b"0000000\0");
-        header[124..136].copy_from_slice(&octal(size));
-        header[136..148].copy_from_slice(&octal(0));
-        header[156] = typeflag;
-        header[257..265].copy_from_slice(b"ustar  \0");
-        header
-    }
-
-    let mut sparse = header("hole.bin", b'S', 5);
-    sparse[386..398].copy_from_slice(&octal(0));
-    sparse[398..410].copy_from_slice(&octal(5));
+    let data = slot(number(0), number(5));
+    let hole = slot(number(1000), number(0));
     // The trailing-hole slot, moved behind an unused one when `slot_after_end`.
-    let hole_at = if slot_after_end { 434 } else { 410 };
-    sparse[hole_at..hole_at + 12].copy_from_slice(&octal(1000));
-    sparse[hole_at + 12..hole_at + 24].copy_from_slice(&octal(0));
-    sparse[483..495].copy_from_slice(&octal(1000));
-    seal(&mut sparse);
-    let mut after = header("after.txt", b'0', 5);
-    seal(&mut after);
+    let hole_at = if slot_after_end { 2 } else { 1 };
+    let sparse = RawHeader::new(b"hole.bin", TypeFlag::GnuSparse)
+        .magic(Magic::Gnu)
+        .size(5)
+        .sparse_slot(0, data)
+        .sparse_slot(hole_at, hole)
+        .real_size_field(number(1000))
+        .finish();
+    let after = RawHeader::new(b"after.txt", TypeFlag::Regular)
+        .magic(Magic::Gnu)
+        .size(5)
+        .finish();
 
     let mut bytes = sparse.to_vec();
     bytes.extend_from_slice(b"hello");
@@ -6103,11 +6032,10 @@ fn test_sevenz_list_long_marks_unread_link_targets() {
         );
 }
 
-/// An empty 7z link target is refused by `extract` before the symlink policy
-/// hint, because the CLI's listing pass checks header-known targets whatever
-/// the policy.
+/// The symlink policy precedes an empty 7z link target, as in the library's
+/// extraction.
 #[test]
-fn test_sevenz_empty_link_target_error_precedes_the_symlink_policy_hint() {
+fn test_sevenz_symlink_policy_precedes_an_empty_link_target_error() {
     let temp = TempDir::new().expect("failed to create temp dir");
     let archive = temp.path().join("empty.7z");
     let mut writer = sevenz_rust2::ArchiveWriter::create(&archive).expect("writer");
@@ -6125,10 +6053,16 @@ fn test_sevenz_empty_link_target_error_precedes_the_symlink_policy_hint() {
         .arg(temp.path().join("out"))
         .assert()
         .code(1)
-        .stderr(
-            predicate::str::contains("symlink target is empty")
-                .and(predicate::str::contains("--allow-symlinks").not()),
-        );
+        .stderr(predicate::str::contains("--allow-symlinks"));
+
+    exarch_cmd()
+        .arg("extract")
+        .arg(&archive)
+        .arg(temp.path().join("out"))
+        .arg("--allow-symlinks")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("symlink target is empty"));
 }
 
 /// A 7z symlink target that leaves the destination is blocked and never

@@ -59,7 +59,6 @@ use crate::security::admitted::ValidatedHardlink;
 use crate::security::fs_view::CollisionRecording;
 use crate::security::fs_view::Containment;
 use crate::security::fs_view::FsView as _;
-use crate::security::fs_view::LandingLimits;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::ModelRoot as _;
 use crate::security::fs_view::Node;
@@ -724,9 +723,7 @@ impl<'a, S: EntrySink> SinkTarget<'a, S> {
 
     /// Places `node` at `rel`, returning where it landed.
     fn place(&mut self, rel: &SafePath, node: Node) -> Result<SafePath> {
-        self.tree
-            .project_landing(rel, node, LandingLimits::Enforced)
-            .map_err(place_error)
+        self.tree.project_landing(rel, node).map_err(place_error)
     }
 
     /// The path model entries are validated against.
@@ -949,7 +946,7 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
         }
         let resolved = self
             .tree
-            .project_landing(path, Node::Dir, LandingLimits::Enforced)
+            .project_landing(path, Node::Dir)
             .map_err(|error| match error {
                 PlaceError::Conflict(conflict) if conflict.blocked.is_none() => conflict
                     .occupant
@@ -1024,11 +1021,9 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
                 Occupant::Symlink => {
                     // An unchanged link re-points nothing; any other target is
                     // refused by the tree.
-                    let unchanged = self.tree.project_landing(
-                        link,
-                        Node::Symlink(target.to_path_buf()),
-                        LandingLimits::Enforced,
-                    );
+                    let unchanged = self
+                        .tree
+                        .project_landing(link, Node::Symlink(target.to_path_buf()));
                     return match unchanged {
                         Ok(_) => common::record_duplicate_skip(tally.report, rel),
                         Err(PlaceError::Conflict(_)) => {
@@ -1042,10 +1037,7 @@ impl<S: EntrySink> ExtractTarget for SinkTarget<'_, S> {
         }
 
         let node = Node::Symlink(target.to_path_buf());
-        let resolved = match self
-            .tree
-            .project_landing(link, node.clone(), LandingLimits::Enforced)
-        {
+        let resolved = match self.tree.project_landing(link, node.clone()) {
             Ok(resolved) => resolved,
             // The tree reports a symlink replacing a file as a conflict but
             // does replace it, as the host does; placing it again finds its

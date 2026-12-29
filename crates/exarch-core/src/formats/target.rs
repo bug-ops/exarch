@@ -617,7 +617,10 @@ impl ExtractTarget for HostTarget<'_> {
         let target = self.core.settle_target(
             link.as_path(),
             target,
-            &DiskLinks::Standing(&|path| self.standing_path(link.as_path(), path).ok()),
+            &DiskLinks::Standing {
+                follow: &|path| self.standing_path(link.as_path(), path).ok(),
+                same_file: &|landing, path| self.names_one_file(landing, path),
+            },
         )?;
         let (opened_target, trail) = self.open_checked_target(link.as_path(), target)?;
         let OpenedTarget {
@@ -775,7 +778,14 @@ impl HostTarget<'_> {
     ) -> Result<(OpenedTarget<'t>, Trail)> {
         let record = self.root.created();
         let (opened, trail) = record.walk(|| self.open_hardlink_target(link, target));
-        let opened = opened?;
+        let opened = opened.map_err(|error| match error {
+            ArchiveError::InvalidArchive(Malformation::HardlinkTargetAbsent { .. }) => {
+                let resolved = self.standing_path(link, target.as_path()).ok();
+                self.core
+                    .missing_target(link, target.as_path(), resolved.as_deref())
+            }
+            other => other,
+        })?;
         self.core.require_written_target(
             link,
             target.as_path(),
@@ -832,6 +842,15 @@ impl HostTarget<'_> {
             Some(source) => Err(ambiguous_target(&source.link, &source.target)),
             None => Ok(()),
         }
+    }
+
+    /// Whether `landing` and `target` open one file.
+    fn names_one_file(&self, landing: &Path, target: &Path) -> bool {
+        self.dirs
+            .open_resolved_parent(&self.root, target)
+            .ok()
+            .and_then(|(dir, leaf)| dir.open_read(leaf).ok())
+            .is_some_and(|read| self.names_same_file(landing, &read))
     }
 
     /// Whether `spelling`, a landing the run wrote, names the file `opened`.

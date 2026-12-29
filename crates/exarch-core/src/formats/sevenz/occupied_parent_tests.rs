@@ -217,24 +217,51 @@ fn a_directory_over_a_file_an_earlier_symlink_replaces_extracts() {
     }
 }
 
-/// The pre-pass judges parents against the disk as it is, so unlike TAR and ZIP
-/// 7z refuses an entry below a file that an earlier symlink would replace.
+/// The pre-pass leaves an entry below an earlier symlink to the write, which
+/// finds the link there instead of the file it replaced.
 #[cfg(unix)]
 #[test]
-fn an_entry_below_a_file_a_symlink_would_replace_is_still_refused() {
+fn an_entry_below_a_file_a_symlink_replaces_extracts() {
     let config = SecurityConfig::default().with_allow_symlinks(true);
     for below in [Member::Dir("x/sub"), Member::File("x/f")] {
         let members = [Member::Dir("y"), Member::Link("x", "y"), below];
-        let (_work, outcome) = extract_over_file(
-            Format::SevenZ,
-            &members,
-            "x",
-            ExistingFiles::Overwrite,
-            &config,
-        );
-        let refusal = occupied(&outcome.unwrap_err());
+        for format in [Format::SevenZ, Format::Tar, Format::Zip] {
+            let (work, outcome) =
+                extract_over_file(format, &members, "x", ExistingFiles::Overwrite, &config);
 
-        assert!(refusal.contains("role: Parent"), "{below:?}: {refusal}");
+            outcome.unwrap_or_else(|error| panic!("{format:?}, {below:?}: {error:?}"));
+            assert!(work.path().join("out/x").is_symlink(), "{format:?}");
+        }
+    }
+}
+
+/// A link over a directory that holds something is refused at the link, before
+/// any entry is written and before the entry below it is looked at.
+#[cfg(unix)]
+#[test]
+fn a_link_over_a_directory_is_the_tar_and_zip_refusal_before_any_write() {
+    use Member::Dir;
+    use Member::File;
+    use Member::Link;
+
+    let members = [File("before.txt"), Dir("y"), Link("x", "y"), Dir("x/sub")];
+    let config = SecurityConfig::default().with_allow_symlinks(true);
+    for existing_files in [ExistingFiles::Refuse, ExistingFiles::Overwrite] {
+        let run = |format| extract_over_file(format, &members, "x/sub", existing_files, &config);
+        let (work, sevenz) = run(Format::SevenZ);
+        let sevenz = occupied(&sevenz.unwrap_err());
+
+        assert!(
+            !work.path().join("out/before.txt").exists(),
+            "{existing_files:?}"
+        );
+        for format in [Format::Tar, Format::Zip] {
+            assert_eq!(
+                sevenz,
+                occupied(&run(format).1.unwrap_err()),
+                "{format:?}, {existing_files:?}"
+            );
+        }
     }
 }
 

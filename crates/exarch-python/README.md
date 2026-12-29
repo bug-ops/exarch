@@ -117,8 +117,8 @@ decode raises `InvalidArchiveError`.
 ### Password-Protected Archives
 
 ZIP archives with WinZip AES and 7z archives with AES-256 are read when you pass
-`password` to `extract_archive`, `extract_archive_with_progress`, `list_archive`,
-`verify_archive`, `list_archive_bytes[_with_progress]`,
+`password` to `extract_archive`, `extract_archive_with_progress`, `list_archive[_with_progress]`,
+`verify_archive[_with_progress]`, `list_archive_bytes[_with_progress]`,
 `verify_archive_bytes[_with_progress]`, `extract_archive_to_memory[_with_progress]` or
 `extract_archive_to_callback`. The password must be a `bytearray`: `bytes` and `str` are
 refused with `TypeError` because immutable objects cannot be wiped. exarch wipes
@@ -267,6 +267,15 @@ Extract an archive to the specified directory with security validation.
 | `config` | `SecurityConfig` | Optional security configuration |
 | `options` | `ExtractionOptions` | Optional `ExtractionOptions().with_staging("atomic")` / `.with_existing_files("skip" \| "overwrite" \| "refuse")` |
 
+**Entries written before a conflict stay.** A conflict with what the destination
+already holds (an occupant that `existing_files` lets the entry neither skip nor
+replace, as under `"refuse"`) can be reported only when extraction reaches that
+entry. Entries written before it stay on disk and the error carries
+`writes = "kept"`. Unlike the `exarch` command line tool, the binding does not
+check the destination before the first write. For all-or-nothing extraction into
+a new or empty directory use `ExtractionOptions().with_staging("atomic")`.
+`extract_archive_with_progress` behaves the same way.
+
 **Returns:** `ExtractionReport`
 
 | Attribute | Type | Description |
@@ -341,6 +350,25 @@ result = exarch.extract_archive_with_progress("archive.tar.gz", "/output", progr
 ```
 
 **If `progress` raises** (`KeyboardInterrupt` included), extraction is cancelled: it stops before the next entry and `progress` is not called again. What was written stays on disk, or is rolled back under an atomic `staging`. `progress`'s own exception propagates unchanged, with a `progress_callback_error = True` marker attribute and `writes` plus, while the files remain on disk, `files_extracted`/`bytes_written`/`files_skipped`/`skipped`/`warnings` describing what was written (check the marker before treating the presence of `files_extracted` as a partial-extraction signal, since a genuine partial-extraction failure carries the same attribute names). If extraction failed for its own reason first, the extraction error takes priority — a raising `progress` can never mask a security error such as `SymlinkEscapeError` — and `progress`'s exception is attached as `__cause__` instead of being dropped. `create_archive_with_progress` behaves the same way, discarding the staged archive and attaching no counters.
+
+### `list_archive_with_progress(archive_path, config=None, options=None, destination=None, progress=None, password=None)`
+
+### `verify_archive_with_progress(archive_path, config=None, options=None, progress=None, password=None)`
+
+`list_archive` and `verify_archive` with a `progress` callback
+`(path, total, current, bytes_written)`, called once per entry; `total` is `None`
+when the entry count is not known up front (TAR) and `bytes_written` is always 0.
+A raising callback stops the run before the next entry and its exception
+propagates with `progress_callback_error = True`; if the run failed for its own
+reason first, that error is raised with the callback's exception as `__cause__`.
+
+```python
+import exarch
+
+report = exarch.verify_archive_with_progress(
+    "archive.tar.gz", progress=lambda path, total, current, written: print(current, path)
+)
+```
 
 ### `SecurityConfig`
 

@@ -6,6 +6,10 @@
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
+#[path = "../src/testkit/mod.rs"]
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
+mod testkit;
+
 use std::assert_matches;
 use std::path::Path;
 use std::path::PathBuf;
@@ -20,22 +24,13 @@ use exarch_core::extract_archive;
 use exarch_core::list_archive;
 use exarch_core::verify_archive;
 use tempfile::TempDir;
+use testkit::raw_tar::RawHeader;
 
 fn header(name: &[u8], typeflag: u8, size: usize) -> Vec<u8> {
-    let mut block = [0u8; 512];
-    block[..name.len()].copy_from_slice(name);
-    block[100..108].copy_from_slice(b"0000644\0");
-    block[108..116].copy_from_slice(b"0000000\0");
-    block[116..124].copy_from_slice(b"0000000\0");
-    block[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
-    block[136..148].copy_from_slice(b"00000000000\0");
-    block[156] = typeflag;
-    block[257..263].copy_from_slice(b"ustar\0");
-    block[263..265].copy_from_slice(b"00");
-    block[148..156].copy_from_slice(b"        ");
-    let sum: u32 = block.iter().map(|&b| u32::from(b)).sum();
-    block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    block.to_vec()
+    RawHeader::new(name, typeflag.into())
+        .size(size as u64)
+        .finish()
+        .to_vec()
 }
 
 fn pad(mut bytes: Vec<u8>) -> Vec<u8> {

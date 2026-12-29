@@ -50,8 +50,10 @@ const addon = loadAddon();
 
 // Explicit assignments keep the named exports visible to ESM `import {...}` (cjs-module-lexer).
 module.exports.listArchive = addon.listArchive;
+module.exports.listArchiveWithProgress = addon.listArchiveWithProgress;
 module.exports.createArchive = addon.createArchive;
 module.exports.verifyArchive = addon.verifyArchive;
+module.exports.verifyArchiveWithProgress = addon.verifyArchiveWithProgress;
 module.exports.extractArchive = addon.extractArchive;
 module.exports.listArchiveSync = addon.listArchiveSync;
 module.exports.createArchiveSync = addon.createArchiveSync;

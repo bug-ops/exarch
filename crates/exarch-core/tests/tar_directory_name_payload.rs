@@ -5,6 +5,10 @@
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
+#[path = "../src/testkit/mod.rs"]
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
+mod testkit;
+
 use std::assert_matches;
 use std::io::Write;
 use std::path::Path;
@@ -21,21 +25,19 @@ use exarch_core::verify_archive;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use tempfile::TempDir;
+use testkit::raw_tar::Magic;
+use testkit::raw_tar::RawHeader;
 
 const REGULAR: u8 = b'0';
 const CONTINUOUS: u8 = b'7';
 
 fn entry(name: &str, typeflag: u8, data: &[u8]) -> Vec<u8> {
-    let mut header = tar::Header::new_gnu();
-    header.set_mode(0o644);
-    header.set_size(data.len() as u64);
-    header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
-    header.set_cksum();
-    let mut block = header.as_bytes().to_vec();
-    block[156] = typeflag;
-    block[148..156].fill(b' ');
-    let checksum: u32 = block.iter().map(|&b| u32::from(b)).sum();
-    block[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+    let mut block = RawHeader::new(name.as_bytes(), typeflag.into())
+        .magic(Magic::Gnu)
+        .without_owner()
+        .size(data.len() as u64)
+        .finish()
+        .to_vec();
     block.extend_from_slice(data);
     block.resize(block.len().next_multiple_of(512), 0);
     block

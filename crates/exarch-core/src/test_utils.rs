@@ -11,6 +11,8 @@
 use std::io::Cursor;
 use std::io::Write;
 
+use crate::testkit::raw_tar::RawHeader;
+
 /// Creates a FIFO at `path` with the host `mkfifo`.
 #[cfg(unix)]
 pub(crate) fn make_fifo(path: &std::path::Path) {
@@ -290,26 +292,12 @@ impl Default for ZipTestBuilder {
     }
 }
 
-/// Builds a 512-byte raw ustar TAR header block, bypassing `tar::Header`'s
-/// safety checks (`set_path`/`set_link_name` reject NUL bytes and other
-/// adversarial values) so fixtures for security regression tests can be
-/// constructed byte-for-byte.
+/// A raw ustar header, which takes the NUL bytes and other values that
+/// `tar::Header::set_path` refuses.
 fn raw_tar_header(name: &[u8], size: usize, typeflag: u8) -> [u8; 512] {
-    let mut h = [0u8; 512];
-    let name_len = name.len().min(100);
-    h[..name_len].copy_from_slice(&name[..name_len]);
-    h[100..108].copy_from_slice(b"0000644\0");
-    h[108..116].copy_from_slice(b"0000000\0");
-    h[116..124].copy_from_slice(b"0000000\0");
-    h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
-    h[136..148].copy_from_slice(b"00000000000\0");
-    h[156] = typeflag;
-    h[257..263].copy_from_slice(b"ustar\0");
-    h[263..265].copy_from_slice(b"00");
-    h[148..156].copy_from_slice(b"        ");
-    let checksum: u32 = h.iter().map(|&b| u32::from(b)).sum();
-    h[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
-    h
+    RawHeader::new(name, typeflag.into())
+        .size(size as u64)
+        .finish()
 }
 
 /// Pads `data` to a 512-byte TAR block boundary and appends it to `out`.
@@ -395,6 +383,8 @@ mod tests {
     use super::*;
     use crate::raw_zip::RawEntry;
     use crate::raw_zip::RawZip;
+    use crate::raw_zip::Signature;
+    use crate::raw_zip::Sizes;
 
     #[test]
     fn test_create_test_tar() {
@@ -439,7 +429,7 @@ mod tests {
         ]);
         uncounted.end_count = Some(1);
         let mut descriptor_gap = RawZip::new(vec![
-            RawEntry::stored("a.txt", b"hello").with_descriptor(true, true),
+            RawEntry::stored("a.txt", b"hello").with_descriptor(Signature::Present, Sizes::Zip64),
         ]);
         descriptor_gap.before_directory = gap;
 
@@ -558,6 +548,70 @@ mod tests {
         for (name, zip) in structural_zip_seeds() {
             write_seed("zip", name, &zip.build().bytes);
         }
+    }
+}
+
+#[cfg(test)]
+mod raw_tar_tests {
+    use crate::testkit::raw_tar::Magic;
+    use crate::testkit::raw_tar::RawHeader;
+    use crate::testkit::raw_tar::TypeFlag;
+    use crate::testkit::raw_tar::number;
+
+    fn parsed(block: &[u8; 512]) -> tar::Header {
+        let mut header = tar::Header::new_old();
+        header.as_mut_bytes().copy_from_slice(block);
+        header
+    }
+
+    fn checksum_holds(block: &[u8; 512]) -> bool {
+        let header = parsed(block);
+        let mut blank = *block;
+        blank[148..156].fill(b' ');
+        let sum: u32 = blank.iter().map(|&byte| u32::from(byte)).sum();
+        header.cksum().is_ok_and(|stored| stored == sum)
+    }
+
+    #[test]
+    fn a_header_reads_back_with_a_valid_checksum() {
+        let block = RawHeader::new(b"a.txt", TypeFlag::Symlink)
+            .magic(Magic::Gnu)
+            .size(5)
+            .link_name(b"target")
+            .finish();
+        let header = parsed(&block);
+
+        assert!(checksum_holds(&block));
+        assert_eq!(header.path_bytes().as_ref(), b"a.txt");
+        assert_eq!(header.link_name_bytes().unwrap().as_ref(), b"target");
+        assert_eq!(header.entry_size().unwrap(), 5);
+        assert!(header.as_gnu().is_some());
+    }
+
+    #[test]
+    fn long_names_are_cut_at_the_field() {
+        let block = RawHeader::new(&[b'n'; 120], TypeFlag::Regular)
+            .link_name(&[b't'; 120])
+            .finish();
+        let header = parsed(&block);
+
+        assert_eq!(header.path_bytes().len(), 100);
+        assert_eq!(header.link_name_bytes().unwrap().len(), 100);
+    }
+
+    #[test]
+    fn a_wrong_checksum_is_only_written_on_request() {
+        let block = RawHeader::new(b"a", TypeFlag::Regular)
+            .checksum_field(*b"000000\0 ")
+            .finish();
+
+        assert!(!checksum_holds(&block));
+    }
+
+    #[test]
+    fn a_value_past_eleven_octal_digits_is_base_256() {
+        assert_eq!(&number(0o777_7777_7777), b"77777777777\0");
+        assert_eq!(number(1 << 33), [0x80, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0]);
     }
 }
 

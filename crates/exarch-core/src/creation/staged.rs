@@ -5,6 +5,7 @@
 //! leaves the target path exactly as it was: absent, or holding the previous
 //! archive.
 
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
@@ -20,9 +21,14 @@ use crate::ArchiveError;
 use crate::ConfigProblem;
 use crate::ConfigSetting;
 use crate::CreationWarning;
+use crate::PathModel;
 use crate::Result;
 use crate::STAGING_PREFIX;
+#[cfg(unix)]
+use crate::creation::source::SourceStat;
 use crate::destination_state::parent_or_cwd;
+use crate::formats::file_identity::FileIdentity;
+use crate::formats::file_identity::IdentityCheck;
 use crate::request::Durability;
 use crate::request::OutputPolicy;
 
@@ -103,14 +109,54 @@ fn default_creation_mode(_: &mut Builder<'_, '_>) {}
 /// Archive paths that creation must not add to the archive: the staged file
 /// and the target it will replace.
 ///
-/// Matched by path, not by identity (a file identity is not stable on every
-/// platform): the entry's file name first, then its canonical parent. The name
-/// comparison is case-sensitive, so on a case-insensitive filesystem a target
-/// spelled in another case than its on-disk name is not recognized.
+/// Matched by path: the entry's file name first, then its canonical parent. The
+/// name comparison is case-sensitive. An existing target is also recognized
+/// under another spelling its filesystem treats as the same name (case on
+/// macOS): the names must fold to one [`PathModel::Host`] key and the two
+/// entries must have the same identity, so a hard link of the target under a
+/// different name is still archived. Where there is no identity (Windows) or no
+/// folding (Linux, also on a case-insensitive mount), only the exact name
+/// matches.
 #[derive(Debug)]
 pub(crate) struct ExcludedOutput {
     parent: PathBuf,
     names: Vec<OsString>,
+    replaced: Option<ReplacedTarget>,
+}
+
+/// The entry found at the target before the archive is written.
+#[derive(Debug)]
+struct ReplacedTarget {
+    name_key: OsString,
+    identity: FileIdentity,
+}
+
+impl ReplacedTarget {
+    fn at(target: &Path, name: &OsStr) -> Self {
+        Self {
+            name_key: PathModel::Host.name_key(name).into_owned(),
+            identity: entry_identity(target),
+        }
+    }
+
+    fn may_be_spelled(&self, name: &OsStr) -> bool {
+        PathModel::Host.name_key(name) == self.name_key.as_os_str()
+    }
+
+    fn is_entry(&self, path: &Path) -> bool {
+        entry_identity(path).check(self.identity) == IdentityCheck::Same
+    }
+}
+
+/// The identity of the entry at `path` itself, not of what it links to.
+#[cfg(unix)]
+fn entry_identity(path: &Path) -> FileIdentity {
+    SourceStat::lstat(path).map_or(FileIdentity::Unknown, |stat| stat.identity())
+}
+
+#[cfg(not(unix))]
+const fn entry_identity(_: &Path) -> FileIdentity {
+    FileIdentity::Unknown
 }
 
 impl ExcludedOutput {
@@ -119,6 +165,7 @@ impl ExcludedOutput {
         Self {
             parent: PathBuf::new(),
             names: Vec::new(),
+            replaced: None,
         }
     }
 
@@ -127,7 +174,12 @@ impl ExcludedOutput {
         let Some(name) = path.file_name() else {
             return false;
         };
-        if !self.names.iter().any(|excluded| excluded == name) {
+        let named = self.names.iter().any(|excluded| excluded == name);
+        let respelled = self
+            .replaced
+            .as_ref()
+            .filter(|replaced| !named && replaced.may_be_spelled(name));
+        if !named && respelled.is_none() {
             return false;
         }
         let parent = path
@@ -135,6 +187,7 @@ impl ExcludedOutput {
             .filter(|parent| !parent.is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::canonicalize(parent).is_ok_and(|parent| parent == self.parent)
+            && respelled.is_none_or(|replaced| replaced.is_entry(path))
     }
 }
 
@@ -181,6 +234,8 @@ impl StagedOutput {
 
         let mut builder = Builder::new();
         builder.prefix(STAGING_PREFIX);
+        let replaced =
+            (!matches!(occupant, Occupant::Absent)).then(|| ReplacedTarget::at(&target, name));
         let permissions = match &occupant {
             Occupant::Regular(permissions) => {
                 private_while_writing(&mut builder);
@@ -200,7 +255,11 @@ impl StagedOutput {
             target,
             policy,
             permissions,
-            excluded: ExcludedOutput { parent, names },
+            excluded: ExcludedOutput {
+                parent,
+                names,
+                replaced,
+            },
         })
     }
 
@@ -403,6 +462,23 @@ mod tests {
     ) -> Result<()> {
         io::Write::write_all(staged.parts().0, bytes).unwrap();
         staged.commit(durability).map(drop)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_replaced_target_is_excluded_under_its_on_disk_spelling_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let on_disk = dir.path().join("out.tar");
+        fs::write(&on_disk, b"previous").unwrap();
+        if !dir.path().join("OUT.tar").exists() {
+            return;
+        }
+        fs::hard_link(&on_disk, dir.path().join("kept.tar")).unwrap();
+        let mut out = staged(dir.path(), "OUT.tar", OutputPolicy::Replace).unwrap();
+        let excluded = out.parts().1;
+
+        assert!(excluded.excludes(&on_disk));
+        assert!(!excluded.excludes(&dir.path().join("kept.tar")));
     }
 
     #[test]

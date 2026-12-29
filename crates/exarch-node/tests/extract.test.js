@@ -255,7 +255,7 @@ describe('zip empty entry name', () => {
       fs.writeFileSync(archivePath, emptyNameZip());
 
       await assert.rejects(extractArchive(archivePath, outputDir), { code: 'SECURITY_VIOLATION' });
-      assert.deepStrictEqual(fs.readdirSync(outputDir), []);
+      assert.strictEqual(fs.existsSync(outputDir), false);
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }

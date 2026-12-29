@@ -9,7 +9,7 @@ tags:
   - ffi
   - rust
 created: 2026-05-20
-updated: 2026-12-28
+updated: 2026-12-29
 status: implemented
 related:
   - "[[constitution]]"
@@ -159,7 +159,7 @@ THEN extraction respects those settings
 
 | ID | Requirement | Priority |
 |----|------------|----------|
-| FR-070 | THE SYSTEM SHALL expose Python functions: `extract_archive`, `extract_archive_with_progress`, `create_archive`, `create_archive_with_progress`, `list_archive`, `verify_archive` | must |
+| FR-070 | THE SYSTEM SHALL expose Python functions: `extract_archive`, `extract_archive_with_progress`, `create_archive`, `create_archive_with_progress`, `list_archive`, `list_archive_with_progress`, `verify_archive`, `verify_archive_with_progress` | must |
 | FR-071 | ALL Python functions SHALL accept `str` or `pathlib.Path` for path arguments | must |
 | FR-072 | WHEN paths contain null bytes or exceed 4096 bytes, THE SYSTEM SHALL raise `SecurityViolationError` (via the shared `exarch_core::BoundaryPath::parse()` (replaced `validate_raw_path_str`, #927) and the existing `convert_error()` path) at the Python boundary before calling into Rust (v0.6.0, #406 — previously a bare `ValueError`) | must |
 | FR-073 | WHEN no Python progress callback is provided, THE SYSTEM SHALL release the GIL during extraction/creation | must |
@@ -219,6 +219,8 @@ THEN extraction respects those settings
 | FR-127 | THE Python functions of [[020-reader-sink-and-in-memory-api/spec]] SHALL keep their optional tail positional or keyword and SHALL raise `TypeError` for an unknown keyword and for a surplus positional argument, unlike Node, which groups the same tail into one `args` object ([[007-node-bindings/spec]] FR-138, FR-140): Python signatures name and check every parameter natively, so no grouping object is needed. This asymmetry is intended and no code change follows from it (#1393) | must |
 | FR-128 | `CreationConfig.with_strip_prefix(path-like | None)` and the property `strip_prefix` SHALL map to core `with_strip_prefix` with the boundary checks of other paths (null byte, length); `None`, the default, strips nothing (#1552) | must |
 | FR-129 | THE module SHALL support free-threaded CPython with the GIL disabled: CI runs the test suite on 3.14t and 3.15t, including concurrent use of one `bytes` object, a `bytearray` mutated during extraction, one shared config and progress callbacks, and the package carries the free-threading classifier (#1585). Extraction on a thread with a very small stack (128 KiB) can crash the process, a known gap (#1597) | must |
+| FR-130 | `list_archive_with_progress(archive_path, config, options, destination, progress, password)` and `verify_archive_with_progress(archive_path, config, options, progress, password)` SHALL return the same result as the plain function and call `progress` `(path, total, current, bytes_written)` once per entry, `total` being `None` while the entry count is unknown and `bytes_written` always 0; an exception from `progress` stops the run at the next entry and propagates, unless core failed first, then it is chained as `__cause__`; `progress=None` equals the plain function (#1553) | must |
+| FR-131 | The docstrings and README SHALL state that extraction does not check the destination before the first write, so a conflict with an existing occupant can be raised after earlier entries are written and stay on disk, and SHALL point to atomic staging for all-or-nothing extraction (#1562) | must |
 
 ## 4. Non-Functional Requirements
 

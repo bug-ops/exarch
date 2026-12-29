@@ -7,6 +7,8 @@
 
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
+use crate::sink_support::testkit::raw_tar::Magic;
+use crate::sink_support::testkit::raw_tar::RawHeader;
 use crate::sink_support::testkit::raw_zip::RawEntry;
 use crate::sink_support::testkit::raw_zip::RawZip;
 use exarch_core::ArchiveError;
@@ -81,38 +83,10 @@ impl TarTestBuilder {
 }
 
 fn raw_header(path: &[u8], size: usize, typeflag: u8) -> [u8; 512] {
-    let mut header = [0u8; 512];
-
-    // Filename: first 100 bytes (null-padded)
-    let path_len = path.len().min(100);
-    header[..path_len].copy_from_slice(&path[..path_len]);
-
-    // Mode "0000644\0"
-    header[100..108].copy_from_slice(b"0000644\0");
-    // UID / GID "0000000\0"
-    header[108..116].copy_from_slice(b"0000000\0");
-    header[116..124].copy_from_slice(b"0000000\0");
-
-    // Size in 11-digit octal + null
-    let size_str = format!("{size:011o}\0");
-    header[124..136].copy_from_slice(size_str.as_bytes());
-
-    // mtime (zero timestamp)
-    header[136..148].copy_from_slice(b"00000000000\0");
-
-    header[156] = typeflag;
-
-    // POSIX ustar magic + version
-    header[257..263].copy_from_slice(b"ustar ");
-    header[263..265].copy_from_slice(b" \0");
-
-    // Checksum: sum of all bytes with the checksum field treated as spaces
-    header[148..156].copy_from_slice(b"        ");
-    let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
-    // Format: 6-digit octal, NUL, space
-    let ck_str = format!("{checksum:06o}\0 ");
-    header[148..156].copy_from_slice(ck_str.as_bytes());
-    header
+    RawHeader::new(path, typeflag.into())
+        .magic(Magic::Gnu)
+        .size(size as u64)
+        .finish()
 }
 
 fn push_padded(out: &mut Vec<u8>, data: &[u8]) {

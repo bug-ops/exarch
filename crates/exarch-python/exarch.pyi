@@ -1894,6 +1894,14 @@ def extract_archive(
     configuration that blocks symlinks, hardlinks, absolute paths, and
     enforces resource quotas.
 
+    A conflict with what the destination already holds (an occupant that the
+    existing-files policy lets the entry neither skip nor replace, as under
+    "refuse") can be reported only when extraction reaches that entry. Entries
+    written before it stay on disk (writes == "kept"). Unlike the exarch command
+    line tool, this function does not check the destination before the first
+    write. For all-or-nothing extraction into a new or empty directory use
+    ExtractionOptions().with_staging("atomic").
+
     Args:
         archive_path: Path to the archive file (str or pathlib.Path)
         output_dir: Directory where files will be extracted (str or pathlib.Path)
@@ -1957,6 +1965,9 @@ def extract_archive_with_progress(
 ) -> ExtractionReport:
     """
     Extract an archive to the specified directory with progress reporting.
+
+    An occupied destination is handled as in extract_archive: entries written
+    before it stay on disk unless staging is atomic.
 
     Args:
         archive_path: Path to the archive file (str or pathlib.Path)
@@ -2161,6 +2172,29 @@ def list_archive(
     """
     ...
 
+def list_archive_with_progress(
+    archive_path: str | Path,
+    config: SecurityConfig | None = None,
+    options: ListOptions | None = None,
+    destination: str | Path | None = None,
+    progress: ProgressCallbackFn | None = None,
+    password: bytearray | None = None,
+) -> ArchiveManifest:
+    """
+    List archive contents without extracting, reporting progress.
+
+    Same as list_archive, plus a callback invoked once per entry with
+    (path, total, current, bytes_written); total is None for TAR and
+    bytes_written is always 0. The other arguments are as in list_archive.
+
+    Raises:
+        Whatever progress itself raises: it cancels the listing before the next
+        entry and the exception carries progress_callback_error = True. If
+        listing failed for its own reason first, the core error is raised with
+        the callback's exception chained as __cause__.
+    """
+    ...
+
 def verify_archive(
     archive_path: str | Path,
     config: SecurityConfig | None = None,
@@ -2196,6 +2230,28 @@ def verify_archive(
         InvalidArchiveError: With the integrity check on, a TAR entry whose
             content fails to decode (a resource limit or I/O failure while
             decoding raises its own typed error)
+    """
+    ...
+
+def verify_archive_with_progress(
+    archive_path: str | Path,
+    config: SecurityConfig | None = None,
+    options: VerificationOptions | None = None,
+    progress: ProgressCallbackFn | None = None,
+    password: bytearray | None = None,
+) -> VerificationReport:
+    """
+    Verify archive security, reporting progress.
+
+    Same as verify_archive, plus a callback invoked once per entry with
+    (path, total, current, bytes_written); total is None for TAR and
+    bytes_written is always 0. The other arguments are as in verify_archive.
+
+    Raises:
+        Whatever progress itself raises: it cancels the verification before the
+        next entry and the exception carries progress_callback_error = True. If
+        verification errored for its own reason first, the core error is raised
+        with the callback's exception chained as __cause__.
     """
     ...
 

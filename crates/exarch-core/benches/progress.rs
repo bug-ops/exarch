@@ -10,9 +10,9 @@ use criterion::criterion_group;
 use criterion::criterion_main;
 use exarch_core::CreateRequest;
 use exarch_core::CreationConfig;
+use exarch_core::Durability;
 use exarch_core::OutputFile;
 use exarch_core::ProgressCallback;
-use exarch_core::create_archive;
 use std::fs;
 use std::hint::black_box;
 use std::path::Path;
@@ -61,133 +61,58 @@ fn create_test_directory(temp: &TempDir, file_count: usize, file_size: usize) {
     }
 }
 
-fn benchmark_tar_no_progress(c: &mut Criterion) {
+/// The callback a benchmark leg attaches; nothing else differs between legs.
+#[derive(Clone, Copy)]
+enum Callback {
+    None,
+    Noop,
+    Counting,
+}
+
+fn benchmark_creation_progress(c: &mut Criterion) {
     let source = TempDir::new().unwrap();
     create_test_directory(&source, 100, 1024); // 100 files, 1 KB each
 
     let config = CreationConfig::default();
 
-    c.bench_function("tar_creation_no_progress", |b| {
-        b.iter(|| {
-            let output = TempDir::new().unwrap();
-            let archive = output.path().join("test.tar");
-            black_box(create_archive(&archive, &[source.path()], &config).unwrap());
-        });
-    });
+    for extension in ["tar", "zip"] {
+        for (label, callback) in [
+            ("no_progress", Callback::None),
+            ("noop_progress", Callback::Noop),
+            ("counting_progress", Callback::Counting),
+        ] {
+            let file_name = format!("test.{extension}");
+            c.bench_function(&format!("{extension}_creation_{label}"), |b| {
+                b.iter(|| {
+                    let output = TempDir::new().unwrap();
+                    let archive = output.path().join(&file_name);
+                    let mut noop = NoOpProgress;
+                    let mut counting = CountingProgress {
+                        entries: 0,
+                        bytes: 0,
+                    };
+                    let request = CreateRequest::new(&config);
+                    let request = match callback {
+                        Callback::None => request,
+                        Callback::Noop => request.with_progress(&mut noop),
+                        Callback::Counting => request.with_progress(&mut counting),
+                    };
+                    // Unsynced: an fsync per iteration would hide the callback
+                    // cost.
+                    black_box(
+                        request
+                            .create(
+                                &OutputFile::create_new(&archive)
+                                    .with_durability(Durability::Unsynced),
+                                &[source.path()],
+                            )
+                            .unwrap(),
+                    );
+                });
+            });
+        }
+    }
 }
 
-fn benchmark_tar_with_noop_progress(c: &mut Criterion) {
-    let source = TempDir::new().unwrap();
-    create_test_directory(&source, 100, 1024); // 100 files, 1 KB each
-
-    let config = CreationConfig::default();
-
-    c.bench_function("tar_creation_noop_progress", |b| {
-        b.iter(|| {
-            let output = TempDir::new().unwrap();
-            let archive = output.path().join("test.tar");
-            let mut progress = NoOpProgress;
-            black_box(
-                CreateRequest::new(&config)
-                    .with_progress(&mut progress)
-                    .create(&OutputFile::replace(&archive), &[source.path()])
-                    .unwrap(),
-            );
-        });
-    });
-}
-
-fn benchmark_tar_with_counting_progress(c: &mut Criterion) {
-    let source = TempDir::new().unwrap();
-    create_test_directory(&source, 100, 1024); // 100 files, 1 KB each
-
-    let config = CreationConfig::default();
-
-    c.bench_function("tar_creation_counting_progress", |b| {
-        b.iter(|| {
-            let output = TempDir::new().unwrap();
-            let archive = output.path().join("test.tar");
-            let mut progress = CountingProgress {
-                entries: 0,
-                bytes: 0,
-            };
-            black_box(
-                CreateRequest::new(&config)
-                    .with_progress(&mut progress)
-                    .create(&OutputFile::replace(&archive), &[source.path()])
-                    .unwrap(),
-            );
-        });
-    });
-}
-
-fn benchmark_zip_no_progress(c: &mut Criterion) {
-    let source = TempDir::new().unwrap();
-    create_test_directory(&source, 100, 1024); // 100 files, 1 KB each
-
-    let config = CreationConfig::default();
-
-    c.bench_function("zip_creation_no_progress", |b| {
-        b.iter(|| {
-            let output = TempDir::new().unwrap();
-            let archive = output.path().join("test.zip");
-            black_box(create_archive(&archive, &[source.path()], &config).unwrap());
-        });
-    });
-}
-
-fn benchmark_zip_with_noop_progress(c: &mut Criterion) {
-    let source = TempDir::new().unwrap();
-    create_test_directory(&source, 100, 1024); // 100 files, 1 KB each
-
-    let config = CreationConfig::default();
-
-    c.bench_function("zip_creation_noop_progress", |b| {
-        b.iter(|| {
-            let output = TempDir::new().unwrap();
-            let archive = output.path().join("test.zip");
-            let mut progress = NoOpProgress;
-            black_box(
-                CreateRequest::new(&config)
-                    .with_progress(&mut progress)
-                    .create(&OutputFile::replace(&archive), &[source.path()])
-                    .unwrap(),
-            );
-        });
-    });
-}
-
-fn benchmark_zip_with_counting_progress(c: &mut Criterion) {
-    let source = TempDir::new().unwrap();
-    create_test_directory(&source, 100, 1024); // 100 files, 1 KB each
-
-    let config = CreationConfig::default();
-
-    c.bench_function("zip_creation_counting_progress", |b| {
-        b.iter(|| {
-            let output = TempDir::new().unwrap();
-            let archive = output.path().join("test.zip");
-            let mut progress = CountingProgress {
-                entries: 0,
-                bytes: 0,
-            };
-            black_box(
-                CreateRequest::new(&config)
-                    .with_progress(&mut progress)
-                    .create(&OutputFile::replace(&archive), &[source.path()])
-                    .unwrap(),
-            );
-        });
-    });
-}
-
-criterion_group!(
-    benches,
-    benchmark_tar_no_progress,
-    benchmark_tar_with_noop_progress,
-    benchmark_tar_with_counting_progress,
-    benchmark_zip_no_progress,
-    benchmark_zip_with_noop_progress,
-    benchmark_zip_with_counting_progress
-);
+criterion_group!(benches, benchmark_creation_progress);
 criterion_main!(benches);

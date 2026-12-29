@@ -192,6 +192,12 @@ impl DestDir {
     /// if the directory cannot be created, and any error of [`DestDir::new`]
     /// if validation fails.
     pub fn new_or_create(path: impl Into<PathBuf>) -> Result<Self> {
+        Self::new_or_create_recording(path).map(|(dest, _)| dest)
+    }
+
+    /// [`new_or_create`](Self::new_or_create) that also says which directories
+    /// it made, for a run that removes them when it fails.
+    pub(crate) fn new_or_create_recording(path: impl Into<PathBuf>) -> Result<(Self, CreatedDirs)> {
         let path = path.into();
         let created = CreatedDirs::create(&path).map_err(|e| {
             if path.metadata().is_ok_and(|metadata| !metadata.is_dir()) {
@@ -200,7 +206,13 @@ impl DestDir {
                 ArchiveError::destination_not_accessible(&path, DestinationStep::Create, e)
             }
         })?;
-        Self::new(path).inspect_err(|_| created.remove())
+        match Self::new(path) {
+            Ok(dest) => Ok((dest, created)),
+            Err(error) => {
+                created.remove();
+                Err(error)
+            }
+        }
     }
 
     /// Returns the path as a `&Path`.

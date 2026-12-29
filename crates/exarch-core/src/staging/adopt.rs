@@ -250,9 +250,12 @@ mod imp {
         /// The adoption of a root made for an absent destination, with the
         /// mode a new directory gets under the umask and `captured`: the ACL
         /// a directory made at the destination's path was given.
+        ///
+        /// The owner also gets write and search permission, as on the parents
+        /// a run creates, so the published destination is usable.
         fn fresh(mode: DirMode, captured: AclPlan) -> Self {
             Self {
-                mode,
+                mode: mode.with_owner_create(),
                 origin: RootOrigin::Fresh { captured },
             }
         }

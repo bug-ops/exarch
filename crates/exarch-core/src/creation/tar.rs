@@ -9,6 +9,8 @@ use crate::Result;
 use crate::Skip;
 #[cfg(not(unix))]
 use crate::SkipKind;
+#[cfg(not(unix))]
+use crate::UnixTime;
 use crate::creation::config::CreationConfig;
 use crate::creation::open::Opened;
 use crate::creation::open::VerifiedSource;
@@ -131,8 +133,8 @@ fn add_directory_to_tar<W: Write>(
     header.set_entry_type(tar::EntryType::Directory);
     header.set_size(0);
 
-    if config.permissions.preserves() {
-        set_permissions(&mut header, stat);
+    let pre_epoch_mtime = if config.permissions.preserves() {
+        set_permissions(&mut header, stat)
     } else {
         // Deterministic, traversable default (mirrors tar-rs's
         // `HeaderMode::Deterministic` and the `zip` crate's directory
@@ -143,9 +145,11 @@ fn add_directory_to_tar<W: Write>(
         header.set_uid(0);
         header.set_gid(0);
         header.set_mtime(0);
-    }
+        None
+    };
 
     header.set_cksum();
+    append_mtime_record(builder, pre_epoch_mtime)?;
     builder.append_data(&mut header, archive_path, std::io::empty())?;
 
     report.directories_added = report.directories_added.saturating_add(1);
@@ -170,9 +174,12 @@ fn add_file_to_tar_with_progress_impl<W: Write>(
     header.set_size(size);
     header.set_cksum();
 
-    if config.permissions.preserves() {
-        set_permissions(&mut header, &stat);
-    }
+    let pre_epoch_mtime = if config.permissions.preserves() {
+        set_permissions(&mut header, &stat)
+    } else {
+        None
+    };
+    append_mtime_record(builder, pre_epoch_mtime)?;
 
     let mut fault = None;
     let appended = {
@@ -221,28 +228,40 @@ fn add_symlink_to_tar<W: Write>(
         .record(Skip::new(SkipKind::SymlinkUnsupported, link_path))
 }
 
-/// Sets file permissions in TAR header from the stat.
+/// Sets file permissions in TAR header from the stat, and returns the
+/// modification time the header cannot hold (see [`set_mtime`]).
 #[cfg(unix)]
-fn set_permissions(header: &mut Header, stat: &SourceStat) {
+fn set_permissions(header: &mut Header, stat: &SourceStat) -> Option<i64> {
     header.set_mode(stat.mode() & 0o7777);
     header.set_uid(u64::from(stat.uid()));
     header.set_gid(u64::from(stat.gid()));
-    // mtime can be negative for dates before epoch, clamp to 0
-    header.set_mtime(u64::try_from(stat.mtime()).unwrap_or_default());
+    set_mtime(header, stat.mtime())
 }
 
 #[cfg(not(unix))]
-fn set_permissions(header: &mut Header, stat: &SourceStat) {
+fn set_permissions(header: &mut Header, stat: &SourceStat) -> Option<i64> {
     // On non-Unix platforms, set basic permissions
     let mode = if stat.readonly() { 0o444 } else { 0o644 };
     header.set_mode(mode);
 
-    // Set modification time
-    if let Some(modified) = stat.modified()
-        && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
-    {
-        header.set_mtime(duration.as_secs());
+    let millis = UnixTime::from(stat.modified()?).as_millis();
+    set_mtime(header, i64::try_from(millis.div_euclid(1000)).ok()?)
+}
+
+/// Sets the header's time field. It holds no time before 1970, so for such a
+/// time the field is 0 and the seconds are returned for a PAX `mtime` record.
+fn set_mtime(header: &mut Header, seconds: i64) -> Option<i64> {
+    let field = u64::try_from(seconds);
+    header.set_mtime(field.unwrap_or_default());
+    field.is_err().then_some(seconds)
+}
+
+/// Writes the PAX `mtime` record of the entry appended next, if it needs one.
+fn append_mtime_record<W: Write>(builder: &mut Builder<W>, seconds: Option<i64>) -> Result<()> {
+    if let Some(seconds) = seconds {
+        builder.append_pax_extensions([("mtime", seconds.to_string().as_bytes())])?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -258,6 +277,17 @@ mod tests {
     use std::assert_matches;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_time_before_1970_leaves_the_field_zero_and_needs_a_record() {
+        let mut header = Header::new_gnu();
+
+        assert_eq!(set_mtime(&mut header, -1), Some(-1));
+        assert_eq!(header.mtime().unwrap(), 0);
+        assert_eq!(set_mtime(&mut header, 0), None);
+        assert_eq!(set_mtime(&mut header, 7), None);
+        assert_eq!(header.mtime().unwrap(), 7);
+    }
 
     #[test]
     fn test_create_tar_single_file() {

@@ -636,9 +636,12 @@ mod tests {
         use crate::SecurityConfig;
         use crate::raw_zip::RawEntry;
         use crate::raw_zip::RawZip;
+        use crate::raw_zip::Signature;
+        use crate::raw_zip::Sizes;
 
         let payload = vec![b'x'; 200];
-        let mut entry = RawEntry::stored("a.txt", &payload).with_descriptor(true, false);
+        let mut entry =
+            RawEntry::stored("a.txt", &payload).with_descriptor(Signature::Present, Sizes::Zip32);
         entry.method = 8;
         entry.data = deflate(&payload);
         let compressed = entry.data.len() as u64;

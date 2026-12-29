@@ -49,6 +49,26 @@ def test_list_archive_bytes_with_progress_takes_options_format_progress():
     assert seen == ["a.txt"]
 
 
+def test_list_and_verify_with_progress_take_the_plain_arguments_then_progress(tmp_path):
+    archive = tmp_path / "a.tar"
+    archive.write_bytes(_tar())
+    seen = []
+
+    def record(*args):
+        seen.append(args[0])
+
+    manifest = exarch.list_archive_with_progress(
+        archive, exarch.SecurityConfig(), exarch.ListOptions(), tmp_path, record, None
+    )
+    report = exarch.verify_archive_with_progress(
+        archive, exarch.SecurityConfig(), exarch.VerificationOptions(), record, None
+    )
+
+    assert manifest.format == "Tar"
+    assert report.is_safe
+    assert seen == ["a.txt", "a.txt"]
+
+
 def test_verify_archive_bytes_with_progress_takes_options_format_progress():
     seen = []
     report = exarch.verify_archive_bytes_with_progress(

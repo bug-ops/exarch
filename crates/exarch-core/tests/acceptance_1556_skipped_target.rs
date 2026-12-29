@@ -23,10 +23,8 @@ use link_views::config;
 use link_views::refusal;
 use link_views::run;
 use sink_support::tar_archive;
-use sink_support::tar_dir;
 use sink_support::tar_file;
 use sink_support::tar_hardlink;
-use sink_support::tar_symlink;
 
 const LEFT_OUT: Refusal = Refusal {
     code: ErrorCode::SecurityViolation,
@@ -83,56 +81,64 @@ fn an_occupant_at_a_left_out_target_does_not_change_the_reason() {
     }
 }
 
-/// Every view refuses the archive for a left-out target, naming `why`.
-#[track_caller]
-fn assert_left_out(entries: &[Vec<u8>], config: &SecurityConfig, why: &str) {
-    let views = run(Format::Tar, &tar_archive(entries), config);
+/// Extraction on a host without symlinks refuses the archive link first.
+#[cfg(unix)]
+mod through_archive_links {
+    use super::*;
+    use sink_support::tar_dir;
+    use sink_support::tar_symlink;
 
-    views.assert_refused(why, &LEFT_OUT);
-    let error = views.extract.as_ref().unwrap_err();
-    assert!(error.to_string().contains(why), "{error}");
-}
+    /// Every view refuses the archive for a left-out target, naming `why`.
+    #[track_caller]
+    fn assert_left_out(entries: &[Vec<u8>], config: &SecurityConfig, why: &str) {
+        let views = run(Format::Tar, &tar_archive(entries), config);
 
-/// The selection is named for a target it leaves out behind an archive link
-/// (#1619).
-#[test]
-fn a_link_through_a_symlink_to_an_unselected_file_names_the_selection() {
-    let entries = [
-        tar_dir("d/"),
-        tar_file("d/f.txt", b"data"),
-        tar_symlink("s", "d"),
-        tar_hardlink("h.txt", "s/f.txt"),
-    ];
-    let config = config().try_add_exclude("d/f.txt").unwrap();
+        views.assert_refused(why, &LEFT_OUT);
+        let error = views.extract.as_ref().unwrap_err();
+        assert!(error.to_string().contains(why), "{error}");
+    }
 
-    assert_left_out(&entries, &config, "selection");
-}
+    /// The selection is named for a target it leaves out behind an archive link
+    /// (#1619).
+    #[test]
+    fn a_link_through_a_symlink_to_an_unselected_file_names_the_selection() {
+        let entries = [
+            tar_dir("d/"),
+            tar_file("d/f.txt", b"data"),
+            tar_symlink("s", "d"),
+            tar_hardlink("h.txt", "s/f.txt"),
+        ];
+        let config = config().try_add_exclude("d/f.txt").unwrap();
 
-/// A target skipped under one spelling of an archive link is found under the
-/// other (#1619).
-#[test]
-fn a_link_to_a_file_skipped_behind_a_symlink_names_the_allowlist() {
-    let entries = [
-        tar_dir("d/"),
-        tar_symlink("s", "d"),
-        tar_file("s/f", b"data"),
-        tar_hardlink("h.txt", "d/f"),
-    ];
+        assert_left_out(&entries, &config, "selection");
+    }
 
-    assert_left_out(&entries, &txt_only(), "extension");
-}
+    /// A target skipped under one spelling of an archive link is found under
+    /// the other (#1619).
+    #[test]
+    fn a_link_to_a_file_skipped_behind_a_symlink_names_the_allowlist() {
+        let entries = [
+            tar_dir("d/"),
+            tar_symlink("s", "d"),
+            tar_file("s/f", b"data"),
+            tar_hardlink("h.txt", "d/f"),
+        ];
 
-/// A file left out under an archive link's own spelling is found by the real
-/// place of a target (#1619).
-#[test]
-fn a_link_to_a_file_unselected_behind_a_symlink_names_the_selection() {
-    let entries = [
-        tar_file("a/b", b"data"),
-        tar_symlink("a", "c"),
-        tar_dir("c/"),
-        tar_hardlink("b", "c/b"),
-    ];
-    let config = config().try_add_exclude("a/b").unwrap();
+        assert_left_out(&entries, &txt_only(), "extension");
+    }
 
-    assert_left_out(&entries, &config, "selection");
+    /// A file left out under an archive link's own spelling is found by the
+    /// real place of a target (#1619).
+    #[test]
+    fn a_link_to_a_file_unselected_behind_a_symlink_names_the_selection() {
+        let entries = [
+            tar_file("a/b", b"data"),
+            tar_symlink("a", "c"),
+            tar_dir("c/"),
+            tar_hardlink("b", "c/b"),
+        ];
+        let config = config().try_add_exclude("a/b").unwrap();
+
+        assert_left_out(&entries, &config, "selection");
+    }
 }

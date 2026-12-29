@@ -6062,7 +6062,11 @@ fn test_sevenz_symlink_policy_precedes_an_empty_link_target_error() {
         .arg("--allow-symlinks")
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("symlink target is empty"));
+        .stderr(predicate::str::contains(if cfg!(unix) {
+            "symlink target is empty"
+        } else {
+            "symlinks are not supported on this platform"
+        }));
 }
 
 /// A 7z symlink target that leaves the destination is blocked and never

@@ -307,6 +307,24 @@ impl ProbePath {
     }
 }
 
+/// Whether the volume holding `dir` keeps two names that differ in case
+/// apart; `None` when it cannot be asked.
+#[cfg(target_os = "macos")]
+pub(crate) fn keeps_case(dir: &Path) -> Option<bool> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `path` is a valid C string for the duration of the call, which
+    // only reads it.
+    #[expect(unsafe_code, reason = "calls libc::pathconf on a valid C string")]
+    let answer = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+    match answer {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

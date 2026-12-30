@@ -83,7 +83,10 @@ use crate::reader::decode_tar_stream;
 use crate::staging::extract_staged;
 
 pub(crate) mod destination;
-mod redirect;
+mod dry_run;
+#[cfg(test)]
+#[cfg(unix)]
+mod gate;
 
 /// The most decoded TAR bytes a list pass keeps for extraction (256 MiB).
 ///
@@ -267,6 +270,13 @@ closed_enum! {
         /// target is not recorded or differs from the existing one. A file at a
         /// file or symlink landing is replaced, and a symlink with the same
         /// recorded target is skipped.
+        ///
+        /// A listing told the run keeps what exists
+        /// ([`ExistingFiles::Skip`]) is checked for that run instead, which
+        /// skips those occupants. This holds only on unix with symlinks
+        /// allowed; elsewhere they are refused. A listing told no policy is
+        /// checked for an overwrite run, but a refusal of the destination is
+        /// lifted only when a skip run completes too.
         Replaceable => "replaceable",
     }
 }
@@ -320,6 +330,8 @@ pub struct ListedArchive {
     config: Box<SecurityConfig>,
     reuse: DecodeReuse,
     credentials: Credentials,
+    /// The existing-files policy the listing was told the run uses.
+    existing_files: Option<ExistingFiles>,
 }
 
 impl std::fmt::Debug for ListedArchive {
@@ -360,6 +372,25 @@ impl ListedArchive {
     /// existing symlink would be followed out of `dest` or a symlink landing
     /// over an existing symlink has an unread or different archive target.
     ///
+    /// [`DestinationCheck::Replaceable`] answers for an overwrite run unless
+    /// [`ListOptions::existing_files`](crate::ListOptions::existing_files)
+    /// declared [`ExistingFiles::Skip`], which extraction also defaults to.
+    /// Where an earlier entry may change what a later path leads to, the run is
+    /// replayed without writing, and passes if the replay completes. A
+    /// destination that already refuses an entry passes that way only on unix
+    /// with symlinks allowed, so a declared `Skip` can still refuse what such a
+    /// run would complete elsewhere. With no declared policy, such a refusal is
+    /// lifted only when an overwrite and a skip replay both complete; declare
+    /// [`ExistingFiles::Overwrite`] to be checked for that run alone.
+    ///
+    /// A replay may look up only so many names, a number that grows with the
+    /// entries of the archive. One that needs more decides nothing, and the
+    /// verdict is the one reached without it, except that a symlink entry
+    /// written below the name of a symlink entry is still refused, from the
+    /// names in the archive. A run that keeps what exists passes over that
+    /// upper link where a directory stands, so it is refused only if no earlier
+    /// entry names a directory as the link is named.
+    ///
     /// The check is advisory: the write itself decides again, so a path that
     /// appears after the check is still handled by
     /// [`ExistingFiles`].
@@ -369,13 +400,22 @@ impl ListedArchive {
     /// [`ArchiveError::DestinationOccupied`](crate::ArchiveError::DestinationOccupied)
     /// for an occupied landing; the typed symlink refusal the write phase gives
     /// for a symlink among the parents or at a landing, or for a symlink entry
-    /// below a symlink the archive makes; the I/O error of a path
+    /// below a symlink the archive makes; the refusal of a hardlink whose
+    /// target the run does not write; any other refusal the replayed run
+    /// reaches; the I/O error of a path
     /// that could not be inspected, which is never reported as a refusal; or
     /// [`ConfigProblem::NotADirectory`](crate::ConfigProblem::NotADirectory)
     /// when `dest` exists and is not a directory. A destination that does not
-    /// exist passes.
+    /// exist passes, unless an archive without symlinks has a hardlink whose
+    /// target extraction refuses.
     pub fn check_destination(&self, dest: &Path, check: DestinationCheck) -> Result<()> {
-        destination::check(&self.manifest, &self.config, dest, check)
+        destination::check(
+            &self.manifest,
+            &self.config,
+            dest,
+            check,
+            self.existing_files,
+        )
     }
 
     /// What the list pass found in the archive.
@@ -682,6 +722,7 @@ fn list_with_limit(
         config: Box::new(config.clone()),
         reuse,
         credentials,
+        existing_files: run.options.existing_files,
     })
 }
 

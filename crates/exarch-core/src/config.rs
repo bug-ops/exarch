@@ -2527,7 +2527,9 @@ pub struct ListOptions {
     /// and [`for_extraction_into`](crate::ListRequest::for_extraction_into)
     /// read it: a listing that fails reports the first refusal extraction
     /// raises, and past an entry that repeats a path, or at an occupied
-    /// destination path, only the policy tells what that is. A staged
+    /// destination path, only the policy tells what that is.
+    /// [`ListedArchive::check_destination`](crate::ListedArchive::check_destination)
+    /// checks the run this policy describes. A staged
     /// [`Staging::Atomic`] extraction applies
     /// [`ExistingFiles::Refuse`] where it was given [`ExistingFiles::Skip`].
     pub existing_files: Option<ExistingFiles>,

@@ -52,7 +52,7 @@ use crate::pattern::PatternList;
 use crate::pattern::normalized;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::MAX_SYMLINK_HOPS;
-use crate::security::fs_view::PathModel;
+use crate::security::fs_view::NameRule;
 use crate::security::hardlink::NotExtractedTarget;
 use crate::security::hardlink::hardlink_target_missing;
 use crate::security::validator::NodeKind;
@@ -68,11 +68,11 @@ fn normal_components(raw: &Path) -> PathBuf {
         .collect()
 }
 
-/// `path` under the names `model` compares, so two spellings of one file name
+/// `path` under the names `names` compares, so two spellings of one file name
 /// there give one key.
-pub(crate) fn folded_path(model: PathModel, path: &Path) -> PathBuf {
+pub(crate) fn folded_path(names: NameRule, path: &Path) -> PathBuf {
     path.components()
-        .map(|component| model.name_key(component.as_os_str()))
+        .map(|component| names.name_key(component.as_os_str()))
         .collect()
 }
 
@@ -80,8 +80,8 @@ pub(crate) fn folded_path(model: PathModel, path: &Path) -> PathBuf {
 #[derive(Debug, Clone, Default)]
 struct Walked {
     path: HashedPath,
-    /// The names of `path` as the walk's model compares them; empty when the
-    /// walk has no model.
+    /// The names of `path` as the walk's rule compares them; empty when the
+    /// walk has no rule.
     folded: HashedPath,
     hops: usize,
     /// Whether a `..` climbed above the start of the walk.
@@ -137,12 +137,12 @@ pub(crate) fn follow_links_within<'a>(
 }
 
 /// [`follow_links`] for `path` taken from where `walked` stands, following at
-/// most `limit` links. With a `folding` model, `target_of` also gets the folded
+/// most `limit` links. With a `folding` rule, `target_of` also gets the folded
 /// names of each prefix.
 fn follow_from<'a>(
     mut walked: Walked,
     path: &'a Path,
-    folding: Option<PathModel>,
+    folding: Option<NameRule>,
     limit: usize,
     mut target_of: impl FnMut(&mut HashedPath, &mut HashedPath) -> Option<Cow<'a, Path>>,
 ) -> Walked {
@@ -161,8 +161,8 @@ fn follow_from<'a>(
             }
             Some(_) => {
                 walked.path.push(&part);
-                if let Some(model) = folding {
-                    walked.folded.push(&model.name_key(&part));
+                if let Some(names) = folding {
+                    walked.folded.push(&names.name_key(&part));
                 }
                 if walked.hops < limit
                     && let Some(target) = target_of(&mut walked.path, &mut walked.folded)
@@ -202,12 +202,12 @@ const FOLLOWED_BYTES: usize = 1 << 20;
 /// Where `path` leads through `symlinks`, when it passes one; spends `bytes` on
 /// the names it looks up and follows nothing once they are gone.
 fn followed_place<'a>(
-    model: PathModel,
+    names: NameRule,
     symlinks: &'a Symlinks,
     path: &'a Path,
     bytes: &mut usize,
 ) -> Option<PathBuf> {
-    let folding = model.folds_names().then_some(model);
+    let folding = names.folds_names().then_some(names);
     // One link past the limit tells an overlong chain from one at it.
     let limit = MAX_SYMLINK_HOPS.saturating_add(1);
     let walked = follow_from(Walked::default(), path, folding, limit, |prefix, folded| {
@@ -255,16 +255,16 @@ impl Default for LeftOutEntries {
 }
 
 impl LeftOutEntries {
-    fn hash(&self, model: PathModel, path: &Path) -> u64 {
+    fn hash(&self, names: NameRule, path: &Path) -> u64 {
         let mut state = self.hasher.build_hasher();
         for component in landing_key(path).components() {
-            model.name_key(component.as_os_str()).hash(&mut state);
+            names.name_key(component.as_os_str()).hash(&mut state);
         }
         state.finish()
     }
 
-    fn note(&mut self, model: PathModel, landing: &Path, why: LeftOut) {
-        let hash = self.hash(model, landing);
+    fn note(&mut self, names: NameRule, landing: &Path, why: LeftOut) {
+        let hash = self.hash(names, landing);
         // The allowlist skips selected files only, so it is the nearer reason.
         let held = self.landed.entry(hash).or_insert(why);
         *held = (*held).max(why);
@@ -274,7 +274,7 @@ impl LeftOutEntries {
     /// under one that leads there through `symlinks`.
     fn why(
         &mut self,
-        model: PathModel,
+        names: NameRule,
         symlinks: &Symlinks,
         paths: [Option<&Path>; 2],
     ) -> Option<LeftOut> {
@@ -284,12 +284,12 @@ impl LeftOutEntries {
         let landed = paths
             .into_iter()
             .flatten()
-            .find_map(|path| self.landed.get(&self.hash(model, path)).copied());
+            .find_map(|path| self.landed.get(&self.hash(names, path)).copied());
         landed.or_else(|| {
             paths
                 .into_iter()
                 .flatten()
-                .find_map(|path| self.why_behind(model, symlinks, path))
+                .find_map(|path| self.why_behind(names, symlinks, path))
         })
     }
 
@@ -297,7 +297,7 @@ impl LeftOutEntries {
     /// symlinks spell `place`.
     fn why_behind(
         &mut self,
-        model: PathModel,
+        names: NameRule,
         symlinks: &Symlinks,
         place: &Path,
     ) -> Option<LeftOut> {
@@ -305,8 +305,8 @@ impl LeftOutEntries {
         let link_places = self
             .link_places
             .take()
-            .unwrap_or_else(|| self.places_of(model, symlinks, &mut bytes));
-        let mut spellings = vec![(folded_path(model, landing_key(place)), 0)];
+            .unwrap_or_else(|| self.places_of(names, symlinks, &mut bytes));
+        let mut spellings = vec![(folded_path(names, landing_key(place)), 0)];
         let mut found = None;
         while found.is_none()
             && bytes > 0
@@ -321,7 +321,7 @@ impl LeftOutEntries {
                     if bytes == 0 || found.is_some() {
                         break;
                     }
-                    found = self.landed.get(&self.hash(model, &through)).copied();
+                    found = self.landed.get(&self.hash(names, &through)).copied();
                     if hops < MAX_SYMLINK_HOPS {
                         spellings.push((through, hops.saturating_add(1)));
                     }
@@ -339,7 +339,7 @@ impl LeftOutEntries {
 
     fn places_of(
         &self,
-        model: PathModel,
+        names: NameRule,
         symlinks: &Symlinks,
         bytes: &mut usize,
     ) -> HashMap<u64, Vec<PathBuf>> {
@@ -348,10 +348,10 @@ impl LeftOutEntries {
         landings.sort_unstable();
         let mut places: HashMap<u64, Vec<PathBuf>> = HashMap::new();
         for landing in landings {
-            if let Some(place) = followed_place(model, symlinks, landing, bytes) {
+            if let Some(place) = followed_place(names, symlinks, landing, bytes) {
                 *bytes = bytes.saturating_sub(landing.as_os_str().len());
                 places
-                    .entry(self.hash(model, &place))
+                    .entry(self.hash(names, &place))
                     .or_default()
                     .push(landing.clone());
             }
@@ -391,12 +391,12 @@ impl Symlinks {
         }
     }
 
-    fn claim(&mut self, model: PathModel, landing: &Path, target: Option<&Path>) {
+    fn claim(&mut self, names: NameRule, landing: &Path, target: Option<&Path>) {
         if let Some(name) = landing.file_name() {
-            self.names.insert(model.name_key(name).into_owned());
+            self.names.insert(names.name_key(name).into_owned());
         }
         self.by_landing.upsert(
-            &folded_path(model, landing),
+            &folded_path(names, landing),
             |_| {},
             || SymlinkClaim {
                 landing: self.hasher.key(landing),
@@ -1164,20 +1164,21 @@ pub(crate) enum DiskLinks<'a> {
 fn sits_on_target(
     landing: &Path,
     target: &Path,
-    follow: impl Fn(&Path) -> Option<PathBuf>,
+    mut follow: impl FnMut(&Path) -> Option<PathBuf>,
     alike: impl Fn(&Path, &Path) -> bool,
 ) -> bool {
     // A path with the symlinks above its last name followed.
-    let place = |path: &Path| match (path.parent(), path.file_name()) {
+    let mut place = |path: &Path| match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) if !parent.is_empty() => {
             follow(parent).map(|parent| parent.join(name))
         }
         _ => Some(path.to_path_buf()),
     };
-    place(landing).is_some_and(|landed| {
-        place(target).is_some_and(|read| alike(&read, &landed))
-            || follow(target).is_some_and(|read| alike(&read, &landed))
-    })
+    let Some(landed) = place(landing) else {
+        return false;
+    };
+    place(target).is_some_and(|read| alike(&read, &landed))
+        || follow(target).is_some_and(|read| alike(&read, &landed))
 }
 
 /// The landings of the regular files the run admitted and wrote, and of the
@@ -1243,7 +1244,7 @@ pub(crate) struct LandingClaims {
     /// after it lies below it: one key per entry, whatever the depth.
     linked: RefCell<BTreeSet<PathBuf>>,
     /// The rule names are folded by.
-    model: PathModel,
+    names: NameRule,
     folded: OnceCell<RefCell<BTreeMap<PathBuf, Folded>>>,
 }
 
@@ -1269,9 +1270,16 @@ impl LandingClaims {
             symlinks: RefCell::new(Symlinks::new(hasher.clone())),
             hasher,
             linked: RefCell::default(),
-            model: PathModel::Host,
+            names: NameRule::Host,
             folded: OnceCell::new(),
         }
+    }
+
+    /// Compares names as `names` says the destination does.
+    #[must_use]
+    pub(crate) fn folding_as(mut self, names: NameRule) -> Self {
+        self.names = names;
+        self
     }
 
     /// Records that a link entry is admitted for `landing`.
@@ -1302,13 +1310,13 @@ impl LandingClaims {
     }
 
     fn folded_key(&self, landing: &Path) -> PathBuf {
-        folded_path(self.model, landing)
+        folded_path(self.names, landing)
     }
 
     /// The folded index, built from the claims on first use; `None` where
     /// folding changes no name.
     fn folded(&self) -> Option<&RefCell<BTreeMap<PathBuf, Folded>>> {
-        self.model.folds_names().then(|| {
+        self.names.folds_names().then(|| {
             self.folded.get_or_init(|| {
                 let mut index = BTreeMap::new();
                 for (path, landed) in self.landed.borrow().iter() {
@@ -1351,7 +1359,7 @@ impl LandingClaims {
         if !self.hardlinks.is_allowed() {
             return;
         }
-        self.left_out.borrow_mut().note(self.model, landing, why);
+        self.left_out.borrow_mut().note(self.names, landing, why);
     }
 
     /// The refusal of the hardlink `link` whose target `target` is absent: the
@@ -1367,7 +1375,7 @@ impl LandingClaims {
         let why = self
             .left_out
             .borrow_mut()
-            .why(self.model, &self.symlinks.borrow(), candidates);
+            .why(self.names, &self.symlinks.borrow(), candidates);
         match why {
             Some(LeftOut::Allowlist) => Violation::HardlinkTargetExtensionSkipped {
                 link: crate::path_text(link).into(),
@@ -1412,7 +1420,7 @@ impl LandingClaims {
 
     /// Whether `a` and `b` are one name to the host.
     fn spelled_alike(&self, a: &Path, b: &Path) -> bool {
-        a == b || (self.model.folds_names() && self.folded_key(a) == self.folded_key(b))
+        a == b || (self.names.folds_names() && self.folded_key(a) == self.folded_key(b))
     }
 
     /// Whether a destination that folds names would open a file or directory
@@ -1488,10 +1496,20 @@ impl LandingClaims {
             .filter(|(landing, _)| !seen.insert(landing.as_path()))
             .map(|(landing, _)| landing.clone())
             .collect();
+        // Nothing is written here, so a path leads to one place throughout.
+        let mut known = HashMap::new();
+        let mut follow_once = |path: &Path| {
+            if let Some(place) = known.get(path) {
+                return Option::<PathBuf>::clone(place);
+            }
+            let place = follow(path);
+            known.insert(path.to_path_buf(), place.clone());
+            place
+        };
         let claims = self.claimants.borrow();
         pending.retain(|(landing, target)| {
             let contested = claims.get(landing).is_some() || shared.contains(landing);
-            !(contested && sits_on_target(landing, target, &follow, |a, b| a == b))
+            !(contested && sits_on_target(landing, target, &mut follow_once, |a, b| a == b))
         });
     }
 
@@ -1501,7 +1519,7 @@ impl LandingClaims {
     fn followed(&self, path: &Path) -> PathBuf {
         let claims = self.claimants.borrow();
         let symlinks = self.symlinks.borrow();
-        let folding = self.model.folds_names().then_some(self.model);
+        let folding = self.names.folds_names().then_some(self.names);
         let limit = MAX_SYMLINK_HOPS;
         let start = Walked::hashed_by(&self.hasher);
         follow_from(start, path, folding, limit, |prefix, folded| {
@@ -1538,7 +1556,7 @@ impl LandingClaims {
         if self.hardlinks.is_allowed() {
             self.symlinks
                 .borrow_mut()
-                .claim(self.model, landing, target);
+                .claim(self.names, landing, target);
         }
         self.count(landing, Claimant::Symlink(target));
     }
@@ -1669,6 +1687,7 @@ mod tests {
     use super::*;
     use crate::non_zero;
     use crate::path_index::hashed_names;
+    use crate::security::fs_view::PathModel;
 
     fn pattern(text: &str) -> EntryPattern {
         EntryPattern::parse_for(ConfigSetting::EntryInclude, text).unwrap()
@@ -2072,7 +2091,7 @@ mod tests {
     /// `written` written.
     fn folding_claims(files: &[&str], written: &[&str]) -> LandingClaims {
         let claims = LandingClaims {
-            model: PathModel::Portable,
+            names: NameRule::Portable,
             ..LandingClaims::new(Admit::Allow, &EntrySelection::default())
         };
         for file in files {
@@ -2208,7 +2227,7 @@ mod tests {
             .flat_map(|model| [(model, true), (model, false)])
         {
             let claims = LandingClaims {
-                model,
+                names: model.into(),
                 ..LandingClaims::new(Admit::Allow, &selection)
             };
             claims.claim(Path::new("x"));
@@ -2230,7 +2249,7 @@ mod tests {
 
         for model in [PathModel::Portable, PathModel::Host] {
             let claims = LandingClaims {
-                model,
+                names: model.into(),
                 ..LandingClaims::new(Admit::Allow, &selection)
             };
             claims.claim(Path::new("x"));
@@ -2250,7 +2269,7 @@ mod tests {
         let through = |path: &Path| Some(path.to_path_buf());
         for same in [true, false] {
             let claims = LandingClaims {
-                model: PathModel::Portable,
+                names: NameRule::Portable,
                 ..LandingClaims::new(Admit::Allow, &selection)
             };
             for index in 0..100 {
@@ -2298,7 +2317,7 @@ mod tests {
 
     /// Whether the file left out at `left_out` is found at `place`.
     fn found_within(symlinks: &[(&str, &str)], left_out: &str, place: &str, bytes: usize) -> bool {
-        let model = PathModel::Host;
+        let model = NameRule::Host;
         let mut claimed = Symlinks::default();
         for &(landing, target) in symlinks {
             claimed.claim(model, Path::new(landing), Some(Path::new(target)));
@@ -2367,7 +2386,7 @@ mod tests {
         };
         let claimants = claims.claimants.borrow();
         let symlinks = claims.symlinks.borrow();
-        let folds = claims.model.folds_names();
+        let folds = claims.names.folds_names();
         let mut rest = parts(path);
         let mut walked = PathBuf::new();
         let mut folded = PathBuf::new();
@@ -2382,7 +2401,7 @@ mod tests {
                 continue;
             }
             walked.push(&part);
-            folded.push(claims.model.name_key(&part));
+            folded.push(claims.names.name_key(&part));
             let claim = if folds {
                 symlinks.by_landing.get(&folded).and_then(|link| {
                     claimants
@@ -2406,7 +2425,7 @@ mod tests {
 
     fn tracking_claims(model: PathModel) -> LandingClaims {
         LandingClaims {
-            model,
+            names: model.into(),
             collisions: Collisions::Tracked,
             ..LandingClaims::new(Admit::Allow, &EntrySelection::default())
         }

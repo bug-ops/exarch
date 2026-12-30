@@ -43,6 +43,7 @@ use crate::inspection::manifest::ArchiveEntry;
 use crate::inspection::manifest::ArchiveManifest;
 use crate::inspection::manifest::LinkTarget;
 use crate::inspection::manifest::ManifestEntryKind;
+use crate::inspection::overlay::LookupBudget;
 use crate::inspection::overlay::Overlay;
 use crate::listed::destination::DestinationProbe;
 use crate::listed::destination::LaterLandings;
@@ -53,6 +54,7 @@ use crate::security::fs_view::Conflict;
 use crate::security::fs_view::FsView;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::ModelRoot;
+use crate::security::fs_view::NameRule;
 use crate::security::fs_view::Node;
 use crate::security::fs_view::NodeBudget;
 use crate::security::fs_view::Occupant;
@@ -406,22 +408,28 @@ struct JudgeRun {
 }
 
 impl JudgeRun {
-    fn new(config: &SecurityConfig, selection: &EntrySelection, volume: VolumeIdentity) -> Self {
+    fn new(
+        config: &SecurityConfig,
+        selection: &EntrySelection,
+        volume: VolumeIdentity,
+        names: NameRule,
+    ) -> Self {
         Self {
             keys: RunKeys::new(volume),
-            claims: LandingClaims::new(config.allowed.hardlinks, selection),
+            claims: LandingClaims::new(config.allowed.hardlinks, selection).folding_as(names),
         }
     }
 }
 
 /// The tree a listing judges entries against: what earlier entries created,
 /// detached from any destination. A file stays under a later symlink unless
-/// `existing` says extraction replaces it.
+/// `existing` says extraction replaces it. Names are compared as `names` says.
 fn listing_tree(
     root: &VirtualRoot,
     config: &SecurityConfig,
     selection: &EntrySelection,
     existing: Option<ExistingFiles>,
+    names: NameRule,
 ) -> VirtualTree {
     let tree = VirtualTree::new(
         root,
@@ -429,7 +437,8 @@ fn listing_tree(
         NodeBudget::from_config(config),
         CollisionRecording::Discard,
     )
-    .tracking_collisions(Collisions::of(config.allowed.hardlinks, selection));
+    .tracking_collisions(Collisions::of(config.allowed.hardlinks, selection))
+    .folding_as(names);
     if existing == Some(ExistingFiles::Overwrite) {
         tree
     } else {
@@ -468,22 +477,6 @@ pub(crate) fn push_with_parents<'a>(
         path: landing,
         kind: LandingKind::Entry(entry),
     });
-}
-
-/// The landings of each entry under the path given with it, parents included.
-/// The first entry at a path stands for it, as the one a run meets the
-/// destination with.
-pub(crate) fn landings_at<'a>(
-    paths: impl IntoIterator<Item = (PathBuf, &'a ArchiveEntry)>,
-) -> Vec<Landing<'a>> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for (path, entry) in paths {
-        if !seen.contains(&path) {
-            push_with_parents(&mut out, &mut seen, LandingPath(path), entry);
-        }
-    }
-    out
 }
 
 /// The paths the run created, in the spelling extraction records them under
@@ -687,16 +680,7 @@ impl ArchiveManifest {
         config: &SecurityConfig,
         volume: VolumeIdentity,
     ) -> impl Iterator<Item = (&'a ArchiveEntry, Result<Disposition>)> + use<'a> {
-        self.judge_entries(config, volume, None, None).into_iter()
-    }
-
-    /// [`Self::judgements`] against the tree a run under `existing` builds.
-    pub(crate) fn judgements_under<'a>(
-        &'a self,
-        config: &SecurityConfig,
-        existing: ExistingFiles,
-    ) -> impl Iterator<Item = (&'a ArchiveEntry, Result<Disposition>)> + use<'a> {
-        self.judge_entries(config, VolumeIdentity::default(), Some(existing), None)
+        self.judge_entries(config, volume, NameRule::Host, None)
             .into_iter()
     }
 
@@ -716,7 +700,12 @@ impl ArchiveManifest {
         quota: &mut QuotaTracker,
     ) -> Result<()> {
         let mut copies = Vec::new();
-        let judged = self.judge_entries(config, VolumeIdentity::default(), None, Some(&mut copies));
+        let judged = self.judge_entries(
+            config,
+            VolumeIdentity::default(),
+            NameRule::Host,
+            Some(&mut copies),
+        );
         let mut sizes = LandedSizes::default();
         for (entry, judgement) in &judged {
             if let (ManifestEntryKind::File { size }, Ok(Disposition::Extract(landing))) =
@@ -741,13 +730,13 @@ impl ArchiveManifest {
         &'a self,
         config: &SecurityConfig,
         volume: VolumeIdentity,
-        existing: Option<ExistingFiles>,
+        names: NameRule,
         mut copies: Option<&mut Vec<(PathBuf, PathBuf)>>,
     ) -> Vec<(&'a ArchiveEntry, Result<Disposition>)> {
         let root = VirtualRoot::new();
         let selection = self.selection();
-        let mut tree = listing_tree(&root, config, selection, existing);
-        let mut state = JudgeRun::new(config, selection, volume);
+        let mut tree = listing_tree(&root, config, selection, None, names);
+        let mut state = JudgeRun::new(config, selection, volume, names);
         // Extraction validates every path at the entry's own position but
         // creates hardlinks after every other entry, so a target that appears
         // later in the archive still exists and a leaf an earlier entry
@@ -839,13 +828,31 @@ impl ArchiveManifest {
         &self,
         config: &SecurityConfig,
         existing: Option<ExistingFiles>,
+        destination: Option<&mut DestinationProbe<'_>>,
+        unlisted: Option<(&UnlistedEntry, &ArchiveError)>,
+    ) -> Option<ArchiveError> {
+        let budget = LookupBudget::for_listing(self.entries(), config);
+        self.first_pass_within(config, existing, destination, unlisted, &budget)
+    }
+
+    /// [`first_pass_refusal`](Self::first_pass_refusal), whose walks of link
+    /// targets make no more lookups than `budget` holds. A pass that runs out
+    /// says nothing, which leaves the listing's own error standing.
+    fn first_pass_within(
+        &self,
+        config: &SecurityConfig,
+        existing: Option<ExistingFiles>,
         mut destination: Option<&mut DestinationProbe<'_>>,
         unlisted: Option<(&UnlistedEntry, &ArchiveError)>,
+        budget: &LookupBudget,
     ) -> Option<ArchiveError> {
         let root = VirtualRoot::new();
         let selection = self.selection();
-        let mut tree = listing_tree(&root, config, selection, existing);
-        let mut state = JudgeRun::new(config, selection, VolumeIdentity::default());
+        let names = destination
+            .as_deref()
+            .map_or(NameRule::Host, DestinationProbe::names);
+        let mut tree = listing_tree(&root, config, selection, existing, names);
+        let mut state = JudgeRun::new(config, selection, VolumeIdentity::default(), names);
         for (index, entry) in self.entries().iter().enumerate() {
             let size = self.declared_size(index, entry);
             let shape = entry.kind.shape();
@@ -873,22 +880,20 @@ impl ArchiveManifest {
             {
                 return Some(error);
             }
-            match check_link_target(entry, &unvetted, selection, config, &root, &tree) {
-                Ok(None) => {}
-                Ok(Some(_)) => continue,
-                Err(error) => {
-                    let merged = destination
-                        .as_deref()
-                        .map(|probe| (probe.dest(), Overlay::new(probe.dest(), &tree, existing)));
-                    return target_refusal(
-                        merged.as_ref().map(|(dest, overlay)| (*dest, overlay)),
-                        entry,
-                        &unvetted,
-                        error,
-                        selection,
-                        config,
-                    );
-                }
+            let alone = check_link_target(entry, &unvetted, selection, config, &root, &tree);
+            let merged = merged_view(destination.as_deref(), &tree, existing, budget);
+            match merged_verdict(
+                merged.as_ref().map(|(dest, overlay)| (*dest, overlay)),
+                entry,
+                &unvetted,
+                alone,
+                selection,
+                config,
+                budget,
+            ) {
+                ControlFlow::Break(outcome) => return outcome,
+                ControlFlow::Continue(Some(_)) => continue,
+                ControlFlow::Continue(None) => {}
             }
             if is_unread_symlink(&entry.kind) {
                 return None;
@@ -987,10 +992,31 @@ impl ArchiveManifest {
         &'a self,
         config: &SecurityConfig,
     ) -> impl Iterator<Item = Landing<'a>> + use<'a> {
+        self.landings_by(config, NameRule::Host)
+    }
+
+    /// Every entry with what [`judgements`](Self::judgements) says of it under
+    /// names compared as `names` says.
+    pub(crate) fn judgements_by(
+        &self,
+        config: &SecurityConfig,
+        names: NameRule,
+    ) -> Vec<(&ArchiveEntry, Result<Disposition>)> {
+        self.judge_entries(config, VolumeIdentity::default(), names, None)
+    }
+
+    /// [`landings`](Self::landings) with names compared as `names` says.
+    pub(crate) fn landings_by<'a>(
+        &'a self,
+        config: &SecurityConfig,
+        names: NameRule,
+    ) -> impl Iterator<Item = Landing<'a>> + use<'a> {
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut out = Vec::new();
-        for (entry, landing) in self.landing_paths(config) {
-            push_with_parents(&mut out, &mut seen, landing, entry);
+        for (entry, judged) in self.judgements_by(config, names) {
+            if let Ok(Disposition::Extract(landing)) = judged {
+                push_with_parents(&mut out, &mut seen, landing, entry);
+            }
         }
         out.into_iter()
     }
@@ -1245,22 +1271,47 @@ fn archive_link_target<'t>(tree: &'t VirtualTree, rel: &Path) -> Option<Cow<'t, 
     }
 }
 
-/// The refusal of `entry`'s link target once `destination`, the archive tree
-/// laid over the destination, judged it; `error`, the refusal of the archive
-/// alone, when there is no destination. `None` where the target passes, so the
-/// listing's own error stands.
-fn target_refusal(
+/// The destination of `probe` with the tree `archive` laid over it, its lookups
+/// charged to `budget`; `None` without a destination.
+fn merged_view<'a>(
+    probe: Option<&'a DestinationProbe<'_>>,
+    archive: &'a VirtualTree,
+    existing: Option<ExistingFiles>,
+    budget: &'a LookupBudget,
+) -> Option<(&'a DestDir, Overlay<'a>)> {
+    let dest = probe?.dest();
+    Some((dest, Overlay::new(dest, archive, existing).within(budget)))
+}
+
+/// What the first pass does with a link entry whose target the archive tree
+/// alone judged `alone`, once `destination`, that tree laid over the
+/// destination, judged it too, since extraction sees the two together.
+///
+/// `Break` ends the pass with the refusal of the merged view, with `alone`'s
+/// when there is no destination, or with none where only the archive alone
+/// refuses, so the listing's own error stands. So it does once `budget`, which
+/// the lookups of the view are charged to, is spent: a verdict drawn after a
+/// refused lookup rests on unread names.
+fn merged_verdict(
     destination: Option<(&DestDir, &Overlay<'_>)>,
     entry: &ArchiveEntry,
     link: &Unvetted<'_, Resolved>,
-    error: ArchiveError,
+    alone: Result<Option<LinkedTarget>>,
     selection: &EntrySelection,
     config: &SecurityConfig,
-) -> Option<ArchiveError> {
-    let Some((dest, overlay)) = destination else {
-        return Some(error);
-    };
-    check_link_target(entry, link, selection, config, dest, overlay).err()
+    budget: &LookupBudget,
+) -> ControlFlow<Option<ArchiveError>, Option<LinkedTarget>> {
+    let merged = destination.map_or(Ok(()), |(dest, overlay)| {
+        check_link_target(entry, link, selection, config, dest, overlay).map(drop)
+    });
+    if budget.is_spent() {
+        return ControlFlow::Break(None);
+    }
+    match (merged, alone) {
+        (Err(refusal), _) => ControlFlow::Break(Some(refusal)),
+        (Ok(()), Ok(linked)) => ControlFlow::Continue(linked),
+        (Ok(()), Err(error)) => ControlFlow::Break(destination.is_none().then_some(error)),
+    }
 }
 
 /// The refusal extraction raises for the parents of an entry it leaves out: a
@@ -2309,6 +2360,32 @@ mod tests {
                 .first_pass_refusal(&config(), None, None, None)
                 .is_none()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_first_pass_out_of_lookups_names_no_refusal() {
+        use crate::listed::destination::open_destination;
+
+        let dest = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/", dest.path().join("x")).unwrap();
+        let config = config();
+        let root = open_destination(dest.path()).unwrap().unwrap();
+        let link = ManifestEntryKind::Symlink {
+            target: LinkTarget::Recorded("x".into()),
+        };
+        let manifest = manifest_of(&[("l", link)]);
+        let refusal = |budget: LookupBudget| {
+            let mut probe = DestinationProbe::new(&root, &config, ExistingFiles::Skip);
+            let existing = Some(ExistingFiles::Skip);
+            manifest.first_pass_within(&config, existing, Some(&mut probe), None, &budget)
+        };
+
+        assert_matches!(
+            refusal(LookupBudget::for_listing(manifest.entries(), &config)),
+            Some(ArchiveError::SymlinkEscape { .. })
+        );
+        assert_matches!(refusal(LookupBudget::new(0)), None);
     }
 
     #[cfg(unix)]

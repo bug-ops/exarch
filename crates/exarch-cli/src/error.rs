@@ -577,6 +577,8 @@ pub enum ConflictAdvice {
     UseForce,
     /// `--force` does not replace some of the paths.
     ForceCannotReplace(Unreplaced),
+    /// `--force` would be refused too, for this other reason.
+    ForceRefused(String),
     /// The archive itself writes two entries where only one fits, such as a
     /// file or link where it also makes a directory; no flag changes that.
     ArchiveConflict,
@@ -654,6 +656,10 @@ impl ConflictAdvice {
                 Flag::Force.long()
             ))],
             Self::ForceCannotReplace(unreplaced) => unreplaced.hint(total),
+            Self::ForceRefused(refusal) => vec![Part::Text(format!(
+                "{} would be refused too: {refusal}.",
+                Flag::Force.long()
+            ))],
             Self::ArchiveConflict => vec![Part::Lit(
                 "The archive writes more than one entry at a path where only one fits, such as \
                  a file or link where it also makes a directory; no flag allows that.",

@@ -385,9 +385,10 @@ fn advice_after_relisting(
 }
 
 /// The advice for a refused run without `--force`, from the re-check that asks
-/// whether `--force` would replace what the run met: an error other than an
-/// occupied destination or an existing symlink leaves the unreplaced subset
-/// unknown. A symlink is never replaced in place, so it is named exactly.
+/// whether `--force` would replace what the run met. A symlink is never
+/// replaced in place, so it is named exactly; any other refusal is one
+/// `--force` meets too, and a path that could not be inspected leaves the
+/// unreplaced subset unknown.
 fn advice_after_recheck(recheck: std::result::Result<(), ArchiveError>) -> ConflictAdvice {
     match recheck {
         Ok(()) => ConflictAdvice::UseForce,
@@ -400,7 +401,10 @@ fn advice_after_recheck(recheck: std::result::Result<(), ArchiveError>) -> Confl
         }) => ConflictAdvice::ForceCannotReplace(Unreplaced::Only(OccupiedPaths::one(
             OccupiedPath::new(PathBuf::from(&*rel), Some(PathOccupant::Symlink)),
         ))),
-        Err(_) => ConflictAdvice::ForceCannotReplace(Unreplaced::Unknown),
+        Err(ArchiveError::Io(_) | ArchiveError::DestinationNotAccessible { .. }) => {
+            ConflictAdvice::ForceCannotReplace(Unreplaced::Unknown)
+        }
+        Err(refusal) => ConflictAdvice::ForceRefused(refusal.to_string()),
     }
 }
 
@@ -740,6 +744,14 @@ mod tests {
             ConflictAdvice::ForceCannotReplace(Unreplaced::Unknown)
         );
         assert_eq!(advice_after_recheck(Ok(())), ConflictAdvice::UseForce);
+        let refusal = ArchiveError::HardlinkEscape {
+            path: std::path::PathBuf::from("h"),
+        };
+        let shown = refusal.to_string();
+        assert_eq!(
+            advice_after_recheck(Err(refusal)),
+            ConflictAdvice::ForceRefused(shown)
+        );
         let occupied = ArchiveError::DestinationOccupied {
             destination: None,
             conflicts: exarch_core::OccupiedPaths::one(exarch_core::OccupiedPath::new(

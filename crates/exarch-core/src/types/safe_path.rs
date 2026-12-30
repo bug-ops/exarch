@@ -799,23 +799,27 @@ pub fn is_windows_reserved_component(comp: &OsStr) -> bool {
     )
 }
 
-/// The path to canonicalize for the full containment check of `final_path`.
-///
-/// A trailing separator or a trailing `.` component makes a host resolve the
-/// entry as a directory, so a link to a file would fail with `NotADirectory`
-/// caused by the entry's own last component. The check judges the link the
-/// entry names instead: `dest.join(final_path)` rebuilt from its components,
-/// which drop both. Built from `final_path`, never the raw entry, so a leading
-/// root stripped earlier cannot make `join` discard `dest`.
-fn canonical_target<'a>(dest: &Path, final_path: &Path, resolved: &'a Path) -> Cow<'a, Path> {
-    let bytes = final_path.as_os_str().as_encoded_bytes();
+/// Whether `path` ends in a separator or a `.` component, which makes a host
+/// resolve its last name as a directory, following a link there.
+pub(crate) fn names_a_directory(path: &Path) -> bool {
     let is_separator = |byte: u8| std::path::is_separator(char::from(byte));
-    let names_a_directory = match bytes {
+    match path.as_os_str().as_encoded_bytes() {
         [.., last] if is_separator(*last) => true,
         [.., before, b'.'] => is_separator(*before),
         _ => false,
-    };
-    if names_a_directory {
+    }
+}
+
+/// The path to canonicalize for the full containment check of `final_path`.
+///
+/// Resolving a name spelled as a directory ([`names_a_directory`]) would fail
+/// with `NotADirectory` for a link to a file, caused by the entry's own last
+/// component. The check judges the link the entry names instead:
+/// `dest.join(final_path)` rebuilt from its components, which drop both. Built
+/// from `final_path`, never the raw entry, so a leading root stripped earlier
+/// cannot make `join` discard `dest`.
+fn canonical_target<'a>(dest: &Path, final_path: &Path, resolved: &'a Path) -> Cow<'a, Path> {
+    if names_a_directory(final_path) {
         Cow::Owned(dest.join(final_path.components().collect::<PathBuf>()))
     } else {
         Cow::Borrowed(resolved)

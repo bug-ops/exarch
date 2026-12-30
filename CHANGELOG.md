@@ -21,9 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `exarch-cli`: `extract --sandbox best-effort|require` refuses a destination whose parent directory is missing, before anything is created (#1649).
 - A hardlink to a hardlink, symlink or directory the selection leaves out, reached through an archive symlink or a stripped prefix, is `SecurityViolation`, not `InvalidArchive` (#1649).
 - The destination check refuses a directory or own-directory link that completes a dangling destination link when it is spelled in another case, also where extraction succeeded on a case-insensitive volume (#1649).
-- On Unix with symlinks allowed, `check_destination` follows a declared skip policy when deciding whether a name can be replaced.
-- `check_destination` without a declared existing-files policy can now refuse an archive that only one policy completes.
-- `exarch-cli` and `check_destination` refuse a hardlink whose target is never written before writing anything.
+- On Unix with symlinks allowed, `check_destination` follows a declared skip policy when deciding whether a name can be replaced (#1663).
+- `check_destination` without a declared existing-files policy can now refuse an archive that only one policy completes (#1663).
+- `exarch-cli` and `check_destination` refuse a hardlink whose target is never written before writing anything (#1663).
 
 ### Added
 
@@ -54,7 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reduce the cost of collision tracking under a rewriting selection (#1649).
 - The destination check passes more runs that extraction completes (#1649).
 - CI creates a ZIP on a 128 KiB thread stack with a release wheel on glibc aarch64 (#1649).
-- Extraction of duplicate-heavy archives does less collision tracking work.
+- Extraction of duplicate-heavy archives does less collision tracking work (#1663).
 
 ### Fixed
 
@@ -82,9 +82,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `extract --force` and `check_destination` refuse, before anything is written, a symlink below an archive symlink and an occupant where an entry is written through an archive link that replaces a file (#1649).
 - A failed listing for extraction into a destination judges a link target against the destination and the earlier archive entries together (#1649).
 - The Lean oracle answers `unmodeled` for a symlink target deeper than `max_path_depth` (#1649).
-- `extract --force` and `check_destination` refuse conflicts with archive symlinks and occupied parents before writing.
-- `check_destination` no longer refuses archives extraction accepts because of an unreached landing or a dangling destination link, and folds names as the destination volume does.
-- A failed listing judges link targets as the destination leaves them, including Windows short-name aliases.
+- `extract --force` and `check_destination` refuse conflicts with archive symlinks and occupied parents before writing (#1663).
+- `check_destination` no longer refuses archives extraction accepts because of an unreached landing or a dangling destination link, and folds names as the destination volume does (#1663).
+- A failed listing judges link targets as the destination leaves them, including Windows short-name aliases (#1663).
 
 ## [0.15.0] - 2026-12-24
 

@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::io;
 use std::path::Component;
 use std::path::Path;
@@ -146,43 +147,98 @@ pub(super) fn replay(
 /// The refusal of a symlink entry below a symlink entry, read from the listing
 /// without a lookup, for a replay that ran out of them.
 ///
-/// No run removes a link, but a skipping run may keep a directory where the
-/// upper one would be, made under any name that leads there, so it gets no
-/// answer.
+/// No run removes a link; [`NamedDirs`] says which one a skipping run may have
+/// passed over.
 fn listed_link_below_link(
     manifest: &ArchiveManifest,
     config: &SecurityConfig,
     root: &PinnedRoot,
     existing: ExistingFiles,
 ) -> Option<ArchiveError> {
-    if existing == ExistingFiles::Skip {
-        return None;
-    }
     let names = NameRule::of_volume(root.dest().as_path());
+    let mut named_dirs = NamedDirs::of(existing, names);
     let mut links = HashSet::new();
-    let symlinks = manifest
-        .entries()
-        .iter()
-        .filter(|entry| matches!(entry.kind, ManifestEntryKind::Symlink { .. }));
-    for entry in symlinks {
+    for entry in manifest.entries() {
+        if matches!(entry.kind, ManifestEntryKind::Symlink { .. })
+            && let Some((landing, false)) = routed(entry, config, |landing, left_out| {
+                (landing.as_path().to_path_buf(), left_out)
+            })
+        {
+            let folded = folded_path(names, &landing);
+            let above = landing
+                .ancestors()
+                .zip(folded.ancestors())
+                .skip(1)
+                .filter(|(_, folded)| links.contains(*folded))
+                .last();
+            if let Some((parent, _)) = above {
+                return Some(ParentBlocker::Symlink.error(&landing, parent, OccupiedBy::Archive));
+            }
+            if !named_dirs
+                .as_ref()
+                .is_some_and(|dirs| dirs.may_hold(&landing))
+            {
+                links.insert(folded);
+            }
+        }
+        if let Some(dirs) = &mut named_dirs {
+            dirs.note(entry, config);
+        }
+    }
+    None
+}
+
+/// The last names of the directories the entries so far name, for a run that
+/// keeps what exists.
+///
+/// Such a run passes over a link where a directory stands. An entry may have
+/// made that directory under another spelling of the place, through a link, but
+/// with the same last name. A directory of the destination needs no note, as
+/// the static walk refuses a link over it.
+struct NamedDirs {
+    names: NameRule,
+    last_names: HashSet<OsString>,
+}
+
+impl NamedDirs {
+    /// `None` for a run that replaces or refuses what exists, which passes over
+    /// no link.
+    fn of(existing: ExistingFiles, names: NameRule) -> Option<Self> {
+        (existing == ExistingFiles::Skip).then(|| Self {
+            names,
+            last_names: HashSet::new(),
+        })
+    }
+
+    fn note(&mut self, entry: &ArchiveEntry, config: &SecurityConfig) {
+        // A hardlink and its parents are made after every symlink.
+        if matches!(entry.kind, ManifestEntryKind::Hardlink { .. }) {
+            return;
+        }
         let Some((landing, false)) = routed(entry, config, |landing, left_out| {
             (landing.as_path().to_path_buf(), left_out)
         }) else {
-            continue;
+            return;
         };
-        let folded = folded_path(names, &landing);
-        let above = landing
-            .ancestors()
-            .zip(folded.ancestors())
-            .skip(1)
-            .filter(|(_, folded)| links.contains(*folded))
-            .last();
-        if let Some((parent, _)) = above {
-            return Some(ParentBlocker::Symlink.error(&landing, parent, OccupiedBy::Archive));
-        }
-        links.insert(folded);
+        let directory = if matches!(entry.kind, ManifestEntryKind::Directory) {
+            Some(landing.as_path())
+        } else {
+            landing.parent()
+        };
+        let folded = directory.map(|directory| folded_path(self.names, directory));
+        self.last_names.extend(
+            folded
+                .iter()
+                .flat_map(|folded| folded.iter())
+                .map(OsString::from),
+        );
     }
-    None
+
+    fn may_hold(&self, link: &Path) -> bool {
+        folded_path(self.names, link)
+            .file_name()
+            .is_some_and(|name| self.last_names.contains(name))
+    }
 }
 
 /// The merged view of the destination and of what the replayed run made.
@@ -433,7 +489,8 @@ impl FsView for ReplayFs<'_> {
 struct DryRun<'a> {
     config: &'a SecurityConfig,
     root: &'a PinnedRoot,
-    existing: ExistingFiles,
+    /// Kept by a run that keeps what exists only.
+    named_dirs: Option<NamedDirs>,
     policy: OccupantPolicy,
     collisions: Collisions,
     claims: LandingClaims,
@@ -477,7 +534,7 @@ impl<'a> DryRun<'a> {
         Self {
             config,
             root,
-            existing,
+            named_dirs: NamedDirs::of(existing, names),
             policy: OccupantPolicy::new(existing, config.repeated_paths),
             collisions: Collisions::of(config.allowed.hardlinks, &config.selection),
             claims: LandingClaims::new(config.allowed.hardlinks, &config.selection)
@@ -537,6 +594,9 @@ impl<'a> DryRun<'a> {
                     }
                     None => return Foreseen::Refuses(error),
                 }
+            }
+            if let Some(dirs) = &mut self.named_dirs {
+                dirs.note(entry, self.config);
             }
         }
         if let Some(doubt) = self.lost {
@@ -649,8 +709,8 @@ impl<'a> DryRun<'a> {
 
     /// What is left to check once an entry's place is unknown: a symlink entry
     /// below a symlink of the run, which no later entry removes. The links
-    /// passed from here on are noted at their names, except by a skipping run,
-    /// which may keep a directory there.
+    /// passed from here on are noted at their names, unless the run may have
+    /// passed over one, as [`NamedDirs`] says.
     fn link_below_link(&mut self, entry: &ArchiveEntry) -> Result<()> {
         let ManifestEntryKind::Symlink { target } = &entry.kind else {
             return Ok(());
@@ -666,7 +726,11 @@ impl<'a> DryRun<'a> {
             return self.require_no_link_above(&landing, Above::UnreadLink);
         }
         self.require_no_link_above(&landing, Above::AnyLink)?;
-        if self.lost.is_some() && self.existing != ExistingFiles::Skip {
+        let passed_over = self
+            .named_dirs
+            .as_ref()
+            .is_some_and(|dirs| dirs.may_hold(&landing));
+        if self.lost.is_some() && !passed_over {
             self.insert(landing, link_node(target.path()))?;
         }
         Ok(())

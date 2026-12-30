@@ -385,9 +385,11 @@ impl ListedArchive {
     ///
     /// A replay may look up only so many names, a number that grows with the
     /// entries of the archive. One that needs more decides nothing, and the
-    /// verdict is the one reached without it, except that a run that does not
-    /// keep what exists is still refused a symlink entry written below the name
-    /// of a symlink entry.
+    /// verdict is the one reached without it, except that a symlink entry
+    /// written below the name of a symlink entry is still refused, from the
+    /// names in the archive. A run that keeps what exists passes over that
+    /// upper link where a directory stands, so it is refused only if no earlier
+    /// entry names a directory as the link is named.
     ///
     /// The check is advisory: the write itself decides again, so a path that
     /// appears after the check is still handled by

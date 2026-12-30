@@ -964,21 +964,24 @@ mod tests {
         let config = SecurityConfig::default().with_allow_symlinks(true);
         let dest = dir.path().join("dest");
         std::fs::create_dir(&dest).unwrap();
-        let verdict = |directory_first: bool, declared| {
+        // A name ending in `/` is a directory, any other one a link to it.
+        let verdict = |entries: &[(&str, &str)], declared| {
             let archive = dir.path().join("a.tar");
             let mut builder = tar::Builder::new(Vec::new());
             let mut header = tar::Header::new_gnu();
             header.set_mode(0o777);
             header.set_size(0);
-            if directory_first {
-                header.set_entry_type(tar::EntryType::Directory);
-                builder
-                    .append_data(&mut header, "p/", std::io::empty())
-                    .unwrap();
+            for &(name, target) in entries {
+                if name.ends_with('/') {
+                    header.set_entry_type(tar::EntryType::Directory);
+                    builder
+                        .append_data(&mut header, name, std::io::empty())
+                        .unwrap();
+                } else {
+                    header.set_entry_type(tar::EntryType::Symlink);
+                    builder.append_link(&mut header, name, target).unwrap();
+                }
             }
-            header.set_entry_type(tar::EntryType::Symlink);
-            builder.append_link(&mut header, "p", "t").unwrap();
-            builder.append_link(&mut header, "p/l", "x").unwrap();
             std::fs::write(&archive, builder.into_inner().unwrap()).unwrap();
             let listed = ListRequest::new(&config)
                 .for_extraction(&archive, DecodeReuse::default())
@@ -1003,14 +1006,23 @@ mod tests {
                 })
             );
         };
+        let plain: &[_] = &[("p", "t"), ("p/l", "x")];
+        let directory_first: &[_] = &[("p/", ""), ("p", "t"), ("p/l", "x")];
 
-        below_link(verdict(false, None));
-        below_link(verdict(false, Some(ExistingFiles::Overwrite)));
-        below_link(verdict(true, None));
-        // A skipping run may keep a directory where a link would be, which
-        // the names alone do not tell.
-        verdict(false, Some(ExistingFiles::Skip)).unwrap();
-        verdict(true, Some(ExistingFiles::Skip)).unwrap();
+        below_link(verdict(plain, None));
+        below_link(verdict(plain, Some(ExistingFiles::Skip)));
+        below_link(verdict(directory_first, None));
+        // A skipping run keeps a directory, so the lower link is below none,
+        // also where an entry made it through another link.
+        verdict(directory_first, Some(ExistingFiles::Skip)).unwrap();
+        let through_a_link: &[_] = &[
+            ("d/c/", ""),
+            ("q", "d"),
+            ("q/x/", ""),
+            ("d/x", "g"),
+            ("d/x/k", "zz"),
+        ];
+        verdict(through_a_link, Some(ExistingFiles::Skip)).unwrap();
     }
 
     #[test]

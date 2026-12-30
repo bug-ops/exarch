@@ -1273,6 +1273,24 @@ fn counterexamples_of_earlier_runs_keep_their_verdict() {
             ),
             true,
         ),
+        // A link below a link no directory can stand for, after the replay
+        // lost an entry's place.
+        (
+            case(
+                Format::SevenPacked,
+                vec![
+                    link("p", "t"),
+                    file("p/y"),
+                    link("b", "c"),
+                    link("b/l", "zz"),
+                ],
+                vec![held_dir("t")],
+                &config,
+                DestinationCheck::Replaceable,
+                Some(ExistingFiles::Skip),
+            ),
+            false,
+        ),
     ];
     let temp = tempfile::tempdir().unwrap();
     let tally = Mutex::new(Tally::default());

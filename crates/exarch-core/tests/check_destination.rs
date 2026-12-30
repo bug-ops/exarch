@@ -1380,19 +1380,45 @@ fn a_name_spelled_as_a_directory_is_refused_where_its_link_leaves_the_destinatio
 fn a_check_of_deep_names_does_not_run_out_of_lookups() {
     let config = SecurityConfig::default().with_allow_hardlinks(true);
     let parent = "x/".repeat(29);
-    let target = format!("{}a/f", "a/../".repeat(15));
-    let mut entries = vec![tar_dir("a"), tar_file("a/f", b"x")];
-    entries.extend((0..1500).map(|i| tar_hardlink(&format!("{parent}{i}/h"), &target)));
-    entries.push(tar_hardlink("z", "absent"));
-    let (_dir, _, listed) = listed(&entries, &config);
-    let dest = TempDir::new().unwrap();
+    // The longer target has far more components than the depth limit, which
+    // does not bound a hardlink target.
+    for pairs in [15, 150] {
+        let target = format!("{}a/f", "a/../".repeat(pairs));
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o755);
+        header.set_size(0);
+        header.set_entry_type(tar::EntryType::Directory);
+        builder
+            .append_data(&mut header, "a/", std::io::empty())
+            .unwrap();
+        header.set_entry_type(tar::EntryType::Regular);
+        builder
+            .append_data(&mut header, "a/f", std::io::empty())
+            .unwrap();
+        header.set_entry_type(tar::EntryType::Link);
+        for i in 0..1500 {
+            builder
+                .append_link(&mut header, format!("{parent}{i}/h"), &target)
+                .unwrap();
+        }
+        builder.append_link(&mut header, "z", "absent").unwrap();
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("a.tar");
+        std::fs::write(&archive, builder.into_inner().unwrap()).unwrap();
+        let listed = ListRequest::new(&config)
+            .for_extraction(&archive, DecodeReuse::default())
+            .unwrap();
+        let dest = TempDir::new().unwrap();
 
-    let error = listed
-        .check_destination(dest.path(), DestinationCheck::Vacant)
-        .unwrap_err();
+        let error = listed
+            .check_destination(dest.path(), DestinationCheck::Vacant)
+            .unwrap_err();
 
-    assert_matches!(
-        error,
-        ArchiveError::InvalidArchive(exarch_core::Malformation::HardlinkTargetAbsent { .. })
-    );
+        assert_matches!(
+            error,
+            ArchiveError::InvalidArchive(exarch_core::Malformation::HardlinkTargetAbsent { .. }),
+            "{pairs}"
+        );
+    }
 }

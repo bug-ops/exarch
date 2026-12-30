@@ -275,7 +275,8 @@ closed_enum! {
         /// ([`ExistingFiles::Skip`]) is checked for that run instead, which
         /// skips those occupants. This holds only on unix with symlinks
         /// allowed; elsewhere they are refused. A listing told no policy is
-        /// checked for an overwrite run.
+        /// checked for an overwrite run, but a refusal of the destination is
+        /// lifted only when a skip run completes too.
         Replaceable => "replaceable",
     }
 }
@@ -374,16 +375,19 @@ impl ListedArchive {
     /// [`DestinationCheck::Replaceable`] answers for an overwrite run unless
     /// [`ListOptions::existing_files`](crate::ListOptions::existing_files)
     /// declared [`ExistingFiles::Skip`], which extraction also defaults to.
-    /// No other declaration changes what it checks. Where an earlier entry may
-    /// change what a later path leads to, the run is replayed without writing,
-    /// and passes if the replay completes; a destination that already refuses
-    /// an entry then passes only on unix with symlinks allowed, so a declared
-    /// `Skip` can still refuse what such a run would complete elsewhere.
+    /// Where an earlier entry may change what a later path leads to, the run is
+    /// replayed without writing, and passes if the replay completes. A
+    /// destination that already refuses an entry passes that way only on unix
+    /// with symlinks allowed, so a declared `Skip` can still refuse what such a
+    /// run would complete elsewhere. With no declared policy, such a refusal is
+    /// lifted only when an overwrite and a skip replay both complete; declare
+    /// [`ExistingFiles::Overwrite`] to be checked for that run alone.
     ///
     /// A replay may look up only so many names, a number that grows with the
     /// entries of the archive. One that needs more decides nothing, and the
-    /// verdict is the one reached without it, except that a symlink entry below
-    /// a symlink entry is still refused, from the names in the archive.
+    /// verdict is the one reached without it, except that a run that does not
+    /// keep what exists is still refused a symlink entry written below the name
+    /// of a symlink entry.
     ///
     /// The check is advisory: the write itself decides again, so a path that
     /// appears after the check is still handled by

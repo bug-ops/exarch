@@ -543,7 +543,7 @@ pub(super) fn judge(
     check: DestinationCheck,
     declared: Option<ExistingFiles>,
 ) -> Result<Judged> {
-    let budget = LookupBudget::for_listing(manifest.entries());
+    let budget = LookupBudget::for_listing(manifest.entries(), config);
     judge_within(manifest, config, dest, check, declared, &budget)
 }
 
@@ -1005,9 +1005,11 @@ mod tests {
         };
 
         below_link(verdict(false, None));
-        below_link(verdict(false, Some(ExistingFiles::Skip)));
+        below_link(verdict(false, Some(ExistingFiles::Overwrite)));
         below_link(verdict(true, None));
-        // A skipping run keeps the directory, so the lower link is below none.
+        // A skipping run may keep a directory where a link would be, which
+        // the names alone do not tell.
+        verdict(false, Some(ExistingFiles::Skip)).unwrap();
         verdict(true, Some(ExistingFiles::Skip)).unwrap();
     }
 
@@ -1099,7 +1101,10 @@ mod tests {
             .unwrap()
         };
 
-        let within = judged(LookupBudget::for_listing(listed.manifest.entries()));
+        let within = judged(LookupBudget::for_listing(
+            listed.manifest.entries(),
+            &listed.config,
+        ));
         within.verdict.unwrap();
         assert_eq!(within.replayed, Some(Forecast::Completes));
 

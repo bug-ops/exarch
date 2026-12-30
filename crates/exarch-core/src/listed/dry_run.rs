@@ -146,45 +146,41 @@ pub(super) fn replay(
 /// The refusal of a symlink entry below a symlink entry, read from the listing
 /// without a lookup, for a replay that ran out of them.
 ///
-/// No run removes a link, and only a skipping run can pass over the upper one,
-/// to keep a directory there. The static walk refuses a link over a directory
-/// of the destination, so only one an earlier entry makes is looked for. One
-/// made through another link is not seen, which refuses a run that would pass.
+/// No run removes a link, but a skipping run may keep a directory where the
+/// upper one would be, made under any name that leads there, so it gets no
+/// answer.
 fn listed_link_below_link(
     manifest: &ArchiveManifest,
     config: &SecurityConfig,
     root: &PinnedRoot,
     existing: ExistingFiles,
 ) -> Option<ArchiveError> {
+    if existing == ExistingFiles::Skip {
+        return None;
+    }
     let names = NameRule::of_volume(root.dest().as_path());
-    let skips = existing == ExistingFiles::Skip;
     let mut links = HashSet::new();
-    let mut directories = HashSet::new();
-    for entry in manifest.entries() {
+    let symlinks = manifest
+        .entries()
+        .iter()
+        .filter(|entry| matches!(entry.kind, ManifestEntryKind::Symlink { .. }));
+    for entry in symlinks {
         let Some((landing, false)) = routed(entry, config, |landing, left_out| {
             (landing.as_path().to_path_buf(), left_out)
         }) else {
             continue;
         };
         let folded = folded_path(names, &landing);
-        if matches!(entry.kind, ManifestEntryKind::Symlink { .. }) {
-            let above = landing
-                .ancestors()
-                .zip(folded.ancestors())
-                .skip(1)
-                .filter(|(_, folded)| links.contains(*folded))
-                .last();
-            if let Some((parent, _)) = above {
-                return Some(ParentBlocker::Symlink.error(&landing, parent, OccupiedBy::Archive));
-            }
-            if !directories.contains(&folded) {
-                links.insert(folded.clone());
-            }
+        let above = landing
+            .ancestors()
+            .zip(folded.ancestors())
+            .skip(1)
+            .filter(|(_, folded)| links.contains(*folded))
+            .last();
+        if let Some((parent, _)) = above {
+            return Some(ParentBlocker::Symlink.error(&landing, parent, OccupiedBy::Archive));
         }
-        if skips {
-            let own = usize::from(!matches!(entry.kind, ManifestEntryKind::Directory));
-            directories.extend(folded.ancestors().skip(own).map(Path::to_path_buf));
-        }
+        links.insert(folded);
     }
     None
 }
@@ -437,6 +433,7 @@ impl FsView for ReplayFs<'_> {
 struct DryRun<'a> {
     config: &'a SecurityConfig,
     root: &'a PinnedRoot,
+    existing: ExistingFiles,
     policy: OccupantPolicy,
     collisions: Collisions,
     claims: LandingClaims,
@@ -480,6 +477,7 @@ impl<'a> DryRun<'a> {
         Self {
             config,
             root,
+            existing,
             policy: OccupantPolicy::new(existing, config.repeated_paths),
             collisions: Collisions::of(config.allowed.hardlinks, &config.selection),
             claims: LandingClaims::new(config.allowed.hardlinks, &config.selection)
@@ -651,7 +649,8 @@ impl<'a> DryRun<'a> {
 
     /// What is left to check once an entry's place is unknown: a symlink entry
     /// below a symlink of the run, which no later entry removes. The links
-    /// passed from here on are noted at their names.
+    /// passed from here on are noted at their names, except by a skipping run,
+    /// which may keep a directory there.
     fn link_below_link(&mut self, entry: &ArchiveEntry) -> Result<()> {
         let ManifestEntryKind::Symlink { target } = &entry.kind else {
             return Ok(());
@@ -667,7 +666,7 @@ impl<'a> DryRun<'a> {
             return self.require_no_link_above(&landing, Above::UnreadLink);
         }
         self.require_no_link_above(&landing, Above::AnyLink)?;
-        if self.lost.is_some() {
+        if self.lost.is_some() && self.existing != ExistingFiles::Skip {
             self.insert(landing, link_node(target.path()))?;
         }
         Ok(())

@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A hardlink to a hardlink, symlink or directory the selection leaves out, reached through an archive symlink or a stripped prefix, is `SecurityViolation`, not `InvalidArchive` (#1649).
 - The destination check refuses a directory or own-directory link that completes a dangling destination link when it is spelled in another case, also where extraction succeeded on a case-insensitive volume (#1649).
 - On Unix with symlinks allowed, `check_destination` follows a declared skip policy when deciding whether a name can be replaced.
-- `check_destination` without a declared duplicate policy can now refuse an archive that only one policy completes.
+- `check_destination` without a declared existing-files policy can now refuse an archive that only one policy completes.
 - `exarch-cli` and `check_destination` refuse a hardlink whose target is never written before writing anything.
 
 ### Added

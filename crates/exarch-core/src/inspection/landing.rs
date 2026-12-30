@@ -831,7 +831,7 @@ impl ArchiveManifest {
         destination: Option<&mut DestinationProbe<'_>>,
         unlisted: Option<(&UnlistedEntry, &ArchiveError)>,
     ) -> Option<ArchiveError> {
-        let budget = LookupBudget::for_listing(self.entries());
+        let budget = LookupBudget::for_listing(self.entries(), config);
         self.first_pass_within(config, existing, destination, unlisted, &budget)
     }
 
@@ -2382,7 +2382,7 @@ mod tests {
         };
 
         assert_matches!(
-            refusal(LookupBudget::for_listing(manifest.entries())),
+            refusal(LookupBudget::for_listing(manifest.entries(), &config)),
             Some(ArchiveError::SymlinkEscape { .. })
         );
         assert_matches!(refusal(LookupBudget::new(0)), None);

@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 use crate::ExistingFiles;
 use crate::OccupiedBy;
+use crate::SecurityConfig;
 use crate::formats::handle_resolution::Refusal;
 use crate::formats::handle_resolution::dest_relative;
 #[cfg(windows)]
@@ -79,17 +80,23 @@ impl LookupBudget {
     }
 
     /// The budget of a check of the listing `entries`, which grows with their
-    /// names and link targets.
-    pub(crate) fn for_listing(entries: &[ArchiveEntry]) -> Self {
+    /// names and link targets. A name or symlink target counts up to the depth
+    /// limit, so that one a run refuses for its depth buys no more lookups.
+    pub(crate) fn for_listing(entries: &[ArchiveEntry], config: &SecurityConfig) -> Self {
+        let depth = config.max_path_depth.get();
+        let capped = |path: &Path| path.components().take(depth).count();
         Self::new(entries.iter().fold(BASE_LOOKUPS, |limit, entry| {
-            let target = match &entry.kind {
-                ManifestEntryKind::Symlink { target } | ManifestEntryKind::Hardlink { target } => {
-                    target.path()
+            let of_target = match &entry.kind {
+                ManifestEntryKind::Symlink { target } => target.path().map_or(0, capped),
+                // A run walks a hardlink target of any depth.
+                ManifestEntryKind::Hardlink { target } if config.allowed.hardlinks.is_allowed() => {
+                    target.path().map_or(0, |path| path.components().count())
                 }
-                ManifestEntryKind::File { .. } | ManifestEntryKind::Directory => None,
+                ManifestEntryKind::Hardlink { .. }
+                | ManifestEntryKind::File { .. }
+                | ManifestEntryKind::Directory => 0,
             };
-            let of_target = target.map_or(0, |target| target.components().count());
-            let components = entry.path.components().count().saturating_add(of_target);
+            let components = capped(&entry.path).saturating_add(of_target);
             let components = u64::try_from(components).unwrap_or(u64::MAX);
             limit
                 .saturating_add(LOOKUPS_PER_ENTRY)
@@ -539,6 +546,7 @@ mod tests {
 
     use super::*;
     use crate::ArchiveError;
+    use crate::LinkTarget;
     use crate::security::fs_view::CollisionRecording;
     use crate::security::fs_view::NodeBudget;
     use crate::security::fs_view::VirtualRoot;
@@ -619,6 +627,39 @@ mod tests {
     }
 
     #[test]
+    fn only_components_a_run_can_walk_add_lookups() {
+        let config = SecurityConfig::default().with_max_path_depth(crate::non_zero!(4));
+        let hardlinks = config.clone().with_allow_hardlinks(true);
+        let lookups = |config: &SecurityConfig, name: &str, kind: ManifestEntryKind| {
+            let entries = [ArchiveEntry::new(name.into(), kind)];
+            LookupBudget::for_listing(&entries, config).left.get()
+        };
+        let symlink = |target: &str| ManifestEntryKind::Symlink {
+            target: LinkTarget::Recorded(target.into()),
+        };
+        let hardlink = |target: &str| ManifestEntryKind::Hardlink {
+            target: LinkTarget::Recorded(target.into()),
+        };
+
+        let at_limit = lookups(&config, "a/b/c/d", symlink("t/t/t/t"));
+        assert_eq!(
+            lookups(&config, "a/b/c/d/e", symlink("t/t/t/t/t")),
+            at_limit
+        );
+        assert!(lookups(&config, "a/b/c", symlink("t/t/t/t")) < at_limit);
+        assert!(lookups(&config, "a/b/c/d", symlink("t/t/t")) < at_limit);
+
+        assert!(
+            lookups(&hardlinks, "a", hardlink("t/t/t/t/t"))
+                > lookups(&hardlinks, "a", hardlink("t/t/t/t"))
+        );
+        assert_eq!(
+            lookups(&config, "a", hardlink("t/t/t/t/t")),
+            lookups(&config, "a", hardlink("t"))
+        );
+    }
+
+    #[test]
     fn a_path_is_listed_once_and_a_refusal_is_not_remembered() {
         let budget = LookupBudget::new(0);
         let path = Path::new("d");
@@ -628,6 +669,23 @@ mod tests {
             .unwrap_err();
         budget.listed_once(path, || Ok(())).unwrap();
         budget.listed_once(path, || panic!("listed again")).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_path_is_remembered_as_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "").unwrap();
+        let dest = DestDir::new(dir.path().to_path_buf()).unwrap();
+        let tree = tree();
+        let budget = LookupBudget::new(1);
+
+        Overlay::new(&dest, &tree, None)
+            .within(&budget)
+            .held(Path::new("a"))
+            .unwrap();
+
+        assert!(budget.listed.borrow().contains(&dest.as_path().join("a")));
     }
 
     #[cfg(windows)]

@@ -1254,6 +1254,25 @@ fn counterexamples_of_earlier_runs_keep_their_verdict() {
             ),
             false,
         ),
+        // A directory a skipping run keeps under a link, after the replay lost
+        // an entry's place.
+        (
+            case(
+                Format::SevenPacked,
+                vec![
+                    link("p", "t"),
+                    file("p/y"),
+                    dir("a"),
+                    link("a", "b"),
+                    link("a/l", "zz"),
+                ],
+                vec![held_dir("t")],
+                &config,
+                DestinationCheck::Replaceable,
+                Some(ExistingFiles::Skip),
+            ),
+            true,
+        ),
     ];
     let temp = tempfile::tempdir().unwrap();
     let tally = Mutex::new(Tally::default());

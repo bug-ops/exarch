@@ -83,6 +83,7 @@ use crate::selection::LeftOut;
 use crate::selection::OpenedKind;
 use crate::selection::SelectionRun;
 use crate::selection::TargetMapping;
+use crate::selection::folded_path;
 use crate::types::DestDir;
 use crate::types::SafePath;
 use crate::types::safe_path::Resolved;
@@ -136,9 +137,56 @@ pub(super) fn replay(
     // What was concluded after a refused lookup rests on names that were not
     // read, a refusal as much as a completion.
     if budget.is_spent() {
-        return Foreseen::Undecided(Doubt::Io);
+        return listed_link_below_link(manifest, config, root, existing)
+            .map_or(Foreseen::Undecided(Doubt::Io), Foreseen::Refuses);
     }
     foreseen
+}
+
+/// The refusal of a symlink entry below a symlink entry, read from the listing
+/// without a lookup, for a replay that ran out of them.
+///
+/// No run removes a link, and only a skipping run can pass over the upper one,
+/// to keep a directory there. The static walk refuses a link over a directory
+/// of the destination, so only one an earlier entry makes is looked for. One
+/// made through another link is not seen, which refuses a run that would pass.
+fn listed_link_below_link(
+    manifest: &ArchiveManifest,
+    config: &SecurityConfig,
+    root: &PinnedRoot,
+    existing: ExistingFiles,
+) -> Option<ArchiveError> {
+    let names = NameRule::of_volume(root.dest().as_path());
+    let skips = existing == ExistingFiles::Skip;
+    let mut links = HashSet::new();
+    let mut directories = HashSet::new();
+    for entry in manifest.entries() {
+        let Some((landing, false)) = routed(entry, config, |landing, left_out| {
+            (landing.as_path().to_path_buf(), left_out)
+        }) else {
+            continue;
+        };
+        let folded = folded_path(names, &landing);
+        if matches!(entry.kind, ManifestEntryKind::Symlink { .. }) {
+            let above = landing
+                .ancestors()
+                .zip(folded.ancestors())
+                .skip(1)
+                .filter(|(_, folded)| links.contains(*folded))
+                .last();
+            if let Some((parent, _)) = above {
+                return Some(ParentBlocker::Symlink.error(&landing, parent, OccupiedBy::Archive));
+            }
+            if !directories.contains(&folded) {
+                links.insert(folded.clone());
+            }
+        }
+        if skips {
+            let own = usize::from(!matches!(entry.kind, ManifestEntryKind::Directory));
+            directories.extend(folded.ancestors().skip(own).map(Path::to_path_buf));
+        }
+    }
+    None
 }
 
 /// The merged view of the destination and of what the replayed run made.

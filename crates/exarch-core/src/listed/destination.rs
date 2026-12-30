@@ -543,7 +543,7 @@ pub(super) fn judge(
     check: DestinationCheck,
     declared: Option<ExistingFiles>,
 ) -> Result<Judged> {
-    let budget = LookupBudget::for_entries(manifest.entries().len());
+    let budget = LookupBudget::for_listing(manifest.entries());
     judge_within(manifest, config, dest, check, declared, &budget)
 }
 
@@ -959,6 +959,112 @@ mod tests {
     use crate::ListRequest;
 
     #[test]
+    fn a_check_out_of_lookups_refuses_a_link_below_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SecurityConfig::default().with_allow_symlinks(true);
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let verdict = |directory_first: bool, declared| {
+            let archive = dir.path().join("a.tar");
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o777);
+            header.set_size(0);
+            if directory_first {
+                header.set_entry_type(tar::EntryType::Directory);
+                builder
+                    .append_data(&mut header, "p/", std::io::empty())
+                    .unwrap();
+            }
+            header.set_entry_type(tar::EntryType::Symlink);
+            builder.append_link(&mut header, "p", "t").unwrap();
+            builder.append_link(&mut header, "p/l", "x").unwrap();
+            std::fs::write(&archive, builder.into_inner().unwrap()).unwrap();
+            let listed = ListRequest::new(&config)
+                .for_extraction(&archive, DecodeReuse::default())
+                .unwrap();
+            judge_within(
+                &listed.manifest,
+                &listed.config,
+                &dest,
+                DestinationCheck::Replaceable,
+                declared,
+                &LookupBudget::new(0),
+            )
+            .unwrap()
+            .verdict
+        };
+        let below_link = |verdict: Result<()>| {
+            assert_matches!(
+                verdict,
+                Err(ArchiveError::SecurityViolation {
+                    kind: crate::Violation::SymlinkParent { .. },
+                    ..
+                })
+            );
+        };
+
+        below_link(verdict(false, None));
+        below_link(verdict(false, Some(ExistingFiles::Skip)));
+        below_link(verdict(true, None));
+        // A skipping run keeps the directory, so the lower link is below none.
+        verdict(true, Some(ExistingFiles::Skip)).unwrap();
+    }
+
+    #[test]
+    fn a_replay_out_of_lookups_decides_nothing_wherever_it_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.tar");
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o755);
+        header.set_size(0);
+        header.set_entry_type(tar::EntryType::Directory);
+        builder
+            .append_data(&mut header, "d/", std::io::empty())
+            .unwrap();
+        header.set_entry_type(tar::EntryType::Symlink);
+        builder.append_link(&mut header, "s", "d").unwrap();
+        header.set_entry_type(tar::EntryType::Regular);
+        builder
+            .append_data(&mut header, "s/f", std::io::empty())
+            .unwrap();
+        std::fs::write(&archive, builder.into_inner().unwrap()).unwrap();
+        let dest = dir.path().join("dest");
+        std::fs::create_dir_all(dest.join("d")).unwrap();
+        std::fs::write(dest.join("d/f"), b"old").unwrap();
+        let config = SecurityConfig::default().with_allow_symlinks(true);
+        let listed = ListRequest::new(&config)
+            .for_extraction(&archive, DecodeReuse::default())
+            .unwrap();
+
+        for declared in [ExistingFiles::Skip, ExistingFiles::Overwrite] {
+            for limit in 0.. {
+                let budget = LookupBudget::new(limit);
+                let judged = judge_within(
+                    &listed.manifest,
+                    &listed.config,
+                    &dest,
+                    DestinationCheck::Replaceable,
+                    Some(declared),
+                    &budget,
+                )
+                .unwrap();
+                judged.verdict.unwrap();
+                if !budget.is_spent() {
+                    assert_eq!(judged.replayed, Some(Forecast::Completes));
+                    break;
+                }
+                assert_eq!(
+                    judged.replayed,
+                    Some(Forecast::Undecided(Doubt::Io)),
+                    "{declared:?} {limit}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_check_out_of_lookups_answers_as_the_static_pass_does() {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("a.tar");
@@ -993,7 +1099,7 @@ mod tests {
             .unwrap()
         };
 
-        let within = judged(LookupBudget::for_entries(2));
+        let within = judged(LookupBudget::for_listing(listed.manifest.entries()));
         within.verdict.unwrap();
         assert_eq!(within.replayed, Some(Forecast::Completes));
 

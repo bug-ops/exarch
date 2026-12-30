@@ -20,6 +20,8 @@ use crate::formats::handle_resolution::Refusal;
 use crate::formats::handle_resolution::dest_relative;
 #[cfg(windows)]
 use crate::formats::short_name;
+use crate::inspection::manifest::ArchiveEntry;
+use crate::inspection::manifest::ManifestEntryKind;
 use crate::security::fs_view::AbsentName;
 use crate::security::fs_view::Containment;
 use crate::security::fs_view::Followed;
@@ -43,12 +45,17 @@ use crate::types::DestDir;
 use crate::types::safe_symlink::has_root_or_prefix;
 use crate::types::safe_symlink::resolve_link_target_by_path;
 
-/// Lookups every check may make however few its entries.
+/// Lookups every check may make however small its listing.
 const BASE_LOOKUPS: u64 = 1 << 16;
 
-/// Lookups a check may make for each entry on top of [`BASE_LOOKUPS`], many
-/// times what a walk to an entry's landing takes.
+/// Lookups a check may make for each entry on top of [`BASE_LOOKUPS`].
 const LOOKUPS_PER_ENTRY: u64 = 64;
+
+/// Lookups a check may make for each component of an entry's name and link
+/// target on top of those. A walk takes about one for a component and a check
+/// replays at most twice, so no listing spends them on its own names: only
+/// passing through links does.
+const LOOKUPS_PER_COMPONENT: u64 = 8;
 
 /// The names one destination check may still look up through its overlays.
 ///
@@ -71,10 +78,23 @@ impl LookupBudget {
         }
     }
 
-    /// The budget of a check of `entries` entries.
-    pub(crate) fn for_entries(entries: usize) -> Self {
-        let entries = u64::try_from(entries).unwrap_or(u64::MAX);
-        Self::new(BASE_LOOKUPS.saturating_add(LOOKUPS_PER_ENTRY.saturating_mul(entries)))
+    /// The budget of a check of the listing `entries`, which grows with their
+    /// names and link targets.
+    pub(crate) fn for_listing(entries: &[ArchiveEntry]) -> Self {
+        Self::new(entries.iter().fold(BASE_LOOKUPS, |limit, entry| {
+            let target = match &entry.kind {
+                ManifestEntryKind::Symlink { target } | ManifestEntryKind::Hardlink { target } => {
+                    target.path()
+                }
+                ManifestEntryKind::File { .. } | ManifestEntryKind::Directory => None,
+            };
+            let of_target = target.map_or(0, |target| target.components().count());
+            let components = entry.path.components().count().saturating_add(of_target);
+            let components = u64::try_from(components).unwrap_or(u64::MAX);
+            limit
+                .saturating_add(LOOKUPS_PER_ENTRY)
+                .saturating_add(LOOKUPS_PER_COMPONENT.saturating_mul(components))
+        }))
     }
 
     pub(crate) fn is_spent(&self) -> bool {

@@ -9,6 +9,10 @@
 mod refusal_kind;
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
+#[cfg(target_os = "macos")]
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
+#[path = "../src/testkit/volume.rs"]
+mod volume;
 
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -211,7 +215,7 @@ fn check_refuses_a_dangling_destination_link_above_a_left_out_entry_unless_compl
 #[cfg(target_os = "macos")]
 #[test]
 fn check_judges_a_landing_the_run_has_already_replaced_under_the_declared_policy() {
-    if !folds_case() {
+    if !volume::folds_case(TempDir::new().unwrap().path()) {
         eprintln!("WARNING: the volume is case sensitive; #1643 was not exercised");
         return;
     }
@@ -249,13 +253,6 @@ fn check_judges_a_landing_the_run_has_already_replaced_under_the_declared_policy
         ExistingFiles::Overwrite,
         occupy,
     );
-}
-
-#[cfg(target_os = "macos")]
-fn folds_case() -> bool {
-    let dir = TempDir::new().unwrap();
-    std::fs::write(dir.path().join("probe"), b"").unwrap();
-    dir.path().join("PROBE").exists()
 }
 
 #[test]

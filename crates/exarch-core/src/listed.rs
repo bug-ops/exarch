@@ -371,19 +371,19 @@ impl ListedArchive {
     /// existing symlink would be followed out of `dest` or a symlink landing
     /// over an existing symlink has an unread or different archive target.
     ///
-    /// The run that is checked is the one
+    /// [`DestinationCheck::Replaceable`] answers for an overwrite run unless
     /// [`ListOptions::existing_files`](crate::ListOptions::existing_files)
-    /// declared. With no declared policy, [`DestinationCheck::Replaceable`]
-    /// answers for an overwrite run, although extraction defaults to
-    /// [`ExistingFiles::Skip`]. Where an earlier entry may change what a later
-    /// path leads to, the run is replayed without writing, and passes if the
-    /// replay completes; a destination that already refuses an entry then
-    /// passes only on unix with symlinks allowed, so a declared `Skip` can
-    /// still refuse what such a run would complete elsewhere.
+    /// declared [`ExistingFiles::Skip`], which extraction also defaults to.
+    /// No other declaration changes what it checks. Where an earlier entry may
+    /// change what a later path leads to, the run is replayed without writing,
+    /// and passes if the replay completes; a destination that already refuses
+    /// an entry then passes only on unix with symlinks allowed, so a declared
+    /// `Skip` can still refuse what such a run would complete elsewhere.
     ///
     /// A replay may look up only so many names, a number that grows with the
     /// entries of the archive. One that needs more decides nothing, and the
-    /// verdict is the one reached without it.
+    /// verdict is the one reached without it, except that a symlink entry below
+    /// a symlink entry is still refused, from the names in the archive.
     ///
     /// The check is advisory: the write itself decides again, so a path that
     /// appears after the check is still handled by

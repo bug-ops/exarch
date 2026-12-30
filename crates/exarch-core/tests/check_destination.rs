@@ -1349,11 +1349,50 @@ fn a_name_spelled_as_a_directory_is_refused_where_its_link_leaves_the_destinatio
             .with_options(ExtractionOptions::default().with_existing_files(ExistingFiles::Skip))
             .extract(&archive, dest.path());
 
+        let extracted = extracted.unwrap_err();
         assert_eq!(
-            extracted.unwrap_err().to_string(),
+            extracted.to_string(),
             format!("path traversal detected: {name}"),
             "type {kind}"
         );
-        assert_matches!(checked, Err(_), "{name} type {kind}");
+        assert_matches!(
+            extracted,
+            ArchiveError::PartialExtraction(partial)
+                if matches!(partial.cause(), ArchiveError::PathTraversal { .. }),
+            "{name} type {kind}"
+        );
+        // The check answers with the refusal of the standing link.
+        assert_matches!(
+            checked,
+            Err(ArchiveError::SecurityViolation {
+                kind: exarch_core::Violation::ReplacesSymlink { .. },
+                ..
+            }),
+            "{name} type {kind}"
+        );
     }
+}
+
+/// Names as deep as the limit allows, with link targets that step in and out,
+/// take many lookups each; no link stands in the way, so the check decides.
+#[cfg(unix)]
+#[test]
+fn a_check_of_deep_names_does_not_run_out_of_lookups() {
+    let config = SecurityConfig::default().with_allow_hardlinks(true);
+    let parent = "x/".repeat(29);
+    let target = format!("{}a/f", "a/../".repeat(15));
+    let mut entries = vec![tar_dir("a"), tar_file("a/f", b"x")];
+    entries.extend((0..1500).map(|i| tar_hardlink(&format!("{parent}{i}/h"), &target)));
+    entries.push(tar_hardlink("z", "absent"));
+    let (_dir, _, listed) = listed(&entries, &config);
+    let dest = TempDir::new().unwrap();
+
+    let error = listed
+        .check_destination(dest.path(), DestinationCheck::Vacant)
+        .unwrap_err();
+
+    assert_matches!(
+        error,
+        ArchiveError::InvalidArchive(exarch_core::Malformation::HardlinkTargetAbsent { .. })
+    );
 }

@@ -1196,6 +1196,73 @@ impl From<NodeBudgetExceeded> for PlaceError {
 
 type FoldFn = for<'a> fn(&'a OsStr) -> Cow<'a, OsStr>;
 
+/// How names are told apart: by a [`PathModel`], or as the volume of a
+/// destination does where a run into it is judged before anything is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NameRule {
+    /// The rule of [`PathModel::Host`].
+    Host,
+    /// The rule of [`PathModel::Portable`].
+    Portable,
+    /// Case kept apart and canonically equivalent spellings one name, as on a
+    /// case-sensitive APFS volume.
+    #[cfg_attr(
+        not(any(target_os = "macos", test)),
+        expect(dead_code, reason = "only macOS volumes are asked")
+    )]
+    CaseSensitive,
+}
+
+impl From<PathModel> for NameRule {
+    fn from(model: PathModel) -> Self {
+        match model {
+            PathModel::Host => Self::Host,
+            PathModel::Portable => Self::Portable,
+        }
+    }
+}
+
+impl NameRule {
+    /// The rule of the volume holding `path`, or else its nearest ancestor that
+    /// can be asked; that of the host where none says it keeps case apart.
+    pub(crate) fn of_volume(path: &Path) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let keeps_case = path
+                .ancestors()
+                .map(|dir| if dir.is_empty() { Path::new(".") } else { dir })
+                .find_map(crate::types::dest_dir::keeps_case);
+            if keeps_case == Some(true) {
+                return Self::CaseSensitive;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = path;
+        Self::Host
+    }
+
+    fn fold_fn(self) -> FoldFn {
+        match self {
+            Self::Host => fold,
+            Self::Portable => portable_fold,
+            Self::CaseSensitive => keeping_case_fold,
+        }
+    }
+
+    /// The key under which two spellings of one file name compare equal.
+    pub(crate) fn name_key(self, name: &OsStr) -> Cow<'_, OsStr> {
+        (self.fold_fn())(name)
+    }
+
+    /// Whether [`Self::name_key`] can merge two different names.
+    pub(crate) const fn folds_names(self) -> bool {
+        match self {
+            Self::Host => PathModel::Host.folds_names(),
+            Self::Portable | Self::CaseSensitive => true,
+        }
+    }
+}
+
 /// The kind of a node in the in-memory tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Node {
@@ -1477,11 +1544,16 @@ impl VirtualTree {
         budget: NodeBudget,
         recording: CollisionRecording,
     ) -> Self {
-        let fold = match model {
-            PathModel::Host => fold,
-            PathModel::Portable => portable_fold,
-        };
+        let fold = NameRule::from(model).fold_fn();
         Self::build(root, model, fold, budget, recording)
+    }
+
+    /// Compares names as `names` says the destination does, in place of the
+    /// rule of the model.
+    #[must_use]
+    pub(crate) fn folding_as(mut self, names: NameRule) -> Self {
+        self.fold = names.fold_fn();
+        self
     }
 
     /// Makes a symlink that lands on a file leave the file in the tree (the
@@ -2695,6 +2767,17 @@ fn fold(name: &OsStr) -> Cow<'_, OsStr> {
     Cow::Borrowed(name)
 }
 
+/// The fold of [`NameRule::CaseSensitive`].
+fn keeping_case_fold(name: &OsStr) -> Cow<'_, OsStr> {
+    use unicode_normalization::UnicodeNormalization;
+    match name.to_str() {
+        Some(text) if !text.is_ascii() => {
+            Cow::Owned(OsString::from(text.nfd().collect::<String>()))
+        }
+        _ => Cow::Borrowed(name),
+    }
+}
+
 /// The fold of [`PathModel::Portable`], the same on every host: the key
 /// macOS uses.
 fn portable_fold(name: &OsStr) -> Cow<'_, OsStr> {
@@ -2762,6 +2845,19 @@ mod tests {
 
     fn sym(target: &str) -> Node {
         Node::Symlink(PathBuf::from(target))
+    }
+
+    #[test]
+    fn a_case_sensitive_volume_merges_only_canonically_equivalent_names() {
+        let key = |name: &str| {
+            NameRule::CaseSensitive
+                .name_key(OsStr::new(name))
+                .into_owned()
+        };
+
+        assert_ne!(key("a"), key("A"));
+        assert_ne!(key("\u{e9}"), key("\u{c9}"));
+        assert_eq!(key("\u{e9}"), key("e\u{301}"));
     }
 
     #[test]

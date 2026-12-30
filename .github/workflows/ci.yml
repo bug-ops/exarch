@@ -507,6 +507,26 @@ jobs:
       - name: Run doctests
         run: cargo test --doc --workspace --all-features --exclude exarch-python --exclude exarch-node
 
+      # The default macOS volume folds case; names are compared differently on
+      # one that does not (#1647).
+      - name: Run tests on a case-sensitive volume
+        if: runner.os == 'macOS'
+        env:
+          EXARCH_REQUIRE_PRODUCERS: "1"
+          EXARCH_REQUIRE_BSDTAR: "1"
+          EXARCH_REQUIRE_PRIVILEGED_TESTS: "1"
+          EXARCH_REQUIRE_LANDLOCK: "1"
+        run: |
+          mkdir "$RUNNER_TEMP/case-sensitive"
+          hdiutil create -size 1500m -fs "Case-sensitive APFS" -volname exarch-cs "$RUNNER_TEMP/cs.dmg"
+          hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/case-sensitive" "$RUNNER_TEMP/cs.dmg"
+          TMPDIR="$RUNNER_TEMP/case-sensitive" cargo nextest run --workspace --all-features --no-fail-fast --exclude exarch-python --exclude exarch-node
+          TMPDIR="$RUNNER_TEMP/case-sensitive" cargo test --doc --workspace --all-features --exclude exarch-python --exclude exarch-node
+
+      - name: Detach the case-sensitive volume
+        if: always() && runner.os == 'macOS'
+        run: hdiutil detach "$RUNNER_TEMP/case-sensitive" || true
+
   # Release-profile tests for exarch-core: exercises cfg(not(debug_assertions))
   # tests (e.g. release-only redaction/security assertions) that the debug-mode
   # `test` job above never runs (see #476). Runs on main only.

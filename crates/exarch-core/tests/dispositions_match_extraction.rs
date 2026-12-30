@@ -22,6 +22,8 @@
 mod common;
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
+#[path = "../src/testkit/volume.rs"]
+mod volume;
 
 use std::collections::BTreeSet;
 use std::io::Cursor;
@@ -279,6 +281,35 @@ fn expectation(manifest: &ArchiveManifest, config: &SecurityConfig) -> Expected 
     expected
 }
 
+/// What a run on disk does with `items` where the volume keeps apart two file
+/// names the dispositions take as one: every file lands. `None` where the
+/// volume compares case as the platform does, or no two names differ only in
+/// case.
+fn kept_apart(dir: &Path, items: &[Item]) -> Option<Expected> {
+    if volume::follows_platform_case(dir) {
+        return None;
+    }
+    let names: BTreeSet<&str> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::File(name) => Some(*name),
+            _ => None,
+        })
+        .collect();
+    let folded: BTreeSet<String> = names.iter().map(|name| name.to_lowercase()).collect();
+    (folded.len() < names.len()).then(|| {
+        assert_eq!(names.len(), items.len(), "only plain files are expected");
+        Expected {
+            refused: false,
+            landed: names.iter().map(PathBuf::from).collect(),
+            files: names.len(),
+            symlinks: 0,
+            duplicates: Vec::new(),
+            extracted: names.len(),
+        }
+    })
+}
+
 /// What a leg left behind: the report and every non-directory it created.
 type Outcome = Result<(ExtractionReport, BTreeSet<PathBuf>), ArchiveError>;
 
@@ -401,12 +432,14 @@ fn assert_leg(label: &str, expected: &Expected, outcome: Outcome) {
     assert_eq!(sampled, expected.duplicates, "{label}: skipped paths");
 }
 
-/// Runs one archive through every leg and compares each with the dispositions;
-/// returns the index of the first refused entry.
+/// Runs one archive through every leg and compares each with the dispositions,
+/// those on disk with [`kept_apart`] where it applies; returns the index of the
+/// first refused entry.
 fn check(
     label: &str,
     format: Format,
     repeats: RepeatedPaths,
+    items: &[Item],
     bytes: &[u8],
     tally: &mut Tally,
 ) -> Option<usize> {
@@ -431,21 +464,23 @@ fn check(
         return None;
     };
     let expected = expectation(&manifest, &config);
+    let kept_apart = kept_apart(dir.path(), items);
+    let on_volume = kept_apart.as_ref().unwrap_or(&expected);
 
     let atomic = refusing().with_staging(Staging::Atomic);
     assert_leg(
         &format!("{label} / in place, absent"),
-        &expected,
+        on_volume,
         on_disk(&archive, &config, refusing(), false),
     );
     assert_leg(
         &format!("{label} / in place, empty"),
-        &expected,
+        on_volume,
         on_disk(&archive, &config, refusing(), true),
     );
     assert_leg(
         &format!("{label} / atomic"),
-        &expected,
+        on_volume,
         on_disk(&archive, &config, atomic, false),
     );
     // A memory sink keeps the symlinks a host without symlink creation refuses.
@@ -483,14 +518,21 @@ fn check_case(format: Format, repeats: RepeatedPaths, case: &Case, tally: &mut T
         tally.inexpressible += 1;
         return;
     };
-    let Some(first) = check(&case.name, format, repeats, &bytes, tally) else {
+    let Some(first) = check(&case.name, format, repeats, &case.items, &bytes, tally) else {
         return;
     };
     let mut scratch = Tally::default();
     let before = build(&case.items[..first]).unwrap();
     let label = format!("{} (first {first})", case.name);
     assert_eq!(
-        check(&label, format, repeats, &before, &mut scratch),
+        check(
+            &label,
+            format,
+            repeats,
+            &case.items[..first],
+            &before,
+            &mut scratch
+        ),
         None,
         "{label}: refused before the first refused entry"
     );
@@ -498,7 +540,14 @@ fn check_case(format: Format, repeats: RepeatedPaths, case: &Case, tally: &mut T
         let through = build(&case.items[..=first]).unwrap();
         let label = format!("{} (through {first})", case.name);
         let list_refused = scratch.list_refused;
-        let refused = check(&label, format, repeats, &through, &mut scratch);
+        let refused = check(
+            &label,
+            format,
+            repeats,
+            &case.items[..=first],
+            &through,
+            &mut scratch,
+        );
         assert!(
             refused.is_some() || scratch.list_refused > list_refused,
             "{label}: the first refused entry does not fail the run"
@@ -552,7 +601,7 @@ fn sevenz_dispositions_match_extraction() {
     assert_eq!(tally.ran, 14, "every archive without a hardlink runs");
     #[cfg(unix)]
     {
-        // `X` repeats `x` only on a case-insensitive volume.
+        // The listing takes `X` as a repeat of `x` on macOS alone.
         let duplicates = if cfg!(target_os = "macos") { 8 } else { 7 };
         assert!(
             tally.duplicates >= duplicates,

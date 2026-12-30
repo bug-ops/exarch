@@ -10,6 +10,10 @@
 
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
+#[cfg(unix)]
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
+#[path = "../src/testkit/volume.rs"]
+mod volume;
 
 use std::assert_matches;
 #[cfg(unix)]
@@ -693,15 +697,6 @@ fn a_stripped_archive_completes_a_dangling_destination_link() {
     }
 }
 
-/// Whether the volume of `dir` takes two spellings of a name as one.
-#[cfg(unix)]
-fn folds_case(dir: &Path) -> bool {
-    std::fs::write(dir.join("probe"), b"").unwrap();
-    let folded = dir.join("PROBE").exists();
-    std::fs::remove_file(dir.join("probe")).unwrap();
-    folded
-}
-
 /// `C` completes the dangling link to `c`, and `S` is the link the archive
 /// makes, only on a volume that takes them as one name.
 #[cfg(unix)]
@@ -729,7 +724,7 @@ fn a_completion_or_own_directory_link_in_another_case_follows_the_volume() {
     for (entries, occupy) in cases {
         let (_dir, archive, listed) = listed_for(&entries, &config, ExistingFiles::Overwrite);
         let dest = TempDir::new().unwrap();
-        let folds = folds_case(dest.path());
+        let folds = volume::folds_case(dest.path());
         occupy(dest.path());
         std::fs::write(dest.path().join("notes.txt"), b"old").unwrap();
 

@@ -11,6 +11,8 @@
 
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
+#[path = "../src/testkit/volume.rs"]
+mod volume;
 
 use std::assert_matches;
 use std::io::Cursor;
@@ -23,6 +25,7 @@ use exarch_core::ExtensionFilter;
 use exarch_core::ExtractRequest;
 use exarch_core::ExtractionOptions;
 use exarch_core::ExtractionReport;
+use exarch_core::Malformation;
 use exarch_core::SecurityConfig;
 use exarch_core::SeekableFormat;
 use exarch_core::SinkExtractRequest;
@@ -302,6 +305,23 @@ fn tar_hardlink_chain_and_case_variant_target() {
         &links_config(),
     );
     let bytes = tar_archive(&[tar_file("a/x", b"data"), tar_hardlink("h", "A/x")]);
+    let dir = TempDir::new().unwrap();
+    if !volume::follows_platform_case(dir.path()) {
+        // The sink folds names as the platform usually does; this volume has
+        // no `A/x`.
+        let options = ExtractionOptions::default();
+        let (host, _) = via_host(Kind::Tar, &bytes, &links_config(), &options);
+        let (sink, _) = via_sink(Kind::Tar, &bytes, &links_config(), &options);
+        assert_matches!(
+            &host,
+            Err(ArchiveError::PartialExtraction(partial)) if matches!(
+                partial.cause(),
+                ArchiveError::InvalidArchive(Malformation::HardlinkTargetAbsent { .. })
+            )
+        );
+        assert!(sink.is_ok(), "{sink:?}");
+        return;
+    }
     let succeeded = assert_parity(
         Kind::Tar,
         bytes.clone(),

@@ -67,9 +67,9 @@ use crate::listed::dry_run::hardlink_in_doubt;
 use crate::listed::dry_run::refuse_hardlink_targets;
 use crate::listed::dry_run::refuses_left_out;
 use crate::listed::dry_run::replay;
+use crate::security::fs_view::NameRule;
 use crate::security::fs_view::Occupant;
 use crate::security::fs_view::ParentBlocker;
-use crate::security::fs_view::PathModel;
 use crate::security::fs_view::relative_below;
 use crate::selection::LandingName;
 use crate::selection::folded_path;
@@ -341,8 +341,8 @@ struct Made {
 }
 
 impl Made {
-    fn note(&mut self, landing: &Landing<'_>) {
-        let path = folded_path(PathModel::Host, landing.path().as_path());
+    fn note(&mut self, landing: &Landing<'_>, names: NameRule) {
+        let path = folded_path(names, landing.path().as_path());
         match Arrival::of(landing.kind()) {
             Arrival::Directory => {
                 self.directories.insert(path);
@@ -361,6 +361,8 @@ struct Visit<'r> {
     symlinks: Admit,
     /// Kept by the probe of a failed listing only.
     made: Option<Made>,
+    /// How the destination volume compares names.
+    names: NameRule,
     root: &'r PinnedRoot,
     parents: ParentCache<'r>,
     check: DestinationCheck,
@@ -413,7 +415,7 @@ impl Visit<'_> {
             verdict = Ok(Occupancy::Free);
         }
         if let Some(made) = &mut self.made {
-            made.note(landing);
+            made.note(landing, self.names);
         }
         match verdict {
             Ok(Occupancy::Free) => {}
@@ -444,7 +446,7 @@ impl Visit<'_> {
         while let Some(part) = parts.next() {
             prefix.push(part);
             if (directory || parts.peek().is_some())
-                && (made.links.contains(&folded_path(PathModel::Host, &prefix))
+                && (made.links.contains(&folded_path(self.names, &prefix))
                     || (followed.is_allowed() && self.is_completed_link(made, &prefix)))
             {
                 return true;
@@ -470,8 +472,7 @@ impl Visit<'_> {
             Some(place.as_path())
         };
         place.is_some_and(|place| {
-            made.directories
-                .contains(&folded_path(PathModel::Host, place))
+            made.directories.contains(&folded_path(self.names, place))
                 && matches!(
                     root.join(place).symlink_metadata(),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -482,7 +483,7 @@ impl Visit<'_> {
 
 /// How [`judge`] reached its verdict.
 #[cfg_attr(
-    not(test),
+    not(all(test, unix)),
     expect(dead_code, reason = "the differential test reads how it was reached")
 )]
 pub(super) struct Judged {
@@ -542,12 +543,13 @@ pub(super) fn judge(
 ) -> Result<Judged> {
     let Some(root) = open_destination(dest)? else {
         return Ok(Judged {
-            verdict: refuse_hardlink_targets(manifest, config),
+            verdict: refuse_hardlink_targets(manifest, config, NameRule::of_volume(dest)),
             replayed: None,
             standing_refused: false,
         });
     };
-    let landings: Vec<Landing<'_>> = manifest.landings(config).collect();
+    let names = NameRule::of_volume(root.dest().as_path());
+    let landings: Vec<Landing<'_>> = manifest.landings_by(config, names).collect();
     let standing = walk(&landings, config, &root, dest, check);
     // A refused parent of a left-out entry is no verdict: an earlier entry may
     // change what it leads to.
@@ -674,6 +676,8 @@ fn walk(
         walker: DirWalker::new(config),
         symlinks: config.allowed.symlinks,
         made: None,
+        // Read for `made` only.
+        names: NameRule::Host,
         root,
         parents: ParentCache::new(),
         check,
@@ -754,6 +758,7 @@ impl<'r> DestinationProbe<'r> {
                 walker: DirWalker::new(config),
                 symlinks: config.allowed.symlinks,
                 made: Some(Made::default()),
+                names: NameRule::of_volume(root.dest().as_path()),
                 root,
                 parents: ParentCache::new(),
                 check,
@@ -768,6 +773,11 @@ impl<'r> DestinationProbe<'r> {
     /// The destination directory, for a check run on it as it stands.
     pub(crate) fn dest(&self) -> &DestDir {
         self.visit.root.dest()
+    }
+
+    /// How the destination volume compares names.
+    pub(crate) const fn names(&self) -> NameRule {
+        self.visit.names
     }
 
     /// Whether something may be at `rel`, its last name not followed.

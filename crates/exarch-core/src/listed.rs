@@ -85,6 +85,7 @@ use crate::staging::extract_staged;
 pub(crate) mod destination;
 mod dry_run;
 #[cfg(test)]
+#[cfg(unix)]
 mod gate;
 
 /// The most decoded TAR bytes a list pass keeps for extraction (256 MiB).

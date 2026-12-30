@@ -10,6 +10,9 @@
 mod link_views;
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
+#[path = "../src/testkit/volume.rs"]
+mod volume;
 
 use std::assert_matches;
 use std::num::NonZeroU64;
@@ -391,9 +394,7 @@ fn verify_names_the_entry_index_of_a_refused_over_long_link() {
 
 /// Whether the volume of the temporary directory folds the case of names.
 fn folds_case() -> bool {
-    let dir = TempDir::new().unwrap();
-    std::fs::write(dir.path().join("probe"), b"").unwrap();
-    dir.path().join("PROBE").exists()
+    volume::folds_case(TempDir::new().unwrap().path())
 }
 
 /// One more file than the run record keeps under `ExistingFiles::Skip`,

@@ -53,6 +53,7 @@ use crate::security::fs_view::Conflict;
 use crate::security::fs_view::FsView;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::ModelRoot;
+use crate::security::fs_view::NameRule;
 use crate::security::fs_view::Node;
 use crate::security::fs_view::NodeBudget;
 use crate::security::fs_view::Occupant;
@@ -406,22 +407,28 @@ struct JudgeRun {
 }
 
 impl JudgeRun {
-    fn new(config: &SecurityConfig, selection: &EntrySelection, volume: VolumeIdentity) -> Self {
+    fn new(
+        config: &SecurityConfig,
+        selection: &EntrySelection,
+        volume: VolumeIdentity,
+        names: NameRule,
+    ) -> Self {
         Self {
             keys: RunKeys::new(volume),
-            claims: LandingClaims::new(config.allowed.hardlinks, selection),
+            claims: LandingClaims::new(config.allowed.hardlinks, selection).folding_as(names),
         }
     }
 }
 
 /// The tree a listing judges entries against: what earlier entries created,
 /// detached from any destination. A file stays under a later symlink unless
-/// `existing` says extraction replaces it.
+/// `existing` says extraction replaces it. Names are compared as `names` says.
 fn listing_tree(
     root: &VirtualRoot,
     config: &SecurityConfig,
     selection: &EntrySelection,
     existing: Option<ExistingFiles>,
+    names: NameRule,
 ) -> VirtualTree {
     let tree = VirtualTree::new(
         root,
@@ -429,7 +436,8 @@ fn listing_tree(
         NodeBudget::from_config(config),
         CollisionRecording::Discard,
     )
-    .tracking_collisions(Collisions::of(config.allowed.hardlinks, selection));
+    .tracking_collisions(Collisions::of(config.allowed.hardlinks, selection))
+    .folding_as(names);
     if existing == Some(ExistingFiles::Overwrite) {
         tree
     } else {
@@ -671,7 +679,8 @@ impl ArchiveManifest {
         config: &SecurityConfig,
         volume: VolumeIdentity,
     ) -> impl Iterator<Item = (&'a ArchiveEntry, Result<Disposition>)> + use<'a> {
-        self.judge_entries(config, volume, None).into_iter()
+        self.judge_entries(config, volume, NameRule::Host, None)
+            .into_iter()
     }
 
     /// Charges `quota`, which holds the listed entries, the bytes an extraction
@@ -690,7 +699,12 @@ impl ArchiveManifest {
         quota: &mut QuotaTracker,
     ) -> Result<()> {
         let mut copies = Vec::new();
-        let judged = self.judge_entries(config, VolumeIdentity::default(), Some(&mut copies));
+        let judged = self.judge_entries(
+            config,
+            VolumeIdentity::default(),
+            NameRule::Host,
+            Some(&mut copies),
+        );
         let mut sizes = LandedSizes::default();
         for (entry, judgement) in &judged {
             if let (ManifestEntryKind::File { size }, Ok(Disposition::Extract(landing))) =
@@ -715,12 +729,13 @@ impl ArchiveManifest {
         &'a self,
         config: &SecurityConfig,
         volume: VolumeIdentity,
+        names: NameRule,
         mut copies: Option<&mut Vec<(PathBuf, PathBuf)>>,
     ) -> Vec<(&'a ArchiveEntry, Result<Disposition>)> {
         let root = VirtualRoot::new();
         let selection = self.selection();
-        let mut tree = listing_tree(&root, config, selection, None);
-        let mut state = JudgeRun::new(config, selection, volume);
+        let mut tree = listing_tree(&root, config, selection, None, names);
+        let mut state = JudgeRun::new(config, selection, volume, names);
         // Extraction validates every path at the entry's own position but
         // creates hardlinks after every other entry, so a target that appears
         // later in the archive still exists and a leaf an earlier entry
@@ -817,8 +832,11 @@ impl ArchiveManifest {
     ) -> Option<ArchiveError> {
         let root = VirtualRoot::new();
         let selection = self.selection();
-        let mut tree = listing_tree(&root, config, selection, existing);
-        let mut state = JudgeRun::new(config, selection, VolumeIdentity::default());
+        let names = destination
+            .as_deref()
+            .map_or(NameRule::Host, DestinationProbe::names);
+        let mut tree = listing_tree(&root, config, selection, existing, names);
+        let mut state = JudgeRun::new(config, selection, VolumeIdentity::default(), names);
         for (index, entry) in self.entries().iter().enumerate() {
             let size = self.declared_size(index, entry);
             let shape = entry.kind.shape();
@@ -959,10 +977,31 @@ impl ArchiveManifest {
         &'a self,
         config: &SecurityConfig,
     ) -> impl Iterator<Item = Landing<'a>> + use<'a> {
+        self.landings_by(config, NameRule::Host)
+    }
+
+    /// Every entry with what [`judgements`](Self::judgements) says of it under
+    /// names compared as `names` says.
+    pub(crate) fn judgements_by(
+        &self,
+        config: &SecurityConfig,
+        names: NameRule,
+    ) -> Vec<(&ArchiveEntry, Result<Disposition>)> {
+        self.judge_entries(config, VolumeIdentity::default(), names, None)
+    }
+
+    /// [`landings`](Self::landings) with names compared as `names` says.
+    pub(crate) fn landings_by<'a>(
+        &'a self,
+        config: &SecurityConfig,
+        names: NameRule,
+    ) -> impl Iterator<Item = Landing<'a>> + use<'a> {
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut out = Vec::new();
-        for (entry, landing) in self.landing_paths(config) {
-            push_with_parents(&mut out, &mut seen, landing, entry);
+        for (entry, judged) in self.judgements_by(config, names) {
+            if let Ok(Disposition::Extract(landing)) = judged {
+                push_with_parents(&mut out, &mut seen, landing, entry);
+            }
         }
         out.into_iter()
     }

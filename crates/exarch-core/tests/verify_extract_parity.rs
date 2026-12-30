@@ -29,11 +29,15 @@
 mod link_views;
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
+#[path = "../src/testkit/volume.rs"]
+mod volume;
 
+use std::assert_matches;
 use std::fmt::Write as _;
 use std::io::Cursor;
 use std::num::NonZeroU64;
 
+use exarch_core::ArchiveError;
 use exarch_core::ConfigSetting;
 use exarch_core::DecompressionBudget;
 use exarch_core::Disposition;
@@ -46,6 +50,7 @@ use exarch_core::ExtractionOptions;
 use exarch_core::IntegrityCheck;
 use exarch_core::ListOptions;
 use exarch_core::ListRequest;
+use exarch_core::Malformation;
 use exarch_core::SecurityConfig;
 use exarch_core::StoredTargets;
 use exarch_core::StripComponents;
@@ -474,17 +479,33 @@ fn case(format: Format) -> impl Strategy<Value = (Vec<Item>, Setup)> {
 /// Names that land on a few places once one component is stripped, some only
 /// through a symlink and some only where the volume folds case.
 fn stripped_name() -> impl Strategy<Value = &'static str> {
-    prop::sample::select(vec![
+    prop::sample::select(comparable_here(vec![
         "x/a", "y/a", "y/A", "x/g", "y/l", "x/d", "x/d/f", "y/d/f", "z/h",
-    ])
+    ]))
+}
+
+/// Whether the temporary volume compares case as verification does.
+fn volume_follows_platform_case() -> bool {
+    volume::follows_platform_case(TempDir::new().unwrap().path())
+}
+
+/// `names` without `y/A` where the volume takes it and `x/a`, stripped, for two
+/// places and verification takes them for one: no property holds between the
+/// two there.
+fn comparable_here(mut names: Vec<&'static str>) -> Vec<&'static str> {
+    if !volume_follows_platform_case() {
+        names.retain(|name| *name != "y/A");
+    }
+    names
 }
 
 /// An entry whose targets, taken under a strip of one component, name the
 /// places of [`stripped_name`].
 fn stripped_item() -> impl Strategy<Value = Item> {
     let symlink_target = prop::sample::select(vec![".", "a", "g", "d", "l/a", "h"]);
-    let hardlink_target =
-        prop::sample::select(vec!["x/a", "y/a", "y/A", "x/g", "y/d/f", "y/l/a", "z/h"]);
+    let hardlink_target = prop::sample::select(comparable_here(vec![
+        "x/a", "y/a", "y/A", "x/g", "y/d/f", "y/l/a", "z/h",
+    ]));
     prop_oneof![
         3 => stripped_name().prop_map(|n| Item::File(n.to_owned())),
         1 => stripped_name().prop_map(|n| Item::Dir(n.to_owned())),
@@ -902,9 +923,22 @@ fn a_case_variant_target_stays_in_step_with_extraction_under_a_strip() {
             file("x/a"),
         ],
     ];
+    let agrees = volume_follows_platform_case();
     for items in cases {
         for order in permutations(&items) {
-            assert_eq!(stripped_disagreement(&order), None, "{order:?}");
+            if agrees {
+                assert_eq!(stripped_disagreement(&order), None, "{order:?}");
+                continue;
+            }
+            // Both still refuse the link target, under codes that may differ.
+            let v = verdicts(Format::Tar, &order, Setup::LinksStripped);
+            let extract = v.extract.expect("extraction refuses the archive");
+            assert_eq!(extract.sub_code, Some("LINK_TARGET"), "{order:?}");
+            assert!(
+                v.verify.iter().any(|one| one.sub_code == extract.sub_code),
+                "{order:?}: {}",
+                v.detail
+            );
         }
     }
 }
@@ -936,6 +970,7 @@ fn a_hardlink_through_a_case_variant_of_a_symlink_is_judged_alike_in_every_order
     let strip_one = config().with_path_rewrite(exarch_core::PathRewrite::Strip(
         StripComponents::new(NonZeroU64::MIN, config().max_path_depth).unwrap(),
     ));
+    let agrees = volume_follows_platform_case();
     // Every order of four entries, as the digits of a number in base four.
     let orders = (0..256_usize)
         .map(|code| [code / 64, code / 16 % 4, code / 4 % 4, code % 4])
@@ -945,6 +980,17 @@ fn a_hardlink_through_a_case_variant_of_a_symlink_is_judged_alike_in_every_order
 
         let views = link_views::run(link_views::Format::Tar, &bytes, &strip_one);
 
+        if !agrees {
+            // The volume has no `A`, which verification takes for the link `a`.
+            assert!(views.verify.is_empty(), "{order:?}: {:?}", views.verify);
+            let error = views.extract.expect_err("the target is absent");
+            assert_matches!(
+                cause(&error),
+                ArchiveError::InvalidArchive(Malformation::HardlinkTargetAbsent { .. }),
+                "{order:?}"
+            );
+            continue;
+        }
         assert_eq!(
             views.extract.is_ok(),
             views.verify.is_empty(),

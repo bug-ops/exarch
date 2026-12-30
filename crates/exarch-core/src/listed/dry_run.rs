@@ -24,7 +24,6 @@ use crate::OccupiedBy;
 use crate::Result;
 use crate::SecurityConfig;
 use crate::Violation;
-use crate::VolumeIdentity;
 use crate::config::Landing;
 use crate::formats::common::check_entry_name_limits;
 use crate::formats::common::is_extension_allowed;
@@ -54,6 +53,7 @@ use crate::security::fs_view::Followed;
 use crate::security::fs_view::FsView;
 use crate::security::fs_view::LinkBase;
 use crate::security::fs_view::LinkKind;
+use crate::security::fs_view::NameRule;
 use crate::security::fs_view::Node;
 use crate::security::fs_view::NodeBudget;
 use crate::security::fs_view::Occupant;
@@ -408,18 +408,21 @@ struct Deferred {
 
 impl<'a> DryRun<'a> {
     fn new(config: &'a SecurityConfig, root: &'a PinnedRoot, existing: ExistingFiles) -> Self {
+        let names = NameRule::of_volume(root.dest().as_path());
         Self {
             config,
             root,
             policy: OccupantPolicy::new(existing, config.repeated_paths),
             collisions: Collisions::of(config.allowed.hardlinks, &config.selection),
-            claims: LandingClaims::new(config.allowed.hardlinks, &config.selection),
+            claims: LandingClaims::new(config.allowed.hardlinks, &config.selection)
+                .folding_as(names),
             tree: VirtualTree::new(
                 &VirtualRoot::new(),
                 PathModel::Host,
                 NodeBudget::from_config(config),
                 CollisionRecording::Discard,
-            ),
+            )
+            .folding_as(names),
             parents: HashMap::new(),
             doubt: None,
             lost: None,
@@ -1096,6 +1099,7 @@ pub(super) fn refuses_left_out(
 pub(super) fn refuse_hardlink_targets(
     manifest: &ArchiveManifest,
     config: &SecurityConfig,
+    names: NameRule,
 ) -> Result<()> {
     let has = |wanted: fn(&ManifestEntryKind) -> bool| {
         manifest.entries().iter().any(|entry| wanted(&entry.kind))
@@ -1107,7 +1111,8 @@ pub(super) fn refuse_hardlink_targets(
         return Ok(());
     }
     let refusal = manifest
-        .judgements(config, VolumeIdentity::default())
+        .judgements_by(config, names)
+        .into_iter()
         .filter(|(entry, _)| matches!(entry.kind, ManifestEntryKind::Hardlink { .. }))
         .filter_map(|(_, judged)| judged.err())
         .find(|error| {

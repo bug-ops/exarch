@@ -521,7 +521,6 @@ fn archive_bytes(case: &Case) -> Vec<u8> {
     }
 }
 
-#[cfg(unix)]
 fn setup(dest: &Path, outside: &Path, occupied: &[Occupy]) {
     std::fs::create_dir(dest).unwrap();
     for one in occupied {
@@ -648,7 +647,6 @@ struct Observed {
 }
 
 /// `None` when the archive is not listed.
-#[cfg(unix)]
 fn observe(case: &Case, label: &str, dir: &Path) -> Option<Observed> {
     let archive = dir.join("archive");
     let dest = dir.join("dest");
@@ -702,7 +700,6 @@ fn observe(case: &Case, label: &str, dir: &Path) -> Option<Observed> {
     })
 }
 
-#[cfg(unix)]
 fn extract(case: &Case, archive: &Path, dest: &Path, existing: ExistingFiles) -> Ran {
     let before = snapshot(dest);
     let existed = dest.exists();
@@ -921,7 +918,6 @@ fn count_coverage(case: &Case, observed: &Observed, tally: &mut Tally) {
 }
 
 /// Whether the check passed; `None` when the archive is not listed.
-#[cfg(unix)]
 fn run_case(case: &Case, label: &str, dir: &Path, tally: &Mutex<Tally>) -> Option<bool> {
     let Some(observed) = observe(case, label, dir) else {
         tally.lock().unwrap().count("unlisted");
@@ -933,7 +929,6 @@ fn run_case(case: &Case, label: &str, dir: &Path, tally: &Mutex<Tally>) -> Optio
     Some(observed.judged.verdict.is_ok())
 }
 
-#[cfg(unix)]
 #[test]
 fn check_destination_agrees_with_extraction() {
     let cases = std::env::var("EXARCH_GATE_CASES")
@@ -1015,7 +1010,6 @@ fn check_destination_agrees_with_extraction() {
 }
 
 /// Shapes the check once judged wrongly, each with whether it passes.
-#[cfg(unix)]
 #[test]
 #[expect(clippy::too_many_lines, reason = "a table of cases")]
 fn counterexamples_of_earlier_runs_keep_their_verdict() {

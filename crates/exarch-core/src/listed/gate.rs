@@ -52,6 +52,7 @@ use crate::Violation;
 use crate::error::Malformation;
 use crate::testkit::raw_zip::RawEntry;
 use crate::testkit::raw_zip::RawZip;
+use crate::types::safe_path::names_a_directory;
 
 struct Rng(u64);
 
@@ -422,6 +423,8 @@ fn case(seed: u64) -> Case {
         1 => Some(ExistingFiles::Skip),
         _ => Some(ExistingFiles::Overwrite),
     };
+    // Drawn last, so that a seed keeps the rest of its case.
+    let items = items.into_iter().map(|item| respelled(rng, item)).collect();
     Case {
         format,
         items,
@@ -431,6 +434,30 @@ fn case(seed: u64) -> Case {
         declared,
         targets,
     }
+}
+
+/// Now and then spells a path as a directory, which makes a host follow a link
+/// it ends on.
+fn spelled(rng: &mut Rng, path: String) -> String {
+    match rng.below(40) {
+        0 => format!("{path}/"),
+        1 => format!("{path}/."),
+        _ => path,
+    }
+}
+
+fn respelled(rng: &mut Rng, item: Item) -> Item {
+    match item {
+        Item::Dir(name) => Item::Dir(spelled(rng, name)),
+        Item::File(name) => Item::File(spelled(rng, name)),
+        Item::Symlink(name, target) => Item::Symlink(spelled(rng, name), spelled(rng, target)),
+        Item::Hardlink(name, target) => Item::Hardlink(spelled(rng, name), spelled(rng, target)),
+    }
+}
+
+/// A file named with a trailing separator is a directory, which holds no data.
+fn payload(name: &str) -> &'static [u8] {
+    if name.ends_with('/') { b"" } else { b"new" }
 }
 
 fn under_a_root(item: Item) -> Item {
@@ -456,7 +483,7 @@ fn tar_bytes(items: &[Item]) -> Vec<u8> {
         header.set_mode(0o644);
         let (kind, data, link): (_, &[u8], Option<&str>) = match item {
             Item::Dir(_) => (tar::EntryType::Directory, b"", None),
-            Item::File(_) => (tar::EntryType::Regular, b"new", None),
+            Item::File(name) => (tar::EntryType::Regular, payload(name), None),
             Item::Symlink(_, target) => (tar::EntryType::Symlink, b"", Some(target)),
             Item::Hardlink(_, target) => (tar::EntryType::Link, b"", Some(target)),
         };
@@ -465,7 +492,15 @@ fn tar_bytes(items: &[Item]) -> Vec<u8> {
         if let Some(link) = link {
             header.as_old_mut().linkname[..link.len()].copy_from_slice(link.as_bytes());
         }
-        builder.append_data(&mut header, item.name(), data).unwrap();
+        let name = item.name();
+        if names_a_directory(Path::new(name)) {
+            // `append_data` would drop the spelling.
+            header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_cksum();
+            builder.append(&header, data).unwrap();
+        } else {
+            builder.append_data(&mut header, name, data).unwrap();
+        }
     }
     builder.into_inner().unwrap()
 }
@@ -478,7 +513,7 @@ fn zip_bytes(items: &[Item]) -> Vec<u8> {
                 external_attributes: 0o040_755 << 16,
                 ..RawEntry::stored(&format!("{name}/"), b"")
             },
-            Item::File(name) | Item::Hardlink(name, _) => RawEntry::stored(name, b"new"),
+            Item::File(name) | Item::Hardlink(name, _) => RawEntry::stored(name, payload(name)),
             Item::Symlink(name, target) => RawEntry {
                 external_attributes: 0o120_777 << 16,
                 ..RawEntry::stored(name, target.as_bytes())
@@ -504,7 +539,7 @@ fn sevenz_bytes(items: &[Item], stored: bool) -> Vec<u8> {
         };
         let (entry, reader) = match item {
             Item::Dir(name) => (SevenEntry::new_directory(name), None),
-            Item::File(name) | Item::Hardlink(name, _) => streamed(name, b"new", 0o100_644),
+            Item::File(name) | Item::Hardlink(name, _) => streamed(name, payload(name), 0o100_644),
             Item::Symlink(name, target) => streamed(name, target.as_bytes(), 0o120_777),
         };
         writer.push_archive_entry(entry, reader).unwrap();
@@ -795,6 +830,14 @@ fn refuses_left_out_link_below_unread_link(
         })
 }
 
+/// Whether only a replay follows where some entry of the listing leads.
+fn needs_a_replay(case: &Case, listed: &ListedArchive) -> bool {
+    has_symlinks(case)
+        || listed.manifest.entries().iter().any(|entry| {
+            !matches!(entry.kind, ManifestEntryKind::Directory) && names_a_directory(&entry.path)
+        })
+}
+
 /// Holds the verdict to what the runs did.
 fn check_properties(case: &Case, label: &str, observed: &Observed, tally: &mut Tally) {
     let report = |property: &str| format!("{property} {label}: {}", describe(case, observed));
@@ -814,6 +857,9 @@ fn check_properties(case: &Case, label: &str, observed: &Observed, tally: &mut T
             }
         }
         return;
+    }
+    if judged.replayed.is_none() && case.destination.is_some() && needs_a_replay(case, listed) {
+        tally.violations.push(report("unreplayed"));
     }
     match judged.replayed {
         Some(Forecast::Completes) => {
@@ -840,6 +886,19 @@ fn check_properties(case: &Case, label: &str, observed: &Observed, tally: &mut T
         }
     }
     let hardlinks = case.config.allowed.hardlinks.is_allowed();
+    // A destination that does not exist is judged for its hardlink targets
+    // alone.
+    if !has_symlinks(case)
+        && hardlinks
+        && case.destination.is_none()
+        && primary.wrote
+        && primary
+            .error
+            .as_ref()
+            .is_some_and(is_hardlink_target_refusal)
+    {
+        tally.violations.push(report("P1c-missing"));
+    }
     if !has_symlinks(case) && hardlinks && case.destination.is_some() {
         tally.count("p1c/cases");
         if let Some(error) = &primary.error
@@ -1145,6 +1204,55 @@ fn counterexamples_of_earlier_runs_keep_their_verdict() {
                 Some(ExistingFiles::Overwrite),
             ),
             true,
+        ),
+        // A hardlink named as a directory over a destination link out.
+        (
+            case(
+                Format::Tar,
+                vec![file("f"), hardlink("a/", "f")],
+                vec![held_link("a", "..")],
+                &config,
+                DestinationCheck::Replaceable,
+                Some(ExistingFiles::Skip),
+            ),
+            false,
+        ),
+        // A symlink named as a directory over a destination link out.
+        (
+            case(
+                Format::Tar,
+                vec![file("f"), link("a/.", "f")],
+                vec![held_link("a", "@out")],
+                &config,
+                DestinationCheck::Replaceable,
+                Some(ExistingFiles::Skip),
+            ),
+            false,
+        ),
+        // A left-out name spelled as a directory over a link to nothing, which
+        // the host does not follow out.
+        (
+            case(
+                Format::SevenPacked,
+                vec![file("c/"), file("f.t")],
+                vec![held_link("c", "../absent")],
+                &only_t,
+                DestinationCheck::Replaceable,
+                Some(ExistingFiles::Skip),
+            ),
+            true,
+        ),
+        // A file named as a directory, which only the replay follows.
+        (
+            case(
+                Format::Tar,
+                vec![file("f"), file("a/.")],
+                vec![held_link("a", "..")],
+                &config,
+                DestinationCheck::Replaceable,
+                Some(ExistingFiles::Skip),
+            ),
+            false,
         ),
     ];
     let temp = tempfile::tempdir().unwrap();

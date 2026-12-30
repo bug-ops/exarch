@@ -7,6 +7,7 @@
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
+mod refusal_kind;
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
@@ -22,6 +23,7 @@ use exarch_core::ExtractionOptions;
 use exarch_core::ListOptions;
 use exarch_core::ListRequest;
 use exarch_core::SecurityConfig;
+use refusal_kind::kind;
 use sink_support::tar_archive;
 use sink_support::tar_dir;
 use sink_support::tar_file;
@@ -33,6 +35,10 @@ fn case_sensitive() -> bool {
     std::fs::write(dir.path().join("probe"), b"").unwrap();
     let sensitive = !dir.path().join("PROBE").exists();
     if !sensitive {
+        assert!(
+            std::env::var_os("EXARCH_REQUIRE_CASE_SENSITIVE").is_none(),
+            "EXARCH_REQUIRE_CASE_SENSITIVE is set, but the volume of TMPDIR folds case"
+        );
         eprintln!("WARNING: the volume folds case; #1641 was not exercised");
     }
     sensitive
@@ -66,8 +72,8 @@ fn assert_agrees(entries: &[Vec<u8>], existing: ExistingFiles, occupy: impl Fn(&
         });
 
     assert_eq!(
-        checked.is_ok(),
-        extracted.is_ok(),
+        checked.as_ref().err().map(kind),
+        extracted.as_ref().err().map(kind),
         "check: {checked:?}; extraction: {extracted:?}"
     );
     assert_eq!(after_check, before);

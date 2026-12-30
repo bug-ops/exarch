@@ -1322,3 +1322,38 @@ fn a_held_hardlink_name_passes_only_a_run_that_skips_it() {
         assert_eq!(extracted.is_ok(), passes, "{existing:?}: {extracted:?}");
     }
 }
+
+/// A name ending in a separator or `/.` is followed by the host, so it is no
+/// occupant to skip when the link leaves the destination.
+#[cfg(unix)]
+#[test]
+fn a_name_spelled_as_a_directory_is_refused_where_its_link_leaves_the_destination() {
+    let config = SecurityConfig::default()
+        .with_allow_symlinks(true)
+        .with_allow_hardlinks(true);
+    for (name, entry) in [
+        ("a/", tar_hardlink("a/", "f")),
+        ("a/.", tar_hardlink("a/.", "f")),
+        ("a/", tar_symlink("a/", "f")),
+        ("a/.", tar_symlink("a/.", "f")),
+        ("a/.", tar_file("a/.", b"")),
+    ] {
+        let kind = entry[156];
+        let entries = [tar_file("f", b"new"), entry];
+        let (_dir, archive, listed) = listed_for(&entries, &config, ExistingFiles::Skip);
+        let dest = TempDir::new().unwrap();
+        std::os::unix::fs::symlink("..", dest.path().join("a")).unwrap();
+
+        let checked = listed.check_destination(dest.path(), DestinationCheck::Replaceable);
+        let extracted = ExtractRequest::new(&config)
+            .with_options(ExtractionOptions::default().with_existing_files(ExistingFiles::Skip))
+            .extract(&archive, dest.path());
+
+        assert_eq!(
+            extracted.unwrap_err().to_string(),
+            format!("path traversal detected: {name}"),
+            "type {kind}"
+        );
+        assert_matches!(checked, Err(_), "{name} type {kind}");
+    }
+}

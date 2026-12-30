@@ -6,6 +6,7 @@
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 #![expect(clippy::expect_used, reason = "integration test helpers")]
 
+mod refusal_kind;
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
@@ -28,6 +29,7 @@ use exarch_core::ListOptions;
 use exarch_core::ListRequest;
 use exarch_core::SecurityConfig;
 use exarch_core::StripComponents;
+use refusal_kind::kind;
 use sink_support::tar_archive;
 use sink_support::tar_dir;
 use sink_support::tar_file;
@@ -85,7 +87,7 @@ fn assert_refused(name: &str, bytes: &[u8], config: &SecurityConfig, occupy: imp
     let Err(refusal) = checked else {
         panic!("the check passed a run extraction refuses with {extracted}");
     };
-    assert_eq!(refusal.error_code(), extracted.error_code(), "{refusal}");
+    assert_eq!(kind(&refusal), kind(&extracted), "{refusal}");
     assert!(untouched);
 }
 

@@ -1,12 +1,14 @@
 //! `check_destination` folds names as the destination volume does (#1641).
 //!
 //! These tests exercise a case-sensitive macOS volume only; point `TMPDIR` at
-//! one. On any other volume they return without checking.
+//! one. On any other volume they return without checking, or fail when
+//! `EXARCH_REQUIRE_CASE_SENSITIVE` is set.
 
 #![cfg(target_os = "macos")]
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
+mod refusal_kind;
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
@@ -15,12 +17,14 @@ use std::path::Path;
 use exarch_core::ArchiveError;
 use exarch_core::DecodeReuse;
 use exarch_core::DestinationCheck;
+use exarch_core::ErrorCode;
 use exarch_core::ExistingFiles;
 use exarch_core::ExtractRequest;
 use exarch_core::ExtractionOptions;
 use exarch_core::ListOptions;
 use exarch_core::ListRequest;
 use exarch_core::SecurityConfig;
+use refusal_kind::kind;
 use sink_support::tar_archive;
 use sink_support::tar_dir;
 use sink_support::tar_file;
@@ -33,6 +37,10 @@ fn case_sensitive() -> bool {
     std::fs::write(dir.path().join("probe"), b"").unwrap();
     let sensitive = !dir.path().join("PROBE").exists();
     if !sensitive {
+        assert!(
+            std::env::var_os("EXARCH_REQUIRE_CASE_SENSITIVE").is_none(),
+            "EXARCH_REQUIRE_CASE_SENSITIVE is set, but the volume of TMPDIR folds case"
+        );
         eprintln!("WARNING: the volume folds case; #1641 was not exercised");
     }
     sensitive
@@ -68,8 +76,8 @@ fn assert_agrees(entries: &[Vec<u8>], existing: ExistingFiles, occupy: impl Fn(&
         });
 
     assert_eq!(
-        checked.is_ok(),
-        extracted.is_ok(),
+        checked.as_ref().err().map(kind),
+        extracted.as_ref().err().map(kind),
         "check: {checked:?}; extraction: {extracted:?}"
     );
     assert_eq!(after_check, before);
@@ -139,6 +147,9 @@ fn check_refuses_a_hardlink_to_another_spelling_of_the_written_file() {
     let checked = ListRequest::new(&config)
         .for_extraction(&archive, DecodeReuse::default())
         .and_then(|listed| listed.check_destination(&dest, DestinationCheck::Replaceable));
-    assert!(checked.is_err(), "{checked:?}");
+    let Err(refusal) = checked else {
+        panic!("the check passed a hardlink to a name nothing writes");
+    };
+    assert_eq!(refusal.error_code(), ErrorCode::InvalidArchive, "{refusal}");
     assert!(!dest.exists());
 }

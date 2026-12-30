@@ -273,8 +273,9 @@ closed_enum! {
         ///
         /// A listing told the run keeps what exists
         /// ([`ExistingFiles::Skip`]) is checked for that run instead, which
-        /// skips those occupants. A listing told no policy is checked for an
-        /// overwrite run.
+        /// skips those occupants. This holds only on unix with symlinks
+        /// allowed; elsewhere they are refused. A listing told no policy is
+        /// checked for an overwrite run.
         Replaceable => "replaceable",
     }
 }
@@ -379,6 +380,10 @@ impl ListedArchive {
     /// replay completes; a destination that already refuses an entry then
     /// passes only on unix with symlinks allowed, so a declared `Skip` can
     /// still refuse what such a run would complete elsewhere.
+    ///
+    /// A replay may look up only so many names, a number that grows with the
+    /// entries of the archive. One that needs more decides nothing, and the
+    /// verdict is the one reached without it.
     ///
     /// The check is advisory: the write itself decides again, so a path that
     /// appears after the check is still handled by

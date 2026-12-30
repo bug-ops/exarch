@@ -6,6 +6,7 @@
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 #![expect(clippy::expect_used, reason = "integration test helpers")]
 
+mod refusal_kind;
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
@@ -23,6 +24,7 @@ use exarch_core::ExtractionOptions;
 use exarch_core::ListOptions;
 use exarch_core::ListRequest;
 use exarch_core::SecurityConfig;
+use refusal_kind::kind;
 use sink_support::tar_archive;
 use sink_support::tar_dir;
 use sink_support::tar_file;
@@ -89,7 +91,8 @@ fn excluding(config: SecurityConfig, pattern: &str) -> SecurityConfig {
     )
 }
 
-/// The check refuses with the error code extraction gives, and writes nothing.
+/// The check refuses with the kind of error extraction gives, and writes
+/// nothing.
 #[track_caller]
 fn assert_refused(
     entries: &[Vec<u8>],
@@ -112,8 +115,8 @@ fn assert_refused(
         panic!("the check passed a run extraction refuses with {extracted}");
     };
     assert_eq!(
-        refusal.error_code(),
-        extracted.error_code(),
+        kind(&refusal),
+        kind(&extracted),
         "check: {refusal}; extraction: {extracted}"
     );
     assert_eq!(run.notes_after_check.as_deref(), Some(&b"old"[..]));

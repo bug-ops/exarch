@@ -4,6 +4,11 @@
 //! destination alone each lack a part of the walk, while extraction sees the
 //! two together.
 
+use std::cell::Cell;
+#[cfg(any(windows, test))]
+use std::cell::RefCell;
+#[cfg(any(windows, test))]
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
 use std::path::Path;
@@ -37,6 +42,64 @@ use crate::selection::LandingName;
 use crate::types::DestDir;
 use crate::types::safe_symlink::has_root_or_prefix;
 use crate::types::safe_symlink::resolve_link_target_by_path;
+
+/// Lookups every check may make however few its entries.
+const BASE_LOOKUPS: u64 = 1 << 16;
+
+/// Lookups a check may make for each entry on top of [`BASE_LOOKUPS`], many
+/// times what a walk to an entry's landing takes.
+const LOOKUPS_PER_ENTRY: u64 = 64;
+
+/// The names one destination check may still look up through its overlays.
+///
+/// Once a lookup is refused the budget stays spent, and what was concluded
+/// from the refused lookup cannot be trusted.
+pub(crate) struct LookupBudget {
+    /// `None` once spent.
+    left: Cell<Option<u64>>,
+    /// Paths whose parent already listed them as spelled.
+    #[cfg(any(windows, test))]
+    listed: RefCell<HashSet<PathBuf>>,
+}
+
+impl LookupBudget {
+    pub(crate) fn new(limit: u64) -> Self {
+        Self {
+            left: Cell::new(Some(limit)),
+            #[cfg(any(windows, test))]
+            listed: RefCell::default(),
+        }
+    }
+
+    /// The budget of a check of `entries` entries.
+    pub(crate) fn for_entries(entries: usize) -> Self {
+        let entries = u64::try_from(entries).unwrap_or(u64::MAX);
+        Self::new(BASE_LOOKUPS.saturating_add(LOOKUPS_PER_ENTRY.saturating_mul(entries)))
+    }
+
+    pub(crate) fn is_spent(&self) -> bool {
+        self.left.get().is_none()
+    }
+
+    fn charge(&self) -> io::Result<()> {
+        let left = self.left.get().and_then(|left| left.checked_sub(1));
+        self.left.set(left);
+        left.map(drop)
+            .ok_or_else(|| io::Error::other("the lookups of the check are spent"))
+    }
+
+    /// Runs `require` for `path` unless it already passed, so that a revisited
+    /// path costs one listing; a refusal is not remembered.
+    #[cfg(any(windows, test))]
+    fn listed_once(&self, path: &Path, require: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        if self.listed.borrow().contains(path) {
+            return Ok(());
+        }
+        require()?;
+        self.listed.borrow_mut().insert(path.to_path_buf());
+        Ok(())
+    }
+}
 
 /// What stands at a path of the merged view.
 pub(crate) enum Held {
@@ -87,6 +150,7 @@ pub(crate) struct Overlay<'a> {
     dest: &'a DestDir,
     archive: &'a VirtualTree,
     existing: Option<ExistingFiles>,
+    budget: Option<&'a LookupBudget>,
 }
 
 impl<'a> Overlay<'a> {
@@ -99,12 +163,31 @@ impl<'a> Overlay<'a> {
             dest,
             archive,
             existing,
+            budget: None,
         }
+    }
+
+    /// Charges every lookup to `budget`.
+    pub(crate) const fn within(mut self, budget: &'a LookupBudget) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// [`require_listed_at`], remembered for as long as the budget lasts.
+    #[cfg(windows)]
+    fn require_listed(&self, path: &Path) -> io::Result<()> {
+        self.budget.map_or_else(
+            || require_listed_at(path),
+            |budget| budget.listed_once(path, || require_listed_at(path)),
+        )
     }
 
     /// What stands at `rel`, whose parents are directories of the view, and
     /// which side holds it.
     pub(crate) fn held(&self, rel: &Path) -> io::Result<Option<(Held, OccupiedBy)>> {
+        if let Some(budget) = self.budget {
+            budget.charge()?;
+        }
         let path = self.dest.as_path().join(rel);
         let standing = match path.symlink_metadata() {
             Ok(metadata) => Some(metadata.file_type()),
@@ -124,7 +207,7 @@ impl<'a> Overlay<'a> {
         Ok(match standing {
             Some(kind) if !replaced => {
                 #[cfg(windows)]
-                require_listed_at(&path)?;
+                self.require_listed(&path)?;
                 let held = if kind.is_symlink() {
                     Held::Symlink(std::fs::read_link(&path)?)
                 } else if kind.is_dir() {
@@ -497,6 +580,34 @@ mod tests {
                 ..
             })
         );
+    }
+
+    #[test]
+    fn a_spent_budget_refuses_every_later_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = DestDir::new(dir.path().to_path_buf()).unwrap();
+        let tree = tree();
+        let budget = LookupBudget::new(1);
+        let overlay = Overlay::new(&dest, &tree, None).within(&budget);
+
+        overlay.held(Path::new("a")).unwrap();
+        assert!(!budget.is_spent());
+        for _ in 0..2 {
+            assert!(overlay.held(Path::new("a")).is_err());
+            assert!(budget.is_spent());
+        }
+    }
+
+    #[test]
+    fn a_path_is_listed_once_and_a_refusal_is_not_remembered() {
+        let budget = LookupBudget::new(0);
+        let path = Path::new("d");
+
+        budget
+            .listed_once(path, || Err(io::ErrorKind::NotFound.into()))
+            .unwrap_err();
+        budget.listed_once(path, || Ok(())).unwrap();
+        budget.listed_once(path, || panic!("listed again")).unwrap();
     }
 
     #[cfg(windows)]

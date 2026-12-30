@@ -61,6 +61,7 @@ use crate::inspection::LandingPath;
 use crate::inspection::LinkTarget;
 use crate::inspection::ManifestEntryKind;
 use crate::inspection::landing::push_with_parents;
+use crate::inspection::overlay::LookupBudget;
 use crate::listed::dry_run::Doubt;
 use crate::listed::dry_run::Foreseen;
 use crate::listed::dry_run::hardlink_in_doubt;
@@ -75,6 +76,7 @@ use crate::selection::LandingName;
 use crate::selection::folded_path;
 use crate::selection::follow_links_within;
 use crate::types::DestDir;
+use crate::types::safe_path::names_a_directory;
 
 /// The directory an in-place extraction writes into, and what it does with a
 /// path already occupied there.
@@ -506,7 +508,7 @@ impl Forecast {
     const fn of(foreseen: &Foreseen) -> Self {
         match foreseen {
             Foreseen::Completes => Self::Completes,
-            Foreseen::Refuses(_) | Foreseen::RefusesLinkBelowLink(_) => Self::Refuses,
+            Foreseen::Refuses(_) => Self::Refuses,
             Foreseen::Undecided(doubt) => Self::Undecided(*doubt),
         }
     }
@@ -541,6 +543,20 @@ pub(super) fn judge(
     check: DestinationCheck,
     declared: Option<ExistingFiles>,
 ) -> Result<Judged> {
+    let budget = LookupBudget::for_entries(manifest.entries().len());
+    judge_within(manifest, config, dest, check, declared, &budget)
+}
+
+/// [`judge`], whose replays make no more lookups than `budget` holds. A replay
+/// that runs out decides nothing, which leaves the static verdict standing.
+fn judge_within(
+    manifest: &ArchiveManifest,
+    config: &SecurityConfig,
+    dest: &Path,
+    check: DestinationCheck,
+    declared: Option<ExistingFiles>,
+    budget: &LookupBudget,
+) -> Result<Judged> {
     let Some(root) = open_destination(dest)? else {
         return Ok(Judged {
             verdict: refuse_hardlink_targets(manifest, config, NameRule::of_volume(dest)),
@@ -554,13 +570,18 @@ pub(super) fn judge(
     // A refused parent of a left-out entry is no verdict: an earlier entry may
     // change what it leads to.
     let left_out = refuses_left_out(manifest, config, &root);
-    let symlinks = manifest
-        .entries()
-        .iter()
-        .any(|entry| matches!(entry.kind, ManifestEntryKind::Symlink { .. }));
+    // Both need a replay: a symlink entry changes where later names lead, and
+    // the host follows a name spelled as a directory, which the walk does not.
+    let needs_replay = manifest.entries().iter().any(|entry| match entry.kind {
+        ManifestEntryKind::Symlink { .. } => true,
+        ManifestEntryKind::Directory => false,
+        ManifestEntryKind::File { .. } | ManifestEntryKind::Hardlink { .. } => {
+            names_a_directory(&entry.path)
+        }
+    });
     if standing.is_ok()
         && !left_out
-        && !symlinks
+        && !needs_replay
         && !hardlink_in_doubt(manifest, &landings, config, declared)
     {
         return Ok(Judged {
@@ -591,22 +612,20 @@ pub(super) fn judge(
             standing_refused,
         });
     }
-    let foreseen = replay(manifest, config, &root, policy);
+    let foreseen = replay(manifest, config, &root, policy, budget);
     let replayed = Some(Forecast::of(&foreseen));
     let verdict = match standing {
         Ok(()) => match foreseen {
-            Foreseen::Refuses(refusal) | Foreseen::RefusesLinkBelowLink(refusal) => Err(refusal),
-            Foreseen::Completes | Foreseen::Undecided(_) => {
-                match other.map(|policy| replay(manifest, config, &root, policy)) {
-                    Some(Foreseen::RefusesLinkBelowLink(refusal)) => Err(refusal),
-                    _ => Ok(()),
-                }
-            }
+            Foreseen::Refuses(refusal) => Err(refusal),
+            Foreseen::Completes | Foreseen::Undecided(_) => Ok(()),
         },
         Err(refusal) => {
             let admitted = matches!(foreseen, Foreseen::Completes)
                 && other.is_none_or(|policy| {
-                    matches!(replay(manifest, config, &root, policy), Foreseen::Completes)
+                    matches!(
+                        replay(manifest, config, &root, policy, budget),
+                        Foreseen::Completes
+                    )
                 });
             if admitted { Ok(()) } else { Err(refusal) }
         }
@@ -936,6 +955,53 @@ mod tests {
     use super::*;
     use crate::ArchiveEntry;
     use crate::ArchiveType;
+    use crate::DecodeReuse;
+    use crate::ListRequest;
+
+    #[test]
+    fn a_check_out_of_lookups_answers_as_the_static_pass_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.tar");
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(0);
+        builder
+            .append_data(&mut header, "f", std::io::empty())
+            .unwrap();
+        header.set_entry_type(tar::EntryType::Link);
+        builder.append_link(&mut header, "h", "f").unwrap();
+        std::fs::write(&archive, builder.into_inner().unwrap()).unwrap();
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("h"), b"old").unwrap();
+        let config = SecurityConfig::default()
+            .with_allow_symlinks(true)
+            .with_allow_hardlinks(true);
+        let listed = ListRequest::new(&config)
+            .for_extraction(&archive, DecodeReuse::default())
+            .unwrap();
+        let judged = |budget: LookupBudget| {
+            judge_within(
+                &listed.manifest,
+                &listed.config,
+                &dest,
+                DestinationCheck::Replaceable,
+                Some(ExistingFiles::Skip),
+                &budget,
+            )
+            .unwrap()
+        };
+
+        let within = judged(LookupBudget::for_entries(2));
+        within.verdict.unwrap();
+        assert_eq!(within.replayed, Some(Forecast::Completes));
+
+        let out = judged(LookupBudget::new(0));
+        assert!(out.standing_refused);
+        assert_matches!(out.verdict, Err(ArchiveError::DestinationOccupied { .. }));
+        assert_eq!(out.replayed, Some(Forecast::Undecided(Doubt::Io)));
+    }
 
     fn replaceable_over_a_symlink(target: LinkTarget) -> Result<()> {
         let mut manifest = ArchiveManifest::new(ArchiveType::SevenZ);

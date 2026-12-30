@@ -5,11 +5,10 @@
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 #![expect(clippy::expect_used, reason = "integration test helpers")]
 
+mod refusal_kind;
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 
-use std::mem::Discriminant;
-use std::mem::discriminant;
 use std::num::NonZero;
 use std::path::Path;
 
@@ -25,10 +24,9 @@ use exarch_core::ExtractRequest;
 use exarch_core::ExtractionOptions;
 use exarch_core::ListOptions;
 use exarch_core::ListRequest;
-use exarch_core::Malformation;
 use exarch_core::SecurityConfig;
 use exarch_core::StripComponents;
-use exarch_core::Violation;
+use refusal_kind::kind;
 use sink_support::tar_archive;
 use sink_support::tar_dir;
 use sink_support::tar_file;
@@ -42,22 +40,6 @@ fn hardlinks() -> SecurityConfig {
 fn stripping_one(config: SecurityConfig) -> SecurityConfig {
     let strip = StripComponents::new(NonZero::new(1).unwrap(), NonZero::new(32).unwrap()).unwrap();
     config.with_selection(EntrySelection::default().with_strip(Some(strip)))
-}
-
-/// The variant of a refusal, down to the malformation or violation it names.
-#[derive(Debug, PartialEq, Eq)]
-enum Kind {
-    Malformed(Discriminant<Malformation>),
-    Refused(Discriminant<Violation>),
-    Other(Discriminant<ArchiveError>),
-}
-
-fn kind(error: &ArchiveError) -> Kind {
-    match error {
-        ArchiveError::InvalidArchive(malformation) => Kind::Malformed(discriminant(malformation)),
-        ArchiveError::SecurityViolation { kind, .. } => Kind::Refused(discriminant(kind)),
-        other => Kind::Other(discriminant(other)),
-    }
 }
 
 /// The check refuses with the kind of error extraction gives, and writes

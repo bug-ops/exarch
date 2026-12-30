@@ -45,12 +45,15 @@ use crate::inspection::LinkTarget;
 use crate::inspection::ManifestEntryKind;
 use crate::inspection::landing::check_link_target;
 use crate::inspection::overlay::Held;
+use crate::inspection::overlay::LookupBudget;
 use crate::inspection::overlay::Overlay;
 use crate::security::EntrySize;
+use crate::security::context::ValidationContext;
 use crate::security::fs_view::CollisionRecording;
 use crate::security::fs_view::Containment;
 use crate::security::fs_view::Followed;
 use crate::security::fs_view::FsView;
+use crate::security::fs_view::HostFs;
 use crate::security::fs_view::LinkBase;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::NameRule;
@@ -84,6 +87,7 @@ use crate::types::DestDir;
 use crate::types::SafePath;
 use crate::types::safe_path::Resolved;
 use crate::types::safe_path::Unvetted;
+use crate::types::safe_path::names_a_directory;
 use crate::types::safe_symlink::resolve_link_target_by_path;
 
 /// What a replay foresees of the run.
@@ -93,9 +97,6 @@ pub(super) enum Foreseen {
     Completes,
     /// The run is certainly refused.
     Refuses(ArchiveError),
-    /// The run is certainly refused at a symlink entry below a symlink the run
-    /// made, which every run over this archive makes.
-    RefusesLinkBelowLink(ArchiveError),
     /// Some entry could not be decided, so the replay answers for nothing.
     Undecided(Doubt),
 }
@@ -129,8 +130,15 @@ pub(super) fn replay(
     config: &SecurityConfig,
     root: &PinnedRoot,
     existing: ExistingFiles,
+    budget: &LookupBudget,
 ) -> Foreseen {
-    DryRun::new(config, root, existing).run(manifest)
+    let foreseen = DryRun::new(config, root, existing, budget).run(manifest);
+    // What was concluded after a refused lookup rests on names that were not
+    // read, a refusal as much as a completion.
+    if budget.is_spent() {
+        return Foreseen::Undecided(Doubt::Io);
+    }
+    foreseen
 }
 
 /// The merged view of the destination and of what the replayed run made.
@@ -299,6 +307,11 @@ impl FsView for ReplayFs<'_> {
     }
 
     fn is_symlink(&self, path: &Path) -> io::Result<bool> {
+        // The overlay drops the spelling; the host follows such a link and
+        // never reports one.
+        if names_a_directory(path) {
+            return Ok(false);
+        }
         self.overlay.is_symlink(path)
     }
 
@@ -390,6 +403,8 @@ struct DryRun<'a> {
     lost: Option<Doubt>,
     /// Whether any entry is a symlink.
     makes_links: bool,
+    /// Shared with the other replays of the check.
+    budget: &'a LookupBudget,
 }
 
 /// Which symlinks of the run above an entry refuse it.
@@ -407,7 +422,12 @@ struct Deferred {
 }
 
 impl<'a> DryRun<'a> {
-    fn new(config: &'a SecurityConfig, root: &'a PinnedRoot, existing: ExistingFiles) -> Self {
+    fn new(
+        config: &'a SecurityConfig,
+        root: &'a PinnedRoot,
+        existing: ExistingFiles,
+        budget: &'a LookupBudget,
+    ) -> Self {
         let names = NameRule::of_volume(root.dest().as_path());
         Self {
             config,
@@ -427,6 +447,7 @@ impl<'a> DryRun<'a> {
             doubt: None,
             lost: None,
             makes_links: false,
+            budget,
         }
     }
 
@@ -435,7 +456,8 @@ impl<'a> DryRun<'a> {
         ReplayFs {
             // The tree holds only what the run wrote, so what it holds at an
             // occupied path has replaced the occupant.
-            overlay: Overlay::new(dest, &self.tree, Some(ExistingFiles::Overwrite)),
+            overlay: Overlay::new(dest, &self.tree, Some(ExistingFiles::Overwrite))
+                .within(self.budget),
             dest,
             config: self.config,
             root: self.root,
@@ -450,6 +472,9 @@ impl<'a> DryRun<'a> {
             .iter()
             .any(|entry| matches!(entry.kind, ManifestEntryKind::Symlink { .. }));
         for (position, entry) in entries.iter().enumerate() {
+            if self.budget.is_spent() {
+                return Foreseen::Undecided(Doubt::Io);
+            }
             let judged = if self.lost.is_some() {
                 self.link_below_link(entry)
             } else {
@@ -464,9 +489,6 @@ impl<'a> DryRun<'a> {
                     Some(doubt) => {
                         self.lost.get_or_insert(doubt);
                     }
-                    None if is_link_below_archive_link(entry, &error) => {
-                        return Foreseen::RefusesLinkBelowLink(error);
-                    }
                     None => return Foreseen::Refuses(error),
                 }
             }
@@ -475,6 +497,9 @@ impl<'a> DryRun<'a> {
             return Foreseen::Undecided(doubt);
         }
         for Deferred { link, plan } in deferred {
+            if self.budget.is_spent() {
+                return Foreseen::Undecided(Doubt::Io);
+            }
             let Some(plan) = plan else {
                 return Foreseen::Undecided(self.doubt.unwrap_or(Doubt::UnreadLink));
             };
@@ -733,7 +758,39 @@ impl<'a> DryRun<'a> {
         }
     }
 
+    /// The write phase canonicalizes a name before writing it. Only a name
+    /// spelled as a directory has its own link followed there; every other one
+    /// leaves that link to the occupant policy, which is replayed.
+    fn vet_spelled(&mut self, name: &Unvetted<'_, Resolved>) -> Result<()> {
+        if !names_a_directory(name.as_path()) {
+            return Ok(());
+        }
+        let view = self.view();
+        let ctx = ValidationContext::new(self.config.allowed.symlinks.is_allowed())
+            .deferring_leaf_symlink();
+        let vetted = name.vet_in(self.root.dest(), self.config, &ctx, &view);
+        let doubt = match (view.unjudged.get(), vetted) {
+            (Some(doubt), _) => doubt,
+            (None, Ok(_)) => return Ok(()),
+            (None, Err(refusal)) => {
+                // The view refuses wherever a walk leaves the destination, the
+                // host only where something stands there.
+                let dest = self.root.dest();
+                let reached = dest
+                    .as_path()
+                    .join(name.as_path().components().collect::<PathBuf>());
+                if HostFs.canonicalize(&reached, dest).is_ok() {
+                    return Err(refusal);
+                }
+                Doubt::Io
+            }
+        };
+        self.doubt.get_or_insert(doubt);
+        Ok(())
+    }
+
     fn file(&mut self, unvetted: &Unvetted<'_, Resolved>, size: EntrySize) -> Result<()> {
+        self.vet_spelled(unvetted)?;
         let landing = unvetted.as_path();
         if !is_extension_allowed(landing, self.config) {
             let view = self.view();
@@ -794,6 +851,7 @@ impl<'a> DryRun<'a> {
             self.require_no_link_above(landing, Above::AnyLink)?;
             self.doubt.get_or_insert(doubt);
         }
+        self.vet_spelled(unvetted)?;
         let target = target.path();
         self.claims.claim_symlink(landing, target);
         let (at, held) = self.place(landing)?;
@@ -928,6 +986,11 @@ impl<'a> DryRun<'a> {
             }
             .into());
         }
+        self.vet_spelled(&SafePath::<Resolved>::original_name(
+            link,
+            self.config,
+            PathModel::Host,
+        )?)?;
         let (at, held) = self.place(link)?;
         if let Some((held, by)) = held {
             let found = occupant(&held);
@@ -953,19 +1016,6 @@ impl<'a> DryRun<'a> {
         }
         Ok(())
     }
-}
-
-fn is_link_below_archive_link(entry: &ArchiveEntry, error: &ArchiveError) -> bool {
-    matches!(entry.kind, ManifestEntryKind::Symlink { .. })
-        && matches!(
-            error,
-            ArchiveError::SecurityViolation {
-                kind: Violation::SymlinkParent {
-                    by: OccupiedBy::Archive,
-                    ..
-                },
-            }
-        )
 }
 
 /// Whether some hardlink entry's target is not certainly a file the run writes

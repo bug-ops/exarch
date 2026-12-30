@@ -5,6 +5,7 @@
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 #![expect(clippy::disallowed_methods, reason = "integration test fixture setup")]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -38,7 +39,7 @@ fn deny<'a>(path: &'a Path, permissions: &str) -> Option<AclGuard<'a>> {
     Some(AclGuard(path))
 }
 
-fn build_archive(dir: &Path, symlink: Option<&str>) -> Option<std::path::PathBuf> {
+fn build_archive(dir: &Path, second: Option<&str>) -> Option<std::path::PathBuf> {
     let path = dir.join("a.tar");
     let mut builder = tar::Builder::new(std::fs::File::create(&path).unwrap());
     let mut header = tar::Header::new_gnu();
@@ -47,12 +48,10 @@ fn build_archive(dir: &Path, symlink: Option<&str>) -> Option<std::path::PathBuf
     builder
         .append_data(&mut header, "f.txt", &b"data"[..])
         .unwrap();
-    if let Some(name) = symlink {
-        let mut link = tar::Header::new_gnu();
-        link.set_size(0);
-        link.set_entry_type(tar::EntryType::Symlink);
-        link.set_mode(0o777);
-        builder.append_link(&mut link, name, "target.txt").unwrap();
+    if let Some(name) = second {
+        builder
+            .append_data(&mut header, name, &b"data"[..])
+            .unwrap();
     }
     builder.finish().unwrap();
     drop(builder);
@@ -68,10 +67,19 @@ fn marked_archive(dir: &Path) -> Option<std::path::PathBuf> {
     build_archive(dir, None)
 }
 
-/// A marked archive whose symlink entry is refused after `f.txt` is written,
-/// so the extraction fails with a partial report.
+/// A marked archive whose second file goes into the directory
+/// [`failing_destination`] makes read-only.
 fn failing_marked_archive(dir: &Path) -> Option<std::path::PathBuf> {
-    build_archive(dir, Some("link"))
+    build_archive(dir, Some("ro/x"))
+}
+
+/// A destination where writing `ro/x` fails after `f.txt` is written, which no
+/// check before the run sees, so the extraction fails with a partial report.
+fn failing_destination(dir: &Path) -> std::path::PathBuf {
+    let dest = dir.join("dest");
+    std::fs::create_dir_all(dest.join("ro")).unwrap();
+    std::fs::set_permissions(dest.join("ro"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    dest
 }
 
 fn extract_json(archive: &Path, dest: &Path) -> serde_json::Value {
@@ -162,8 +170,7 @@ fn failing_run_without_acl_has_no_mark_warning() {
         eprintln!("skipped: xattr is unavailable");
         return;
     };
-    let dest = dir.path().join("dest");
-    std::fs::create_dir(&dest).unwrap();
+    let dest = failing_destination(dir.path());
 
     let json = extract_json(&archive, &dest);
 
@@ -181,8 +188,7 @@ fn failing_run_with_read_arm_acl_warns_mark_incomplete_in_the_partial_report() {
         eprintln!("skipped: xattr is unavailable");
         return;
     };
-    let dest = dir.path().join("dest");
-    std::fs::create_dir(&dest).unwrap();
+    let dest = failing_destination(dir.path());
     let Some(_guard) = deny(&archive, "readextattr") else {
         eprintln!("skipped: chmod +a is unavailable");
         return;
@@ -202,8 +208,7 @@ fn failing_run_with_write_arm_acl_warns_mark_incomplete_in_the_partial_report() 
         eprintln!("skipped: xattr is unavailable");
         return;
     };
-    let dest = dir.path().join("dest");
-    std::fs::create_dir(&dest).unwrap();
+    let dest = failing_destination(dir.path());
     let Some(_guard) = deny(&dest, "writeextattr,file_inherit,directory_inherit") else {
         eprintln!("skipped: chmod +a is unavailable");
         return;

@@ -343,6 +343,91 @@ fn create_nested_files_zip(
     zip.finish().unwrap().into_inner()
 }
 
+/// A TAR of `files` files under `./` names, in 100 directories, with a
+/// hardlink to every tenth file or a symlink per directory.
+fn create_linked_tar(files: usize, extra: LinkedEntries) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    let name = |i: usize| format!("./dir{:03}/file{i:05}.txt", i % 100);
+    for i in 0..files {
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(1);
+        builder
+            .append_data(&mut header, name(i), &b"x"[..])
+            .unwrap();
+    }
+    header.set_size(0);
+    match extra {
+        LinkedEntries::Hardlinks => {
+            header.set_entry_type(tar::EntryType::Link);
+            for i in (0..files).step_by(10) {
+                builder
+                    .append_link(&mut header, format!("./links/{i:05}"), name(i))
+                    .unwrap();
+            }
+        }
+        LinkedEntries::Symlinks => {
+            header.set_entry_type(tar::EntryType::Symlink);
+            for i in 0..100 {
+                builder
+                    .append_link(
+                        &mut header,
+                        format!("./links/{i:03}"),
+                        format!("../dir{i:03}"),
+                    )
+                    .unwrap();
+            }
+        }
+    }
+    builder.into_inner().unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum LinkedEntries {
+    Hardlinks,
+    Symlinks,
+}
+
+/// Cost of `check_destination` for archives whose links it has to follow: with
+/// hardlinks and no symlink, and with symlinks, which replay the run.
+fn benchmark_check_destination_links(c: &mut Criterion) {
+    const ENTRIES: usize = 10_000;
+    let mut group = c.benchmark_group("check_destination_links");
+    group.throughput(Throughput::Elements(ENTRIES as u64));
+    let config = SecurityConfig::default()
+        .with_max_file_count(exarch_core::non_zero!(ENTRIES * 2))
+        .with_allow_symlinks(true)
+        .with_allow_hardlinks(true);
+
+    for (name, extra) in [
+        ("hardlinks", LinkedEntries::Hardlinks),
+        ("symlinks", LinkedEntries::Symlinks),
+    ] {
+        let file = write_archive("archive.tar", &create_linked_tar(ENTRIES, extra));
+        let populated = TempDir::new().unwrap();
+        file.extract(&config, &ExtractionOptions::default(), populated.path());
+        let empty = TempDir::new().unwrap();
+        let listed = ListRequest::new(&config)
+            .for_extraction(&file.path, DecodeReuse::default())
+            .unwrap();
+        for (state, check, dest) in [
+            (
+                "replaceable_populated",
+                DestinationCheck::Replaceable,
+                &populated,
+            ),
+            ("vacant_empty", DestinationCheck::Vacant, &empty),
+        ] {
+            group.bench_function(format!("{name}/{state}"), |b| {
+                b.iter(|| std::hint::black_box(listed.check_destination(dest.path(), check)));
+            });
+        }
+    }
+
+    group.finish();
+}
+
 /// Cost of `check_destination` over the landings of a 10,000-entry archive
 /// (#1169): flat, shallow and deep layouts, so a cost that grows with path
 /// depth shows; the same layouts with two directories interleaved, which a
@@ -1002,6 +1087,7 @@ criterion_group!(
     benchmark_many_small_files,
     benchmark_skipped_entries,
     benchmark_check_destination,
+    benchmark_check_destination_links,
     benchmark_zip_inspection,
     benchmark_large_files,
     benchmark_tar_sparse,

@@ -4,10 +4,8 @@
 //! destination alone each lack a part of the walk, while extraction sees the
 //! two together.
 
-use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io;
-use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -15,25 +13,33 @@ use crate::ExistingFiles;
 use crate::OccupiedBy;
 use crate::formats::handle_resolution::Refusal;
 use crate::formats::handle_resolution::dest_relative;
+#[cfg(windows)]
+use crate::formats::short_name;
 use crate::security::fs_view::AbsentName;
 use crate::security::fs_view::Containment;
 use crate::security::fs_view::Followed;
 use crate::security::fs_view::FsView;
 use crate::security::fs_view::HostFs;
 use crate::security::fs_view::LinkBase;
+use crate::security::fs_view::Looked;
 use crate::security::fs_view::MAX_SYMLINK_HOPS;
 use crate::security::fs_view::Node;
+use crate::security::fs_view::NodeSource;
+use crate::security::fs_view::ParentBlocker;
 use crate::security::fs_view::PathModel;
+use crate::security::fs_view::Step;
 use crate::security::fs_view::VirtualTree;
+use crate::security::fs_view::WalkStart;
 use crate::security::fs_view::joined;
-use crate::security::fs_view::model_loop_error;
 use crate::security::fs_view::unread_target_error;
+use crate::security::fs_view::walk_links;
+use crate::selection::LandingName;
 use crate::types::DestDir;
 use crate::types::safe_symlink::has_root_or_prefix;
 use crate::types::safe_symlink::resolve_link_target_by_path;
 
 /// What stands at a path of the merged view.
-enum Held {
+pub(crate) enum Held {
     Dir,
     File,
     Symlink(PathBuf),
@@ -47,6 +53,13 @@ enum Standing {
     Dir,
     File,
     UnreadSymlink,
+}
+
+/// Where a walk of the merged view stands.
+pub(crate) struct Stand {
+    /// Relative to the destination, symlinks followed.
+    at: PathBuf,
+    standing: Standing,
 }
 
 /// Where a walk of the merged view ended.
@@ -70,14 +83,14 @@ struct Walked {
 /// Every question takes the parents of its path as already resolved, as the
 /// resolver of link targets asks them, so one costs a lookup of the last name
 /// and not a walk from the destination.
-pub(super) struct Overlay<'a> {
+pub(crate) struct Overlay<'a> {
     dest: &'a DestDir,
     archive: &'a VirtualTree,
     existing: Option<ExistingFiles>,
 }
 
 impl<'a> Overlay<'a> {
-    pub(super) const fn new(
+    pub(crate) const fn new(
         dest: &'a DestDir,
         archive: &'a VirtualTree,
         existing: Option<ExistingFiles>,
@@ -91,7 +104,7 @@ impl<'a> Overlay<'a> {
 
     /// What stands at `rel`, whose parents are directories of the view, and
     /// which side holds it.
-    fn held(&self, rel: &Path) -> io::Result<Option<(Held, OccupiedBy)>> {
+    pub(crate) fn held(&self, rel: &Path) -> io::Result<Option<(Held, OccupiedBy)>> {
         let path = self.dest.as_path().join(rel);
         let standing = match path.symlink_metadata() {
             Ok(metadata) => Some(metadata.file_type()),
@@ -110,6 +123,8 @@ impl<'a> Overlay<'a> {
             && delivered.is_some_and(|node| *node != Node::Dir);
         Ok(match standing {
             Some(kind) if !replaced => {
+                #[cfg(windows)]
+                require_listed_at(&path)?;
                 let held = if kind.is_symlink() {
                     Held::Symlink(std::fs::read_link(&path)?)
                 } else if kind.is_dir() {
@@ -135,87 +150,32 @@ impl<'a> Overlay<'a> {
     /// with the rules of [`VirtualTree`]'s walk; `None` when it leaves the
     /// destination.
     fn walk(&self, rel: &Path, absent: &AbsentName<'_>) -> io::Result<Option<Walked>> {
-        let parts = |path: &Path| {
-            path.components()
-                .rev()
-                .map(|component| component.as_os_str().to_os_string())
-                .collect::<Vec<OsString>>()
-        };
         let parent = rel.parent().unwrap_or_else(|| Path::new(""));
-        let mut rest: Vec<OsString> = rel
-            .file_name()
-            .map(OsStr::to_os_string)
-            .into_iter()
-            .collect();
-        let mut walked = Walked {
-            at: parent.to_path_buf(),
-            standing: Standing::Dir,
-            tail: PathBuf::new(),
-            lost: false,
+        let name = rel.file_name().map_or_else(|| Path::new(""), Path::new);
+        self.walk_from(parent, name, absent)
+    }
+
+    /// [`walk`](Self::walk) of `names` from the resolved directory `from`.
+    fn walk_from(
+        &self,
+        from: &Path,
+        names: &Path,
+        absent: &AbsentName<'_>,
+    ) -> io::Result<Option<Walked>> {
+        let start = WalkStart {
+            at: Stand {
+                at: from.to_path_buf(),
+                standing: Standing::Dir,
+            },
+            hops: 0,
         };
-        let mut hops = 0_usize;
-        while let Some(part) = rest.pop() {
-            match walked.standing {
-                Standing::Dir => {}
-                Standing::File => return Err(io::ErrorKind::NotADirectory.into()),
-                Standing::UnreadSymlink => return Err(unread_target_error()),
-            }
-            match Path::new(&part).components().next() {
-                None | Some(Component::CurDir) => {}
-                Some(Component::ParentDir) if !walked.tail.is_empty() => {
-                    if let AbsentName::Track { start } = *absent
-                        && !start.starts_with(joined(&walked.at, &walked.tail))
-                    {
-                        walked.lost = true;
-                    }
-                    walked.tail.pop();
-                }
-                Some(Component::ParentDir) => {
-                    if !walked.at.pop() {
-                        return Ok(None);
-                    }
-                }
-                Some(Component::Normal(_)) if walked.lost || !walked.tail.is_empty() => {
-                    walked.tail.push(part);
-                }
-                Some(Component::Normal(_)) => {
-                    let child = walked.at.join(&part);
-                    let Some((held, by)) = self.held(&child)? else {
-                        if matches!(absent, AbsentName::Fail) {
-                            return Err(io::ErrorKind::NotFound.into());
-                        }
-                        walked.tail.push(part);
-                        continue;
-                    };
-                    let standing = match held {
-                        Held::Dir => Standing::Dir,
-                        Held::File => Standing::File,
-                        Held::UnreadSymlink => Standing::UnreadSymlink,
-                        Held::Symlink(target) => {
-                            hops = hops.saturating_add(1);
-                            if hops > MAX_SYMLINK_HOPS {
-                                return Err(model_loop_error());
-                            }
-                            if !has_root_or_prefix(&target) {
-                                rest.extend(parts(&target));
-                            } else if by == OccupiedBy::Existing
-                                && let Some(inside) = dest_relative(&target, self.dest)
-                            {
-                                walked.at.clear();
-                                rest.extend(parts(&inside));
-                            } else {
-                                return Ok(None);
-                            }
-                            continue;
-                        }
-                    };
-                    walked.at = child;
-                    walked.standing = standing;
-                }
-                Some(Component::RootDir | Component::Prefix(_)) => return Ok(None),
-            }
-        }
-        Ok(Some(walked))
+        let reached = walk_links(self, start, None, steps(names), *absent, |_| {})?;
+        Ok(reached.map(|reached| Walked {
+            at: reached.at.at,
+            standing: reached.at.standing,
+            tail: reached.tail.iter().collect(),
+            lost: reached.lost,
+        }))
     }
 
     fn containment(&self, walked: Option<Walked>) -> io::Result<Containment> {
@@ -234,6 +194,102 @@ impl<'a> Overlay<'a> {
             .ok()
             .flatten()
             .map(|walked| walked.standing)
+    }
+}
+
+/// [`short_name::require_listed`] against the listing of `path`'s parent.
+#[cfg(windows)]
+fn require_listed_at(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(());
+    };
+    short_name::require_listed(name, || {
+        std::fs::read_dir(parent)?
+            .map(|entry| entry.map(|entry| entry.file_name().encode_wide().collect()))
+            .collect()
+    })
+}
+
+/// The components of `path`, owned, as targets read from the destination are.
+fn steps(path: &Path) -> std::vec::IntoIter<Step<OsString>> {
+    path.components()
+        .map(|component| match Step::from(component) {
+            Step::Current => Step::Current,
+            Step::Parent => Step::Parent,
+            Step::Name(name) => Step::Name(name.to_os_string()),
+            Step::Rooted => Step::Rooted,
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+impl<'s> NodeSource<'s> for Overlay<'_> {
+    type At = Stand;
+    /// The target of a symlink and the side that holds it.
+    type Link = (PathBuf, OccupiedBy);
+    type Name = OsString;
+    type Reading = std::vec::IntoIter<Step<OsString>>;
+
+    fn hop_limit(&self) -> usize {
+        MAX_SYMLINK_HOPS
+    }
+
+    fn require_directory(&self, at: &Stand) -> io::Result<()> {
+        match at.standing {
+            Standing::Dir => Ok(()),
+            Standing::File => Err(io::ErrorKind::NotADirectory.into()),
+            Standing::UnreadSymlink => Err(unread_target_error()),
+        }
+    }
+
+    fn ascend(&self, at: &mut Stand) -> bool {
+        at.at.pop()
+    }
+
+    fn spelled_at(&self, at: &Stand, tail: &[OsString]) -> PathBuf {
+        joined(&at.at, &tail.iter().collect::<PathBuf>())
+    }
+
+    fn look(
+        &'s self,
+        at: &mut Stand,
+        name: &OsString,
+        _: AbsentName<'_>,
+    ) -> io::Result<Looked<(PathBuf, OccupiedBy)>> {
+        let child = at.at.join(name);
+        let Some((held, by)) = self.held(&child)? else {
+            return Ok(Looked::Absent);
+        };
+        let standing = match held {
+            Held::Dir => Standing::Dir,
+            Held::File => Standing::File,
+            Held::UnreadSymlink => Standing::UnreadSymlink,
+            Held::Symlink(target) => return Ok(Looked::Link((target, by))),
+        };
+        *at = Stand {
+            at: child,
+            standing,
+        };
+        Ok(Looked::Entered)
+    }
+
+    fn read(
+        &'s self,
+        at: &mut Stand,
+        (target, by): (PathBuf, OccupiedBy),
+    ) -> Option<std::vec::IntoIter<Step<OsString>>> {
+        if !has_root_or_prefix(&target) {
+            return Some(steps(&target));
+        }
+        // Only a link of the destination may name it by an absolute path.
+        if by != OccupiedBy::Existing {
+            return None;
+        }
+        let inside = dest_relative(&target, self.dest)?;
+        at.at.clear();
+        Some(steps(&inside))
     }
 }
 
@@ -298,6 +354,57 @@ impl FsView for Overlay<'_> {
         }
     }
 
+    /// Unlike the other questions, this takes the parents of `landing` as the
+    /// archive spells them, and names who made the blocking entry.
+    fn vet_unwritten_parents(&self, landing: &LandingName<'_>, _: &DestDir) -> crate::Result<()> {
+        let rel = landing.as_path();
+        let Some(parent) = rel.parent() else {
+            return Ok(());
+        };
+        let mut at = PathBuf::new();
+        let mut prefix = PathBuf::new();
+        for name in parent {
+            prefix.push(name);
+            let child = at.join(name);
+            let (held, by) = match self.held(&child) {
+                Ok(Some(found)) => found,
+                Ok(None) => break,
+                Err(error) => match Refusal::of_probe(&error) {
+                    alias @ Refusal::ShortNameAlias(_) => {
+                        return Err(alias
+                            .into_blocker()
+                            .error(rel, &prefix, OccupiedBy::Existing));
+                    }
+                    // As in `first_blocking_ancestor`, a name that cannot be
+                    // inspected blames no parent.
+                    _ => break,
+                },
+            };
+            let blocker = match held {
+                Held::Dir => {
+                    at = child;
+                    continue;
+                }
+                Held::File => ParentBlocker::File,
+                // From the destination, so the hop limit counts every link on
+                // the way.
+                Held::Symlink(_) | Held::UnreadSymlink => {
+                    match self.walk_from(Path::new(""), &prefix, &AbsentName::Fail) {
+                        Ok(Some(walked)) if walked.standing == Standing::Dir => {
+                            at = walked.at;
+                            continue;
+                        }
+                        Ok(None) => ParentBlocker::Escape,
+                        Ok(Some(_)) => ParentBlocker::Symlink,
+                        Err(error) => Refusal::of_probe(&error).into_blocker(),
+                    }
+                }
+            };
+            return Err(blocker.error(rel, &prefix, by));
+        }
+        Ok(())
+    }
+
     fn resolve_link_target(
         &self,
         link: &Path,
@@ -320,5 +427,99 @@ impl FsView for Overlay<'_> {
                 other => other,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::*;
+    use crate::ArchiveError;
+    use crate::security::fs_view::CollisionRecording;
+    use crate::security::fs_view::NodeBudget;
+    use crate::security::fs_view::VirtualRoot;
+    use crate::types::SafePath;
+
+    fn tree() -> VirtualTree {
+        VirtualTree::new(
+            &VirtualRoot::new(),
+            PathModel::Host,
+            NodeBudget::unbounded(),
+            CollisionRecording::Discard,
+        )
+    }
+
+    /// The refusal of a left-out entry at `landing`, below `tree` laid over
+    /// `dest`.
+    fn unwritten(dest: &DestDir, tree: &VirtualTree, landing: &str) -> crate::Result<()> {
+        let landing = SafePath::for_test(landing);
+        Overlay::new(dest, tree, None).vet_unwritten_parents(&LandingName::of(&landing), dest)
+    }
+
+    #[test]
+    fn a_blocked_parent_of_a_left_out_entry_names_who_made_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("kept"), b"").unwrap();
+        let dest = DestDir::new(dir.path().to_path_buf()).unwrap();
+        let mut tree = tree();
+        tree.insert(Path::new("made"), Node::File).unwrap();
+
+        for (landing, maker) in [
+            ("kept/x", OccupiedBy::Existing),
+            ("made/x", OccupiedBy::Archive),
+        ] {
+            assert_matches!(
+                unwritten(&dest, &tree, landing),
+                Err(ArchiveError::DestinationOccupied { by, .. }) if by == maker,
+                "{landing}"
+            );
+        }
+        unwritten(&dest, &tree, "absent/x").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_left_out_entry_below_a_link_of_the_archive_is_judged_where_it_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("d").join("f"), b"").unwrap();
+        let dest = DestDir::new(dir.path().to_path_buf()).unwrap();
+        let mut tree = tree();
+        tree.insert(Path::new("l"), Node::Symlink("d".into()))
+            .unwrap();
+
+        unwritten(&dest, &tree, "l/x").unwrap();
+        assert_matches!(
+            unwritten(&dest, &tree, "l/f/x"),
+            Err(ArchiveError::DestinationOccupied {
+                by: OccupiedBy::Existing,
+                ..
+            })
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_link_target_through_a_short_name_of_the_destination_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = dir.path().join("longnamedirectory");
+        std::fs::create_dir(&long).unwrap();
+        let Some(short) = crate::test_utils::short_spelling(&long) else {
+            eprintln!("skipping: the volume has no 8.3 names");
+            return;
+        };
+        let dest = DestDir::new(dir.path().to_path_buf()).unwrap();
+        let tree = tree();
+        let target = Path::new(short.file_name().unwrap()).join("x");
+
+        let refusal = Overlay::new(&dest, &tree, None).resolve_link_target(
+            Path::new("l"),
+            &target,
+            LinkBase::LinkDirectory,
+            &dest,
+        );
+
+        assert_matches!(refusal, Err(Refusal::ShortNameAlias(_)));
     }
 }

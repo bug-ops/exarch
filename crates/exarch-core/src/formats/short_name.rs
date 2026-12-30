@@ -176,6 +176,56 @@ impl AliasedName {
     }
 }
 
+/// An alternate spelling met by a lookup that reports an [`io::Error`].
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+struct AliasError(AliasedName);
+
+#[cfg(any(windows, test))]
+impl std::fmt::Display for AliasError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("path runs through an alternate 8.3 spelling")
+    }
+}
+
+#[cfg(any(windows, test))]
+impl std::error::Error for AliasError {}
+
+#[cfg(any(windows, test))]
+impl AliasedName {
+    /// The spelling `error` was raised for, if it was raised by
+    /// [`require_listed`].
+    pub(crate) fn of_io_error(error: &io::Error) -> Option<Self> {
+        error
+            .get_ref()?
+            .downcast_ref::<AliasError>()
+            .map(|alias| alias.0.clone())
+    }
+}
+
+/// Refuses `name`, an existing entry, when its shape is a short name that
+/// `list`, the names of its parent, does not hold.
+///
+/// For a lookup by path that only picks the reason a refused run reports; the
+/// write phase judges the spelling by handle, with [`vet`].
+///
+/// # Errors
+///
+/// The error of `list`, or one [`AliasedName::of_io_error`] recognizes.
+#[cfg(any(windows, test))]
+pub(crate) fn require_listed(
+    name: &OsStr,
+    list: impl FnOnce() -> io::Result<Vec<Vec<u16>>>,
+) -> io::Result<()> {
+    let Some(shape) = ShortNameShape::of(name) else {
+        return Ok(());
+    };
+    match judge(shape, &list()?) {
+        Spelling::AsListed => Ok(()),
+        Spelling::Alternate => Err(io::Error::other(AliasError(AliasedName::of(name)))),
+    }
+}
+
 impl Spelling {
     /// Refuses an alternate spelling of `name`.
     ///
@@ -240,6 +290,24 @@ mod tests {
             ShortNameShape::of(OsStr::new(spelled)).unwrap(),
             &listing(stored),
         )
+    }
+
+    #[test]
+    fn an_unlisted_short_name_is_recognized_in_its_io_error() {
+        let held = || Ok(listing(&["longnamedirectory", "ABCDEF~1"]));
+        require_listed(OsStr::new("ABCDEF~1"), held).unwrap();
+        require_listed(OsStr::new("plain"), || unreachable!("not shaped")).unwrap();
+
+        let error = require_listed(OsStr::new("LONGNA~1"), held).unwrap_err();
+
+        assert_eq!(
+            AliasedName::of_io_error(&error),
+            Some(AliasedName::of(OsStr::new("LONGNA~1")))
+        );
+        assert_eq!(
+            AliasedName::of_io_error(&io::ErrorKind::NotFound.into()),
+            None
+        );
     }
 
     #[test]

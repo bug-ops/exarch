@@ -27,6 +27,7 @@ use crate::formats::occupant::OccupantAction;
 use crate::formats::occupant::OccupantPolicy;
 use crate::formats::occupant::OccupiedSite;
 use crate::formats::occupant::refuse_hardlink_replace;
+use crate::formats::pinned_dir::EntryStatus;
 use crate::mark::MarkRun;
 use crate::security::RawMode;
 use crate::security::admitted::EntrySize;
@@ -654,45 +655,8 @@ impl ExtractTarget for HostTarget<'_> {
         ) {
             Ok(created) => created,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let action = OccupantPolicy::of(tally.options).on_occupant(
-                    EntryShape::Link(LinkKind::Hardlink),
-                    link.as_path(),
-                    || link_dir.probe(link_leaf),
-                    || {
-                        self.root
-                            .created()
-                            .maker(&link_dir, link_leaf, link.as_path())
-                    },
-                    OccupiedSite::Host(&self.root),
-                )?;
-                return match action {
-                    OccupantAction::Skip => {
-                        self.mark_collision_under(
-                            &link_dir,
-                            link_leaf,
-                            link.as_path(),
-                            (&target_file, &target_landing),
-                            &trail,
-                        )?;
-                        common::record_duplicate_skip(tally.report, link.as_path())
-                    }
-                    OccupantAction::Replace(permit) => {
-                        let found = link_dir.probe(link_leaf)?;
-                        Err(refuse_hardlink_replace(
-                            permit,
-                            found,
-                            link.as_path(),
-                            || {
-                                self.root.created().created_here(
-                                    &link_dir,
-                                    link_leaf,
-                                    link.as_path(),
-                                )
-                            },
-                            OccupiedSite::Host(&self.root),
-                        ))
-                    }
-                };
+                let target = (&target_file, &*target_landing);
+                return self.occupied_link((&link_dir, link_leaf), link, target, &trail, tally);
             }
             Err(e) => return Err(ArchiveError::Io(e)),
         };
@@ -814,9 +778,49 @@ impl HostTarget<'_> {
         Ok((opened, trail))
     }
 
+    /// Judges a hardlink arriving at `link` over the entry already at that
+    /// name: skipped, or refused by the occupant policy.
+    fn occupied_link(
+        &self,
+        (dir, leaf): (&VettedDir, Leaf<'_>),
+        link: &SafePath<HostParent>,
+        own_target: (&File, &Path),
+        trail: &Trail,
+        tally: &mut Tally<'_>,
+    ) -> Result<()> {
+        let mut read = None;
+        let action = OccupantPolicy::of(tally.options).on_occupant(
+            EntryShape::Link(LinkKind::Hardlink),
+            link.as_path(),
+            || {
+                read = dir.status(leaf)?;
+                Ok(read.as_ref().map(|status| status.occupant))
+            },
+            || self.root.created().maker(dir, leaf, link.as_path()),
+            OccupiedSite::Host(&self.root),
+        )?;
+        match action {
+            OccupantAction::Skip => {
+                self.mark_collision_under(dir, leaf, read, link.as_path(), own_target, trail)?;
+                common::record_duplicate_skip(tally.report, link.as_path())
+            }
+            OccupantAction::Replace(permit) => {
+                let found = dir.probe(leaf)?;
+                Err(refuse_hardlink_replace(
+                    permit,
+                    found,
+                    link.as_path(),
+                    || self.root.created().created_here(dir, leaf, link.as_path()),
+                    OccupiedSite::Host(&self.root),
+                ))
+            }
+        }
+    }
+
     /// Marks the entry a hardlink at `link` is skipped over, unless it is the
     /// hardlink's own target: that repeats the content it finds. Any other
-    /// entry there collides with the hardlink.
+    /// entry there collides with the hardlink. `read` is the entry's status
+    /// when the caller already has it.
     ///
     /// # Errors
     ///
@@ -826,6 +830,7 @@ impl HostTarget<'_> {
         &self,
         dir: &VettedDir,
         leaf: Leaf<'_>,
+        read: Option<EntryStatus>,
         link: &Path,
         own_target: (&File, &Path),
         trail: &Trail,
@@ -834,7 +839,11 @@ impl HostTarget<'_> {
         if !record.tracks_collisions() {
             return Ok(());
         }
-        let Some(held) = dir.status(leaf)? else {
+        let held = match read {
+            Some(held) => Some(held),
+            None => dir.status(leaf)?,
+        };
+        let Some(held) = held else {
             return Ok(());
         };
         // What the run did not make is no entry, even where a target passed it.

@@ -1164,20 +1164,21 @@ pub(crate) enum DiskLinks<'a> {
 fn sits_on_target(
     landing: &Path,
     target: &Path,
-    follow: impl Fn(&Path) -> Option<PathBuf>,
+    mut follow: impl FnMut(&Path) -> Option<PathBuf>,
     alike: impl Fn(&Path, &Path) -> bool,
 ) -> bool {
     // A path with the symlinks above its last name followed.
-    let place = |path: &Path| match (path.parent(), path.file_name()) {
+    let mut place = |path: &Path| match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) if !parent.is_empty() => {
             follow(parent).map(|parent| parent.join(name))
         }
         _ => Some(path.to_path_buf()),
     };
-    place(landing).is_some_and(|landed| {
-        place(target).is_some_and(|read| alike(&read, &landed))
-            || follow(target).is_some_and(|read| alike(&read, &landed))
-    })
+    let Some(landed) = place(landing) else {
+        return false;
+    };
+    place(target).is_some_and(|read| alike(&read, &landed))
+        || follow(target).is_some_and(|read| alike(&read, &landed))
 }
 
 /// The landings of the regular files the run admitted and wrote, and of the
@@ -1488,10 +1489,20 @@ impl LandingClaims {
             .filter(|(landing, _)| !seen.insert(landing.as_path()))
             .map(|(landing, _)| landing.clone())
             .collect();
+        // Nothing is written here, so a path leads to one place throughout.
+        let mut known = HashMap::new();
+        let mut follow_once = |path: &Path| {
+            if let Some(place) = known.get(path) {
+                return Option::<PathBuf>::clone(place);
+            }
+            let place = follow(path);
+            known.insert(path.to_path_buf(), place.clone());
+            place
+        };
         let claims = self.claimants.borrow();
         pending.retain(|(landing, target)| {
             let contested = claims.get(landing).is_some() || shared.contains(landing);
-            !(contested && sits_on_target(landing, target, &follow, |a, b| a == b))
+            !(contested && sits_on_target(landing, target, &mut follow_once, |a, b| a == b))
         });
     }
 

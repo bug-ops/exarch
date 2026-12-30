@@ -156,7 +156,12 @@ impl Refusal {
         }
     }
 
+    /// The refusal for a lookup that failed with `error`.
     pub(crate) fn of_probe(error: &io::Error) -> Self {
+        #[cfg(any(windows, test))]
+        if let Some(alias) = AliasedName::of_io_error(error) {
+            return Self::ShortNameAlias(alias);
+        }
         if is_resource_exhaustion(error) {
             Self::Resource(io::Error::new(error.kind(), error.to_string()))
         } else if error.kind() == io::ErrorKind::InvalidFilename {

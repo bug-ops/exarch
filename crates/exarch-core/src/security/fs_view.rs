@@ -1294,7 +1294,7 @@ mod nodes {
     /// Only [`Nodes::push`] and [`NodeId::ROOT`] produce one, so an id always
     /// names a node of the arena that minted it.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) struct NodeId(usize);
+    pub(crate) struct NodeId(usize);
 
     impl NodeId {
         /// The root directory, created with every arena.
@@ -1773,6 +1773,15 @@ impl VirtualTree {
             return;
         };
         let own = target.is_some_and(|target| {
+            // With no symlink stored, a target reaches only what it spells.
+            if !self.links_seen {
+                if target == rel {
+                    return true;
+                }
+                if let Some(spelled) = self.spells_place(target, &place) {
+                    return spelled;
+                }
+            }
             let reached = self.places_reached(target);
             reached.ends.iter().any(|end| self.is_place(end, &place))
                 || (!reached.links.is_empty()
@@ -1783,6 +1792,24 @@ impl VirtualTree {
         if !own {
             self.claim(place, Claimant::Content);
         }
+    }
+
+    /// Whether the names of `target` are those of `place`, compared from the
+    /// last one up; `None` once a `..` or a root leaves it to a walk.
+    fn spells_place(&self, target: &Path, place: &Path) -> Option<bool> {
+        let mut left = place.iter().rev();
+        for component in target.components().rev() {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(name) => {
+                    if left.next() != Some(&*(self.fold)(name)) {
+                        return Some(false);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(left.next().is_none())
     }
 
     /// Whether `end` is the place `place`; compared from the last name up, so
@@ -2203,91 +2230,87 @@ impl VirtualTree {
     /// reached through `hops` symlinks.
     fn walk_from<'p>(
         &'p self,
-        mut at: NodeId,
-        mut hops: usize,
-        mut first: Option<Component<'p>>,
-        mut reading: Components<'p>,
+        at: NodeId,
+        hops: usize,
+        first: Option<Component<'p>>,
+        reading: Components<'p>,
         absent: AbsentName<'_>,
     ) -> io::Result<Walked<'p>> {
-        // The paths whose symlink led to the one being read.
-        let mut suspended: Vec<Components<'_>> = Vec::new();
-        let mut tail: Vec<&'p OsStr> = Vec::new();
-        let mut lost = false;
         let mut followed = Vec::new();
-
-        loop {
-            let Some(component) = first.take().or_else(|| reading.next()) else {
-                match suspended.pop() {
-                    Some(outer) => reading = outer,
-                    None => break,
-                }
-                continue;
-            };
-            match &self.nodes.node(at).kind {
-                Node::File => return Err(io::Error::from(io::ErrorKind::NotADirectory)),
-                Node::OpaqueSymlink => return Err(unread_target_error()),
-                Node::Dir | Node::Symlink(_) => {}
-            }
-            match component {
-                Component::CurDir => {}
-                Component::ParentDir if !tail.is_empty() => {
-                    // A `..` may cross a missing name only on the new link's
-                    // own parent chain, which extraction creates as real
-                    // directories.
-                    if !lost
-                        && let AbsentName::Track { start } = absent
-                        && !start.starts_with(self.spelled(at, &tail))
-                    {
-                        lost = true;
-                    }
-                    tail.pop();
-                }
-                Component::Normal(name) if lost || !tail.is_empty() => tail.push(name),
-                Component::ParentDir => {
-                    if at == NodeId::ROOT {
-                        return Ok(Walked::outside());
-                    }
-                    at = self.nodes.node(at).parent;
-                }
-                Component::Normal(name) => {
-                    let tracking = matches!(absent, AbsentName::Track { .. });
-                    if tracking && self.model.name_len(name) > self.model.limits().component {
-                        return Err(name_too_long());
-                    }
-                    let Some(id) = self.child(at, name) else {
-                        if !tracking {
-                            return Err(io::Error::from(io::ErrorKind::NotFound));
-                        }
-                        tail.push(name);
-                        continue;
-                    };
-                    match &self.nodes.node(id).kind {
-                        Node::Dir | Node::File | Node::OpaqueSymlink => at = id,
-                        Node::Symlink(target) => {
-                            followed.push(id);
-                            hops = hops.saturating_add(1);
-                            if hops > self.model.limits().hops {
-                                return Err(model_loop_error());
-                            }
-                            if target.has_root()
-                                || target.components().next().is_some_and(is_prefix)
-                            {
-                                return Ok(Walked::outside());
-                            }
-                            suspended.push(std::mem::replace(&mut reading, target.components()));
-                        }
-                    }
-                }
-                Component::RootDir | Component::Prefix(_) => return Ok(Walked::outside()),
-            }
-        }
-        Ok(Walked {
-            end: Resolved::Inside(at),
-            tail,
-            lost,
+        let reached = walk_links(
+            self,
+            WalkStart { at, hops },
+            first.map(Step::from),
+            reading,
+            absent,
+            |&(id, _)| followed.push(id),
+        )?;
+        Ok(reached.map_or_else(Walked::outside, |reached| Walked {
+            end: Resolved::Inside(reached.at),
+            tail: reached.tail,
+            lost: reached.lost,
             followed,
-            hops,
+            hops: reached.hops,
+        }))
+    }
+}
+
+impl<'p> NodeSource<'p> for VirtualTree {
+    type At = NodeId;
+    type Link = (NodeId, &'p Path);
+    type Name = &'p OsStr;
+    type Reading = Components<'p>;
+
+    fn hop_limit(&self) -> usize {
+        self.model.limits().hops
+    }
+
+    fn require_directory(&self, &at: &NodeId) -> io::Result<()> {
+        match self.nodes.node(at).kind {
+            Node::File => Err(io::Error::from(io::ErrorKind::NotADirectory)),
+            Node::OpaqueSymlink => Err(unread_target_error()),
+            Node::Dir | Node::Symlink(_) => Ok(()),
+        }
+    }
+
+    fn ascend(&self, at: &mut NodeId) -> bool {
+        if *at == NodeId::ROOT {
+            return false;
+        }
+        *at = self.nodes.node(*at).parent;
+        true
+    }
+
+    fn spelled_at(&self, &at: &NodeId, tail: &[&'p OsStr]) -> PathBuf {
+        self.spelled(at, tail)
+    }
+
+    fn look(
+        &'p self,
+        at: &mut NodeId,
+        name: &&'p OsStr,
+        absent: AbsentName<'_>,
+    ) -> io::Result<Looked<(NodeId, &'p Path)>> {
+        if matches!(absent, AbsentName::Track { .. })
+            && self.model.name_len(name) > self.model.limits().component
+        {
+            return Err(name_too_long());
+        }
+        let Some(id) = self.child(*at, name) else {
+            return Ok(Looked::Absent);
+        };
+        Ok(match &self.nodes.node(id).kind {
+            Node::Dir | Node::File | Node::OpaqueSymlink => {
+                *at = id;
+                Looked::Entered
+            }
+            Node::Symlink(target) => Looked::Link((id, target)),
         })
+    }
+
+    fn read(&'p self, _: &mut NodeId, (_, target): (NodeId, &'p Path)) -> Option<Components<'p>> {
+        let outside = target.has_root() || target.components().next().is_some_and(is_prefix);
+        (!outside).then(|| target.components())
     }
 }
 
@@ -2430,8 +2453,215 @@ pub(crate) enum AbsentName<'a> {
     Track { start: &'a Path },
 }
 
+/// One component of a path being walked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Step<N> {
+    /// `.`
+    Current,
+    /// `..`
+    Parent,
+    /// A name to look up.
+    Name(N),
+    /// A root or a drive prefix, which leaves the root of the walk.
+    Rooted,
+}
+
+impl<'p> From<Component<'p>> for Step<&'p OsStr> {
+    fn from(component: Component<'p>) -> Self {
+        match component {
+            Component::CurDir => Self::Current,
+            Component::ParentDir => Self::Parent,
+            Component::Normal(name) => Self::Name(name),
+            Component::RootDir | Component::Prefix(_) => Self::Rooted,
+        }
+    }
+}
+
+/// The components of one path, the walked one or the target of a link on it.
+pub(crate) trait Reading<N> {
+    /// The next component, `None` at the end of the path.
+    fn next_step(&mut self) -> Option<Step<N>>;
+}
+
+impl<'p> Reading<&'p OsStr> for Components<'p> {
+    fn next_step(&mut self) -> Option<Step<&'p OsStr>> {
+        self.next().map(Step::from)
+    }
+}
+
+impl<N> Reading<N> for std::vec::IntoIter<Step<N>> {
+    fn next_step(&mut self) -> Option<Step<N>> {
+        self.next()
+    }
+}
+
+/// What [`NodeSource::look`] found under one name.
+pub(crate) enum Looked<L> {
+    /// A directory, a file or a link that cannot be read; the walk now stands
+    /// on it.
+    Entered,
+    /// The source holds no such name.
+    Absent,
+    /// A link, which the walk follows.
+    Link(L),
+}
+
+/// A tree of names [`walk_links`] resolves links in: the lookup of one name,
+/// which is all the sources differ in.
+pub(crate) trait NodeSource<'s> {
+    /// Where a walk stands.
+    type At;
+    /// A name of a path.
+    type Name;
+    /// A link that was looked up and not yet followed.
+    type Link;
+    /// The components of a link target.
+    type Reading: Reading<Self::Name>;
+
+    /// The most links one walk follows.
+    fn hop_limit(&self) -> usize;
+
+    /// Fails unless a component can be read at `at`.
+    fn require_directory(&self, at: &Self::At) -> io::Result<()>;
+
+    /// Moves `at` to its parent; `false` at the root.
+    fn ascend(&self, at: &mut Self::At) -> bool;
+
+    /// The path of `tail` below `at`, relative to the root.
+    fn spelled_at(&self, at: &Self::At, tail: &[Self::Name]) -> PathBuf;
+
+    /// Looks `name` up below `at`, moving `at` to what is no link.
+    fn look(
+        &'s self,
+        at: &mut Self::At,
+        name: &Self::Name,
+        absent: AbsentName<'_>,
+    ) -> io::Result<Looked<Self::Link>>;
+
+    /// The target of `link`, met at `at`; `None` when it leaves the root.
+    fn read(&'s self, at: &mut Self::At, link: Self::Link) -> Option<Self::Reading>;
+}
+
+/// Where a walk begins.
+pub(crate) struct WalkStart<A> {
+    pub(crate) at: A,
+    /// The links already followed to reach `at`.
+    pub(crate) hops: usize,
+}
+
+/// Where a walk that stayed inside the root ended.
+pub(crate) struct WalkEnd<A, N> {
+    pub(crate) at: A,
+    /// The names below `at` that the source does not hold, which only
+    /// [`AbsentName::Track`] yields.
+    pub(crate) tail: Vec<N>,
+    /// A `..` left a name the walk could not look up.
+    pub(crate) lost: bool,
+    pub(crate) hops: usize,
+}
+
+/// Walks `first` and then `reading` from `start` through the links of
+/// `source`, handing each link met to `followed`; `None` when the walk leaves
+/// the root.
+///
+/// The one set of link-walk rules of the archive tree and of the tree laid
+/// over the destination.
+pub(crate) fn walk_links<'s, S: NodeSource<'s>>(
+    source: &'s S,
+    start: WalkStart<S::At>,
+    mut first: Option<Step<S::Name>>,
+    mut reading: S::Reading,
+    absent: AbsentName<'_>,
+    mut followed: impl FnMut(&S::Link),
+) -> io::Result<Option<WalkEnd<S::At, S::Name>>> {
+    let WalkStart { mut at, mut hops } = start;
+    // The paths whose symlink led to the one being read.
+    let mut suspended: Vec<S::Reading> = Vec::new();
+    let mut tail: Vec<S::Name> = Vec::new();
+    let mut lost = false;
+
+    loop {
+        let Some(step) = first.take().or_else(|| reading.next_step()) else {
+            match suspended.pop() {
+                Some(outer) => reading = outer,
+                None => break,
+            }
+            continue;
+        };
+        source.require_directory(&at)?;
+        match step {
+            Step::Current => {}
+            Step::Parent if !tail.is_empty() => {
+                // A `..` may cross a missing name only on the new link's own
+                // parent chain, which extraction creates as real directories.
+                if !lost
+                    && let AbsentName::Track { start } = absent
+                    && !start.starts_with(source.spelled_at(&at, &tail))
+                {
+                    lost = true;
+                }
+                tail.pop();
+            }
+            Step::Name(name) if lost || !tail.is_empty() => tail.push(name),
+            Step::Parent => {
+                if !source.ascend(&mut at) {
+                    return Ok(None);
+                }
+            }
+            Step::Name(name) => match source.look(&mut at, &name, absent)? {
+                Looked::Entered => {}
+                Looked::Absent => {
+                    if matches!(absent, AbsentName::Fail) {
+                        return Err(io::Error::from(io::ErrorKind::NotFound));
+                    }
+                    tail.push(name);
+                }
+                Looked::Link(link) => {
+                    followed(&link);
+                    hops = hops.saturating_add(1);
+                    if hops > source.hop_limit() {
+                        return Err(model_loop_error());
+                    }
+                    let Some(target) = source.read(&mut at, link) else {
+                        return Ok(None);
+                    };
+                    suspended.push(std::mem::replace(&mut reading, target));
+                }
+            },
+            Step::Rooted => return Ok(None),
+        }
+    }
+    Ok(Some(WalkEnd {
+        at,
+        tail,
+        lost,
+        hops,
+    }))
+}
+
+/// The source of [`unread_target_error`], so it can be told from other
+/// failures.
+#[derive(Debug)]
+struct UnreadTarget;
+
+impl std::fmt::Display for UnreadTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("path runs through a symlink whose target was not read")
+    }
+}
+
+impl std::error::Error for UnreadTarget {}
+
+/// The error for a walk that meets a symlink whose target was not read.
 pub(crate) fn unread_target_error() -> io::Error {
-    io::Error::other("path runs through a symlink whose target was not read")
+    io::Error::other(UnreadTarget)
+}
+
+/// Whether `error` is [`unread_target_error`].
+pub(crate) fn is_unread_target_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<UnreadTarget>)
 }
 
 fn is_prefix(component: Component<'_>) -> bool {
@@ -3933,6 +4163,47 @@ mod tests {
                         .iter()
                         .any(|place| places.id_of(place).is_some_and(|id| places.is_collided(id)));
                     proptest::prop_assert_eq!(t.crosses_collision(query), collided);
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn spelling_a_place_agrees_with_reaching_it_without_symlinks(
+            entries in proptest::collection::vec(
+                (joined_names(&["a", "A", "b"]), proptest::bool::ANY),
+                0..8,
+            ),
+            queries in proptest::collection::vec(
+                (
+                    joined_names(&["a", "A", "b"]),
+                    joined_names(&["a", "A", "b", ".", ".."]),
+                ),
+                1..16,
+            ),
+        ) {
+            for fold in [ascii_upper as FoldFn, exact_fold] {
+                let mut t = VirtualTree::with_fold(&VirtualRoot::at("/dest"), fold)
+                    .tracking_collisions(Collisions::Tracked);
+                for (path, is_dir) in &entries {
+                    let node = if *is_dir { Node::Dir } else { Node::File };
+                    let _ = t.insert(Path::new(path), node);
+                }
+
+                for (rel, target) in &queries {
+                    let (rel, target) = (Path::new(rel), Path::new(target));
+                    let Some(place) = t.place_of(rel) else {
+                        continue;
+                    };
+                    let reached = t.places_reached(target);
+                    let own = reached.ends.iter().any(|end| t.is_place(end, &place));
+                    if target == rel {
+                        proptest::prop_assert!(own);
+                    }
+                    if let Some(spelled) = t.spells_place(target, &place) {
+                        proptest::prop_assert_eq!(spelled, own);
+                    }
                 }
             }
         }

@@ -12,14 +12,14 @@
 //! gives it there. A file at a directory landing is the one occupant the write
 //! phase still reports as an untyped I/O error.
 //!
-//! [`check`] judges every landing against the destination as it is before the
-//! run. Only the runs [`Redirects::admitted`] names pass where an earlier entry
-//! changes what a later path leads to; every other run keeps the refusal.
+//! That walk judges every landing against the destination as it is before the
+//! run. An earlier entry may change what a later path leads to, so wherever
+//! the walk cannot answer alone, the run is replayed in [`dry_run`] over an
+//! overlay of the destination: when the walk refused, for an archive with a
+//! symlink, for a hardlink whose target may not be written, and for a refused
+//! parent of an entry the selection leaves out.
 //!
-//! An archive that makes a symlink is then judged for what those landings do
-//! not show: what an overwrite run writes through a link that replaced a file,
-//! an entry the volume keeps apart from the link its name folds to, and a
-//! symlink entry below a link, which creates no landing.
+//! [`dry_run`]: crate::listed::dry_run
 //!
 //! [`DestinationProbe`] makes the same walk entry by entry, for a listing that
 //! failed before an in-place extraction. That run is refused either way, so the
@@ -28,7 +28,6 @@
 //! symlink that dangles until an earlier entry creates the directory it names.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -43,7 +42,6 @@ use crate::OccupiedPaths;
 use crate::Result;
 use crate::SecurityConfig;
 use crate::Violation;
-use crate::VolumeIdentity;
 use crate::formats::common::check_directory_occupant;
 use crate::formats::dir_walker::DirRef;
 use crate::formats::dir_walker::DirWalker;
@@ -57,16 +55,18 @@ use crate::formats::pinned_dir::PinnedRoot;
 use crate::formats::pinned_dir::VettedDir;
 use crate::inspection::ArchiveEntry;
 use crate::inspection::ArchiveManifest;
-use crate::inspection::Disposition;
 use crate::inspection::Landing;
 use crate::inspection::LandingKind;
 use crate::inspection::LandingPath;
 use crate::inspection::LinkTarget;
 use crate::inspection::ManifestEntryKind;
-use crate::inspection::landing::landings_at;
 use crate::inspection::landing::push_with_parents;
-use crate::listed::redirect::Redirects;
-use crate::listed::redirect::entry_name;
+use crate::listed::dry_run::Doubt;
+use crate::listed::dry_run::Foreseen;
+use crate::listed::dry_run::hardlink_in_doubt;
+use crate::listed::dry_run::refuse_hardlink_targets;
+use crate::listed::dry_run::refuses_left_out;
+use crate::listed::dry_run::replay;
 use crate::security::fs_view::Occupant;
 use crate::security::fs_view::ParentBlocker;
 use crate::security::fs_view::PathModel;
@@ -480,216 +480,195 @@ impl Visit<'_> {
     }
 }
 
+/// How [`judge`] reached its verdict.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the differential test reads how it was reached")
+)]
+pub(super) struct Judged {
+    pub(super) verdict: Result<()>,
+    /// What the replay of the run foresaw; `None` when none was made.
+    pub(super) replayed: Option<Forecast>,
+    /// Whether the walk over the standing destination refused.
+    pub(super) standing_refused: bool,
+}
+
+/// A [`Foreseen`] without its error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Forecast {
+    Completes,
+    Refuses,
+    Undecided(Doubt),
+}
+
+impl Forecast {
+    const fn of(foreseen: &Foreseen) -> Self {
+        match foreseen {
+            Foreseen::Completes => Self::Completes,
+            Foreseen::Refuses(_) | Foreseen::RefusesLinkBelowLink(_) => Self::Refuses,
+            Foreseen::Undecided(doubt) => Self::Undecided(*doubt),
+        }
+    }
+}
+
 /// Refuses, before anything is written, a destination the write phase would
-/// refuse.
+/// refuse. `declared` is the existing-files policy the caller of the listing
+/// declared for the run.
 ///
 /// # Errors
 ///
 /// `DestinationOccupied` naming every occupied landing, in path-component
-/// order; the typed symlink
-/// refusal the write phase gives for a link among the parents or at a
-/// landing; or the I/O error of a path that could not be inspected.
+/// order; the typed symlink refusal the write phase gives for a link among the
+/// parents or at a landing; the refusal of a hardlink target no entry writes;
+/// any other refusal the replayed run reaches; or the I/O error of a path that
+/// could not be inspected.
 pub(super) fn check(
     manifest: &ArchiveManifest,
     config: &SecurityConfig,
     dest: &Path,
     check: DestinationCheck,
+    declared: Option<ExistingFiles>,
 ) -> Result<()> {
-    let Some(root) = open_destination(dest)? else {
-        return Ok(());
-    };
-    let landings: Vec<Landing<'_>> = manifest.landings(config).collect();
-    let walk = |redirects: &Redirects| walk(&landings, config, &root, dest, check, redirects);
-    let Err(refusal) = walk(&Redirects::default()) else {
-        return refuse_beyond_listed_landings(manifest, config, &root, dest, check);
-    };
-    match Redirects::admitted(manifest, &landings, config, &root, check) {
-        Some(redirects) if walk(&redirects).is_ok() => Ok(()),
-        _ => Err(refusal),
-    }
+    judge(manifest, config, dest, check, declared)?.verdict
 }
 
-/// Fails with what extraction refuses and the landings of the listing do not
-/// show, for an archive that makes a symlink.
-///
-/// The listing keeps a file under a later symlink, as a skip-existing run does,
-/// so what an overwrite run writes through that link is judged here. It also
-/// folds case as the platform does, so an entry `root` keeps apart from the
-/// link it folds to is judged under its own name. A symlink entry below a
-/// symlink of the archive creates no landing; nothing removes a link during a
-/// run, so such an entry is refused at the latest when the run reaches it,
-/// whatever is refused before.
-fn refuse_beyond_listed_landings(
+/// [`check`], also saying how the verdict was reached.
+pub(super) fn judge(
     manifest: &ArchiveManifest,
     config: &SecurityConfig,
-    root: &PinnedRoot,
     dest: &Path,
     check: DestinationCheck,
-) -> Result<()> {
-    let links: Vec<PathBuf> = manifest
+    declared: Option<ExistingFiles>,
+) -> Result<Judged> {
+    let Some(root) = open_destination(dest)? else {
+        return Ok(Judged {
+            verdict: refuse_hardlink_targets(manifest, config),
+            replayed: None,
+            standing_refused: false,
+        });
+    };
+    let landings: Vec<Landing<'_>> = manifest.landings(config).collect();
+    let standing = walk(&landings, config, &root, dest, check);
+    // A refused parent of a left-out entry is no verdict: an earlier entry may
+    // change what it leads to.
+    let left_out = refuses_left_out(manifest, config, &root);
+    let symlinks = manifest
         .entries()
         .iter()
-        .filter(|entry| matches!(entry.kind, ManifestEntryKind::Symlink { .. }))
-        .filter_map(|entry| entry_name(manifest, entry))
-        .collect();
-    if links.is_empty() {
-        return Ok(());
-    }
-    let spellings = LinkSpellings::new(&links, config, root);
-    let kept = manifest.judgements(config, VolumeIdentity::default());
-    let mut overwritten = (check == DestinationCheck::Replaceable).then(|| {
-        manifest
-            .judgements_under(config, ExistingFiles::Overwrite)
-            .map(|(_, judged)| judged)
-    });
-    let mut written = Vec::new();
-    let mut respelled = false;
-    for (entry, judged) in kept {
-        let name = entry_name(manifest, entry).filter(|name| {
-            let folded = folded_path(PathModel::Host, name);
-            name.ancestors()
-                .zip(folded.ancestors())
-                .any(|(spelled, folded)| spellings.tells_apart(spelled, folded))
+        .any(|entry| matches!(entry.kind, ManifestEntryKind::Symlink { .. }));
+    if standing.is_ok()
+        && !left_out
+        && !symlinks
+        && !hardlink_in_doubt(manifest, &landings, config, declared)
+    {
+        return Ok(Judged {
+            verdict: Ok(()),
+            replayed: None,
+            standing_refused: false,
         });
-        for judged in std::iter::once(judged).chain(overwritten.as_mut().and_then(Iterator::next)) {
-            let landing = match judged {
-                Ok(Disposition::Extract(landing)) => Some(landing),
-                Err(
-                    refusal @ ArchiveError::SecurityViolation {
-                        kind:
-                            Violation::SymlinkParent {
-                                by: OccupiedBy::Archive,
-                                ..
-                            },
-                    },
-                ) if matches!(entry.kind, ManifestEntryKind::Symlink { .. }) => {
-                    if name.is_none() {
-                        return Err(refusal);
-                    }
-                    None
-                }
-                _ => continue,
-            };
-            respelled |= name.is_some();
-            let path = name
-                .clone()
-                .or_else(|| landing.map(|landing| landing.as_path().to_path_buf()));
-            written.extend(path.map(|path| (path, entry)));
+    }
+    // With no policy declared, the run may also be one that keeps what exists.
+    let (policy, other) = match (check, declared) {
+        (DestinationCheck::Vacant, _) => (ExistingFiles::Refuse, None),
+        (DestinationCheck::Replaceable, Some(ExistingFiles::Skip)) => (ExistingFiles::Skip, None),
+        (DestinationCheck::Replaceable, Some(ExistingFiles::Overwrite | ExistingFiles::Refuse)) => {
+            (ExistingFiles::Overwrite, None)
         }
-    }
-    // Otherwise these are the landings already judged.
-    if overwritten.is_none() && !respelled {
-        return Ok(());
-    }
-    walk(
-        &landings_at(written),
-        config,
-        root,
-        dest,
-        check,
-        &Redirects::default(),
-    )
-}
-
-/// The names the archive gives its symlinks, against the destination they are
-/// made in.
-struct LinkSpellings<'a> {
-    exact: HashSet<&'a Path>,
-    folded: HashMap<PathBuf, &'a Path>,
-    walker: DirWalker<'a>,
-    root: &'a PinnedRoot,
-}
-
-impl<'a> LinkSpellings<'a> {
-    fn new(links: &'a [PathBuf], config: &'a SecurityConfig, root: &'a PinnedRoot) -> Self {
-        Self {
-            exact: links.iter().map(PathBuf::as_path).collect(),
-            folded: links
-                .iter()
-                .map(|link| (folded_path(PathModel::Host, link), link.as_path()))
-                .collect(),
-            walker: DirWalker::new(config),
-            root,
+        (DestinationCheck::Replaceable, None) => {
+            (ExistingFiles::Overwrite, Some(ExistingFiles::Skip))
         }
-    }
-
-    /// Whether `spelled`, which folds to `folded`, folds to a link the archive
-    /// names otherwise, and the destination keeps the two names apart.
-    fn tells_apart(&self, spelled: &Path, folded: &Path) -> bool {
-        let Some(link) = self
-            .folded
-            .get(folded)
-            .filter(|_| !self.exact.contains(spelled))
-        else {
-            return false;
-        };
-        let identity = |rel: &Path| {
-            let (parent, leaf) = self.walker.open_parent(self.root, rel).ok()?;
-            parent.identity(leaf).ok().flatten()
-        };
-        match (identity(spelled), identity(link)) {
-            (Some(held), Some(at_link)) => held.check(at_link) == IdentityCheck::Different,
-            (None, None) => !volume_folds_case(self.root.dest().as_path()),
-            _ => true,
-        }
-    }
-}
-
-/// Whether the volume of `dest` is known to ignore case, so that two spellings
-/// are one name there although neither exists yet: the nearest directory of
-/// that volume with a cased name is looked up in the other case.
-#[cfg(unix)]
-fn volume_folds_case(dest: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    let status = |path: &Path| path.symlink_metadata().ok();
-    let Some(volume) = status(dest).map(|held| held.dev()) else {
-        return false;
     };
-    dest.ancestors()
-        .take_while(|dir| {
-            dir.parent()
-                .and_then(status)
-                .is_some_and(|parent| parent.dev() == volume)
-        })
-        .find_map(|dir| {
-            let name = dir.file_name()?.to_str()?;
-            let swapped: String = name
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_lowercase() {
-                        c.to_ascii_uppercase()
-                    } else {
-                        c.to_ascii_lowercase()
-                    }
-                })
-                .collect();
-            if swapped == name {
-                return None;
+    let standing_refused = standing.is_err();
+    // A replay decides nothing about a refusal that cannot be lifted.
+    if let Err(refusal) = &standing
+        && !may_be_admitted(refusal, config, policy, &landings, &root)
+    {
+        return Ok(Judged {
+            verdict: standing,
+            replayed: None,
+            standing_refused,
+        });
+    }
+    let foreseen = replay(manifest, config, &root, policy);
+    let replayed = Some(Forecast::of(&foreseen));
+    let verdict = match standing {
+        Ok(()) => match foreseen {
+            Foreseen::Refuses(refusal) | Foreseen::RefusesLinkBelowLink(refusal) => Err(refusal),
+            Foreseen::Completes | Foreseen::Undecided(_) => {
+                match other.map(|policy| replay(manifest, config, &root, policy)) {
+                    Some(Foreseen::RefusesLinkBelowLink(refusal)) => Err(refusal),
+                    _ => Ok(()),
+                }
             }
-            let held = status(dir)?;
-            Some(
-                status(&dir.with_file_name(swapped))
-                    .is_some_and(|other| (other.dev(), other.ino()) == (held.dev(), held.ino())),
-            )
+        },
+        Err(refusal) => {
+            let admitted = matches!(foreseen, Foreseen::Completes)
+                && other.is_none_or(|policy| {
+                    matches!(replay(manifest, config, &root, policy), Foreseen::Completes)
+                });
+            if admitted { Ok(()) } else { Err(refusal) }
+        }
+    };
+    Ok(Judged {
+        verdict,
+        replayed,
+        standing_refused,
+    })
+}
+
+/// Whether a completing replay may lift the static walk's `refusal`: one for
+/// what the destination holds, on unix with symlinks allowed. A hardlink the
+/// run does not skip, at a name the destination holds, fails it for certain, as
+/// no run removes what is there.
+fn may_be_admitted(
+    refusal: &ArchiveError,
+    config: &SecurityConfig,
+    policy: ExistingFiles,
+    landings: &[Landing<'_>],
+    root: &PinnedRoot,
+) -> bool {
+    let holds_a_hardlink_landing = || {
+        landings.iter().any(|landing| {
+            matches!(Arrival::of(landing.kind()), Arrival::Hardlink)
+                && root.dest().probe(landing.path().as_path()).lstat().is_ok()
         })
-        .unwrap_or(false)
+    };
+    cfg!(unix)
+        && config.allowed.symlinks.is_allowed()
+        && is_about_the_destination(refusal)
+        && (policy == ExistingFiles::Skip || !holds_a_hardlink_landing())
 }
 
-/// Whether the volume of `dest` is known to ignore case, as NTFS does.
-#[cfg(not(unix))]
-const fn volume_folds_case(_dest: &Path) -> bool {
-    cfg!(windows)
+/// Whether the static walk refused for what the destination holds, which an
+/// earlier entry may change; every other refusal stands.
+fn is_about_the_destination(refusal: &ArchiveError) -> bool {
+    match refusal {
+        ArchiveError::DestinationOccupied { .. } | ArchiveError::SymlinkEscape { .. } => true,
+        ArchiveError::SecurityViolation { kind } => matches!(
+            kind,
+            Violation::SymlinkParent {
+                by: OccupiedBy::Existing,
+                ..
+            } | Violation::ReplacesSymlink {
+                by: OccupiedBy::Existing,
+                ..
+            }
+        ),
+        ArchiveError::Io(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+        _ => false,
+    }
 }
 
-/// Judges every landing where `redirects` has it written.
+/// Judges every landing against the destination as it is before the run.
 fn walk(
     landings: &[Landing<'_>],
     config: &SecurityConfig,
     root: &PinnedRoot,
     dest: &Path,
     check: DestinationCheck,
-    redirects: &Redirects,
 ) -> Result<()> {
     let mut visit = Visit {
         walker: DirWalker::new(config),
@@ -702,26 +681,27 @@ fn walk(
     };
     // `landings()` emits an entry's new parents just before the entry, so an
     // implied parent is vetted for the entry that follows it.
-    let mut implied: Vec<(&Landing<'_>, Cow<'_, Path>)> = Vec::new();
+    let mut implied: Vec<(&Landing<'_>, &Path)> = Vec::new();
     for landing in landings {
-        let Some(rel) = redirects.place(landing).filter(|rel| !rel.is_empty()) else {
+        let rel = landing.path().as_path();
+        if rel.is_empty() {
             continue;
-        };
+        }
         if matches!(landing.kind(), LandingKind::ImplicitParent) {
             implied.push((landing, rel));
             continue;
         }
         if matches!(Arrival::of(landing.kind()), Arrival::Symlink(_)) {
-            visit.refuse_link_below_link(&rel)?;
+            visit.refuse_link_below_link(rel)?;
         }
         for (parent, parent_rel) in &implied {
-            visit.landing(parent, parent_rel, &rel)?;
+            visit.landing(parent, parent_rel, rel)?;
         }
         implied.clear();
-        visit.landing(landing, &rel, &rel)?;
+        visit.landing(landing, rel, rel)?;
     }
     for (parent, parent_rel) in implied {
-        visit.landing(parent, &parent_rel, &parent_rel)?;
+        visit.landing(parent, parent_rel, parent_rel)?;
     }
     occupied(dest, visit.conflicts)
 }
@@ -963,6 +943,7 @@ mod tests {
             &config,
             dest.path(),
             DestinationCheck::Replaceable,
+            None,
         )
     }
 

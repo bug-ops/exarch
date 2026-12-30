@@ -470,22 +470,6 @@ pub(crate) fn push_with_parents<'a>(
     });
 }
 
-/// The landings of each entry under the path given with it, parents included.
-/// The first entry at a path stands for it, as the one a run meets the
-/// destination with.
-pub(crate) fn landings_at<'a>(
-    paths: impl IntoIterator<Item = (PathBuf, &'a ArchiveEntry)>,
-) -> Vec<Landing<'a>> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for (path, entry) in paths {
-        if !seen.contains(&path) {
-            push_with_parents(&mut out, &mut seen, LandingPath(path), entry);
-        }
-    }
-    out
-}
-
 /// The paths the run created, in the spelling extraction records them under
 /// when the volume gives no file identities.
 enum RunKeys {
@@ -687,17 +671,7 @@ impl ArchiveManifest {
         config: &SecurityConfig,
         volume: VolumeIdentity,
     ) -> impl Iterator<Item = (&'a ArchiveEntry, Result<Disposition>)> + use<'a> {
-        self.judge_entries(config, volume, None, None).into_iter()
-    }
-
-    /// [`Self::judgements`] against the tree a run under `existing` builds.
-    pub(crate) fn judgements_under<'a>(
-        &'a self,
-        config: &SecurityConfig,
-        existing: ExistingFiles,
-    ) -> impl Iterator<Item = (&'a ArchiveEntry, Result<Disposition>)> + use<'a> {
-        self.judge_entries(config, VolumeIdentity::default(), Some(existing), None)
-            .into_iter()
+        self.judge_entries(config, volume, None).into_iter()
     }
 
     /// Charges `quota`, which holds the listed entries, the bytes an extraction
@@ -716,7 +690,7 @@ impl ArchiveManifest {
         quota: &mut QuotaTracker,
     ) -> Result<()> {
         let mut copies = Vec::new();
-        let judged = self.judge_entries(config, VolumeIdentity::default(), None, Some(&mut copies));
+        let judged = self.judge_entries(config, VolumeIdentity::default(), Some(&mut copies));
         let mut sizes = LandedSizes::default();
         for (entry, judgement) in &judged {
             if let (ManifestEntryKind::File { size }, Ok(Disposition::Extract(landing))) =
@@ -741,12 +715,11 @@ impl ArchiveManifest {
         &'a self,
         config: &SecurityConfig,
         volume: VolumeIdentity,
-        existing: Option<ExistingFiles>,
         mut copies: Option<&mut Vec<(PathBuf, PathBuf)>>,
     ) -> Vec<(&'a ArchiveEntry, Result<Disposition>)> {
         let root = VirtualRoot::new();
         let selection = self.selection();
-        let mut tree = listing_tree(&root, config, selection, existing);
+        let mut tree = listing_tree(&root, config, selection, None);
         let mut state = JudgeRun::new(config, selection, volume);
         // Extraction validates every path at the entry's own position but
         // creates hardlinks after every other entry, so a target that appears
@@ -873,22 +846,21 @@ impl ArchiveManifest {
             {
                 return Some(error);
             }
-            match check_link_target(entry, &unvetted, selection, config, &root, &tree) {
-                Ok(None) => {}
-                Ok(Some(_)) => continue,
-                Err(error) => {
-                    let merged = destination
-                        .as_deref()
-                        .map(|probe| (probe.dest(), Overlay::new(probe.dest(), &tree, existing)));
-                    return target_refusal(
-                        merged.as_ref().map(|(dest, overlay)| (*dest, overlay)),
-                        entry,
-                        &unvetted,
-                        error,
-                        selection,
-                        config,
-                    );
-                }
+            let alone = check_link_target(entry, &unvetted, selection, config, &root, &tree);
+            let merged = destination
+                .as_deref()
+                .map(|probe| (probe.dest(), Overlay::new(probe.dest(), &tree, existing)));
+            match merged_verdict(
+                merged.as_ref().map(|(dest, overlay)| (*dest, overlay)),
+                entry,
+                &unvetted,
+                alone,
+                selection,
+                config,
+            ) {
+                ControlFlow::Break(outcome) => return outcome,
+                ControlFlow::Continue(Some(_)) => continue,
+                ControlFlow::Continue(None) => {}
             }
             if is_unread_symlink(&entry.kind) {
                 return None;
@@ -1245,22 +1217,29 @@ fn archive_link_target<'t>(tree: &'t VirtualTree, rel: &Path) -> Option<Cow<'t, 
     }
 }
 
-/// The refusal of `entry`'s link target once `destination`, the archive tree
-/// laid over the destination, judged it; `error`, the refusal of the archive
-/// alone, when there is no destination. `None` where the target passes, so the
-/// listing's own error stands.
-fn target_refusal(
+/// What the first pass does with a link entry whose target the archive tree
+/// alone judged `alone`, once `destination`, that tree laid over the
+/// destination, judged it too, since extraction sees the two together.
+///
+/// `Break` ends the pass with the refusal of the merged view, with `alone`'s
+/// when there is no destination, or with none where only the archive alone
+/// refuses, so the listing's own error stands.
+fn merged_verdict(
     destination: Option<(&DestDir, &Overlay<'_>)>,
     entry: &ArchiveEntry,
     link: &Unvetted<'_, Resolved>,
-    error: ArchiveError,
+    alone: Result<Option<LinkedTarget>>,
     selection: &EntrySelection,
     config: &SecurityConfig,
-) -> Option<ArchiveError> {
-    let Some((dest, overlay)) = destination else {
-        return Some(error);
-    };
-    check_link_target(entry, link, selection, config, dest, overlay).err()
+) -> ControlFlow<Option<ArchiveError>, Option<LinkedTarget>> {
+    let merged = destination.map_or(Ok(()), |(dest, overlay)| {
+        check_link_target(entry, link, selection, config, dest, overlay).map(drop)
+    });
+    match (merged, alone) {
+        (Err(refusal), _) => ControlFlow::Break(Some(refusal)),
+        (Ok(()), Ok(linked)) => ControlFlow::Continue(linked),
+        (Ok(()), Err(error)) => ControlFlow::Break(destination.is_none().then_some(error)),
+    }
 }
 
 /// The refusal extraction raises for the parents of an entry it leaves out: a

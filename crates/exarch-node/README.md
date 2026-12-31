@@ -401,17 +401,21 @@ Extract an archive asynchronously with security validation.
 | `archivePath` | `string` | Path to the archive file |
 | `outputDir` | `string` | Directory where files will be extracted |
 | `config` | `SecurityConfig` | Optional security configuration |
-| `options` | `ExtractionOptions` | Optional `new ExtractionOptions().withStaging('in_place' \| 'atomic' \| 'atomic_replace')` / `.withExistingFiles('skip' \| 'overwrite' \| 'refuse')` |
+| `options` | `ExtractionOptions` | Optional `new ExtractionOptions().withStaging('in_place' \| 'atomic' \| 'atomic_replace')` / `.withExistingFiles('skip' \| 'overwrite' \| 'refuse')` / `.withPreflight('off' \| 'check')` |
 
 **Returns:** `Promise<ExtractionReport>`
 
 **Entries written before a conflict stay.** A conflict with what the destination
 already holds (an occupant that `existingFiles` lets the entry neither skip nor
-replace, as under `'refuse'`) can be reported only when extraction reaches that
-entry. Entries written before it stay on disk and the rejection carries
+replace, as under `'refuse'`) is by default reported only when extraction reaches
+that entry. Entries written before it stay on disk and the rejection carries
 `writes: 'kept'`. Unlike the `exarch` command line tool, the binding does not
-check the destination before the first write. For all-or-nothing extraction into
-a new or empty directory use `new ExtractionOptions().withStaging('atomic')`.
+check the destination before the first write unless asked:
+`new ExtractionOptions().withPreflight('check')` lists the archive first and
+refuses an in-place run before anything is written, at the cost of a list pass.
+The check is advisory and does not cover a destination that does not exist. For
+all-or-nothing extraction into a new or empty directory use
+`new ExtractionOptions().withStaging('atomic')`.
 `extractArchiveSync` and `extractArchiveWithProgress` behave the same way.
 
 ### `extractArchiveSync(archivePath, outputDir, config?, options?)`

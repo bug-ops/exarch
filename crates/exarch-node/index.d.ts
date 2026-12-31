@@ -843,8 +843,31 @@ export declare class ExtractionOptions {
    * counted in the report and extraction continues. Linux has no mark.
    */
   withMarkPropagation(policy: MarkPropagation): this
+  /**
+   * Sets whether the destination is checked before the first write:
+   * `'off'` (default) or `'check'`.
+   *
+   * `'check'` lists the archive first and refuses, before anything is
+   * written, what the run would be refused for in the existing destination;
+   * the error then carries no partial-extraction counts (`filesExtracted`
+   * and the like). `'refuse'` requires every landing to be vacant; a
+   * `'skip'` run is not refused for an occupied file or link landing. A
+   * destination that does not exist is not simulated, so a refusal can
+   * follow the first write into it, and the check is advisory:
+   * another process, a path the check cannot decide (the check passes it),
+   * a decode error, a full disk or the total-size quota spent by the copies
+   * hardlinks make can still fail the run.
+   *
+   * It costs a list pass. Only `'in_place'` extraction is checked.
+   */
+  withPreflight(preflight: DestinationPreflight): this
   /** Finalizes the configuration (for API consistency). */
   build(): this
+  /**
+   * Whether the destination is checked before the first write. A mode
+   * newer than this binding is reported as core's token.
+   */
+  get preflight(): DestinationPreflight | (string & {})
   /**
    * What happens when a destination path is already occupied. A policy
    * newer than this binding is reported as core's token.
@@ -976,7 +999,10 @@ export declare class SecurityConfig {
    */
   withMaxFileCount(count: number): this
   /**
-   * Sets the maximum path depth.
+   * Sets the maximum path depth: the most names in an entry's path, and in
+   * where an entry lands when its parents run through a symlink. A symlink
+   * or hardlink target may hold at most as many names and at most as many
+   * `..`, counted separately.
    *
    * # Errors
    *
@@ -986,7 +1012,14 @@ export declare class SecurityConfig {
   withMaxPathDepth(depth: number): this
   /** Allows or denies symlinks. */
   withAllowSymlinks(allow: boolean): this
-  /** Allows or denies hardlinks. */
+  /**
+   * Allows or denies hardlinks.
+   *
+   * A hardlink is extracted as a copy of its target. On Unix a target whose
+   * mode denies its owner read can be copied only while the run holds it
+   * open: a run keeps the first 64 such files it writes, whether or not a
+   * hardlink names them, and a hardlink to a later one fails.
+   */
   withAllowHardlinks(allow: boolean): this
   /** Allows or denies absolute paths. */
   withAllowAbsolutePaths(allow: boolean): this
@@ -1275,7 +1308,10 @@ export declare class SecurityConfig {
   get maxCompressionRatio(): number
   /** Maximum file count, or `null` when unbounded. */
   get maxFileCount(): number | null
-  /** Maximum path depth. */
+  /**
+   * Maximum path depth. It bounds an entry's path, where an entry lands
+   * through symlinks, and the names and the `..` of a link target.
+   */
   get maxPathDepth(): number
   /**
    * Whether extracted files get the archive mode exactly instead of minus
@@ -1558,7 +1594,7 @@ export interface CallbackSyncCallArgs {
 export type CheckStatus = 'OK' | 'FAILED' | 'WARNING' | 'SKIPPED'
 
 /** Value of the `setting` property of an `INVALID_CONFIGURATION` error. */
-export type ConfigSetting = 'max_file_size' | 'max_total_size' | 'max_file_count' | 'max_path_depth' | 'max_compression_ratio' | 'max_solid_compression_ratio' | 'max_solid_block_memory' | 'max_tar_metadata_bytes' | 'max_decoder_memory' | 'max_kdf_work' | 'compressed_member_allowance' | 'decompression_budget' | 'allowed_extension' | 'banned_path_component' | 'output_path' | 'source_paths' | 'strip_prefix' | 'creation_format' | 'atomic_extraction' | 'zip_output_writer' | 'max_bytes' | 'parallel_decode_memory' | 'exclude_pattern' | 'zip_consistency' | 'tar_sparse' | 'repeated_paths' | 'path_model' | 'archive_format' | 'decode_reuse' | 'decode_reuse_limit' | 'skip_kind' | 'durability' | 'existing_files' | 'staging' | 'entry_selection' | 'entry_include' | 'entry_exclude' | 'strip_components' | 'stored_targets' | 'mark_propagation'
+export type ConfigSetting = 'max_file_size' | 'max_total_size' | 'max_file_count' | 'max_path_depth' | 'max_compression_ratio' | 'max_solid_compression_ratio' | 'max_solid_block_memory' | 'max_tar_metadata_bytes' | 'max_decoder_memory' | 'max_kdf_work' | 'compressed_member_allowance' | 'decompression_budget' | 'allowed_extension' | 'banned_path_component' | 'output_path' | 'source_paths' | 'strip_prefix' | 'creation_format' | 'atomic_extraction' | 'zip_output_writer' | 'max_bytes' | 'parallel_decode_memory' | 'exclude_pattern' | 'zip_consistency' | 'tar_sparse' | 'repeated_paths' | 'path_model' | 'archive_format' | 'decode_reuse' | 'decode_reuse_limit' | 'skip_kind' | 'durability' | 'existing_files' | 'staging' | 'entry_selection' | 'entry_include' | 'entry_exclude' | 'strip_components' | 'stored_targets' | 'mark_propagation' | 'preflight'
 
 /** Archive format that can be created: `ArchiveType` without `'SevenZ'`. */
 export type CreatableFormat = 'Tar' | 'TarGz' | 'TarBz2' | 'TarXz' | 'TarZst' | 'Zip'
@@ -1865,6 +1901,9 @@ export type CreationWarningKind = 'zip_ratio_over_default_limit' | 'zip_ratio_ch
  * the archive's plaintext until the extraction ends.
  */
 export type DecodeReuseKind = 'off' | 'memory' | 'temp_file'
+
+/** Whether an extraction checks its destination before it writes. */
+export type DestinationPreflight = 'off' | 'check'
 
 /**
  * The step of reaching an extraction destination that failed (the `step`

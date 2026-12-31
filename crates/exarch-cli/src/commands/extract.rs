@@ -162,8 +162,9 @@ fn extract_config(
 }
 
 /// Lists the archive before extraction: for conflict detection and the entry
-/// count that drives the progress bar. Neither needs link targets, and
-/// extraction reads them itself, so the listing leaves 7z targets undecoded.
+/// count that drives the progress bar. Extraction reads link targets itself, so
+/// the listing decodes 7z ones only where [`targets_to_judge`] says the
+/// destination check needs them.
 ///
 /// A run in place also has the listing judge `output_dir`, so a path already
 /// occupied there is reported when extraction would meet it before what failed
@@ -182,10 +183,11 @@ fn list_for_extract(
     mode: WriteMode,
     watcher: &mut dyn ProgressCallback,
 ) -> Result<ListedArchive> {
+    let targets = targets_to_judge(mode, config, output_dir);
     let list =
         |existing_files, password: Option<Arc<Password>>, watcher: &mut dyn ProgressCallback| {
             let options = ListOptions::default()
-                .with_stored_targets(StoredTargets::Skip)
+                .with_stored_targets(targets)
                 .with_existing_files(existing_files);
             let request = ListRequest::new(config)
                 .with_options(options)
@@ -217,6 +219,18 @@ fn list_for_extract(
         };
         convert_error_with_advice(Operation::Extract, err, archive, &advice)
     })
+}
+
+/// Whether the list pass reads the link targets a 7z archive keeps in entry
+/// data: only the check of a destination that already holds something follows
+/// links, and only a run in place that makes them is checked. It costs a second
+/// decode of the blocks that hold them.
+fn targets_to_judge(mode: WriteMode, config: &SecurityConfig, output_dir: &Path) -> StoredTargets {
+    if !mode.stages() && config.allowed.symlinks.is_allowed() && output_dir.exists() {
+        StoredTargets::Read
+    } else {
+        StoredTargets::Skip
+    }
 }
 
 /// Whether `archive` is a TAR stream, the only family whose list pass costs a

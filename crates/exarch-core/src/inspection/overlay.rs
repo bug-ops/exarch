@@ -5,7 +5,6 @@
 //! two together.
 
 use std::cell::Cell;
-#[cfg(any(windows, test))]
 use std::cell::RefCell;
 #[cfg(any(windows, test))]
 use std::collections::HashSet;
@@ -29,6 +28,7 @@ use crate::security::fs_view::Followed;
 use crate::security::fs_view::FsView;
 use crate::security::fs_view::HostFs;
 use crate::security::fs_view::LinkBase;
+use crate::security::fs_view::LinkSteps;
 use crate::security::fs_view::Looked;
 use crate::security::fs_view::MAX_SYMLINK_HOPS;
 use crate::security::fs_view::Node;
@@ -39,6 +39,7 @@ use crate::security::fs_view::Step;
 use crate::security::fs_view::VirtualTree;
 use crate::security::fs_view::WalkStart;
 use crate::security::fs_view::joined;
+use crate::security::fs_view::link_target_steps;
 use crate::security::fs_view::unread_target_error;
 use crate::security::fs_view::walk_links;
 use crate::selection::LandingName;
@@ -80,23 +81,26 @@ impl LookupBudget {
     }
 
     /// The budget of a check of the listing `entries`, which grows with their
-    /// names and link targets. A name or symlink target counts up to the depth
-    /// limit, so that one a run refuses for its depth buys no more lookups.
+    /// names and link targets. A name counts up to the depth limit, and a link
+    /// target up to twice it, its names and `..` together, so that one a run
+    /// refuses for its depth buys no more lookups.
     pub(crate) fn for_listing(entries: &[ArchiveEntry], config: &SecurityConfig) -> Self {
         let depth = config.max_path_depth.get();
-        let capped = |path: &Path| path.components().take(depth).count();
+        let capped = |path: &Path, max: usize| path.components().take(max).count();
+        let target_max = depth.saturating_mul(2);
         Self::new(entries.iter().fold(BASE_LOOKUPS, |limit, entry| {
             let of_target = match &entry.kind {
-                ManifestEntryKind::Symlink { target } => target.path().map_or(0, capped),
-                // A run walks a hardlink target of any depth.
+                ManifestEntryKind::Symlink { target } => {
+                    target.path().map_or(0, |path| capped(path, target_max))
+                }
                 ManifestEntryKind::Hardlink { target } if config.allowed.hardlinks.is_allowed() => {
-                    target.path().map_or(0, |path| path.components().count())
+                    target.path().map_or(0, |path| capped(path, target_max))
                 }
                 ManifestEntryKind::Hardlink { .. }
                 | ManifestEntryKind::File { .. }
                 | ManifestEntryKind::Directory => 0,
             };
-            let components = capped(&entry.path).saturating_add(of_target);
+            let components = capped(&entry.path, depth).saturating_add(of_target);
             let components = u64::try_from(components).unwrap_or(u64::MAX);
             limit
                 .saturating_add(LOOKUPS_PER_ENTRY)
@@ -178,6 +182,7 @@ pub(crate) struct Overlay<'a> {
     archive: &'a VirtualTree,
     existing: Option<ExistingFiles>,
     budget: Option<&'a LookupBudget>,
+    followed: Option<&'a RefCell<Option<Vec<PathBuf>>>>,
 }
 
 impl<'a> Overlay<'a> {
@@ -191,7 +196,15 @@ impl<'a> Overlay<'a> {
             archive,
             existing,
             budget: None,
+            followed: None,
         }
+    }
+
+    /// Adds the path of every symlink a walk follows to `followed`, while it
+    /// holds a list.
+    pub(crate) const fn recording(mut self, followed: &'a RefCell<Option<Vec<PathBuf>>>) -> Self {
+        self.followed = Some(followed);
+        self
     }
 
     /// Charges every lookup to `budget`.
@@ -244,25 +257,31 @@ impl<'a> Overlay<'a> {
                 };
                 Some((held, OccupiedBy::Existing))
             }
-            _ => delivered.map(|node| {
-                let held = match node {
-                    Node::Dir => Held::Dir,
-                    Node::File => Held::File,
-                    Node::Symlink(target) => Held::Symlink(target.clone()),
-                    Node::OpaqueSymlink => Held::UnreadSymlink,
-                };
-                (held, OccupiedBy::Archive)
-            }),
+            _ => delivered.map(of_archive),
         })
+    }
+
+    /// [`held`](Self::held) at a `rel` the caller knows the destination holds
+    /// nothing at, so it is not asked.
+    pub(crate) fn delivered(&self, rel: &Path) -> io::Result<Option<(Held, OccupiedBy)>> {
+        if let Some(budget) = self.budget {
+            budget.charge()?;
+        }
+        Ok(self.archive.node_below_dirs(rel).map(of_archive))
     }
 
     /// Resolves the last name of `rel` through the symlinks of both sides,
     /// with the rules of [`VirtualTree`]'s walk; `None` when it leaves the
     /// destination.
-    fn walk(&self, rel: &Path, absent: &AbsentName<'_>) -> io::Result<Option<Walked>> {
+    fn walk(
+        &self,
+        rel: &Path,
+        absent: &AbsentName<'_>,
+        steps: &LinkSteps,
+    ) -> io::Result<Option<Walked>> {
         let parent = rel.parent().unwrap_or_else(|| Path::new(""));
         let name = rel.file_name().map_or_else(|| Path::new(""), Path::new);
-        self.walk_from(parent, name, absent)
+        self.walk_from(parent, name, absent, steps)
     }
 
     /// [`walk`](Self::walk) of `names` from the resolved directory `from`.
@@ -271,6 +290,7 @@ impl<'a> Overlay<'a> {
         from: &Path,
         names: &Path,
         absent: &AbsentName<'_>,
+        steps: &LinkSteps,
     ) -> io::Result<Option<Walked>> {
         let start = WalkStart {
             at: Stand {
@@ -278,14 +298,24 @@ impl<'a> Overlay<'a> {
                 standing: Standing::Dir,
             },
             hops: 0,
+            steps,
         };
-        let reached = walk_links(self, start, None, steps(names), *absent, |_| {})?;
+        let reached = walk_links(self, start, None, owned_steps(names), *absent, |_| {})?;
         Ok(reached.map(|reached| Walked {
             at: reached.at.at,
             standing: reached.at.standing,
             tail: reached.tail.iter().collect(),
             lost: reached.lost,
         }))
+    }
+
+    /// Walks every name of `rel` from the destination, as the other walkers do
+    /// with a target.
+    #[cfg(all(test, unix))]
+    pub(crate) fn walk_target(&self, rel: &Path, steps: &LinkSteps) -> io::Result<()> {
+        let start = Path::new("");
+        let absent = AbsentName::Track { start };
+        self.walk_from(start, rel, &absent, steps).map(drop)
     }
 
     fn containment(&self, walked: Option<Walked>) -> io::Result<Containment> {
@@ -298,9 +328,22 @@ impl<'a> Overlay<'a> {
         }
     }
 
+    /// [`FsView::canonicalize`] as part of a path that already spent `steps`.
+    pub(crate) fn canonicalize_charging(
+        &self,
+        path: &Path,
+        root: &DestDir,
+        steps: &LinkSteps,
+    ) -> io::Result<Containment> {
+        let Ok(rel) = path.strip_prefix(root.as_path()) else {
+            return HostFs.canonicalize(path, root);
+        };
+        self.containment(self.walk(rel, &AbsentName::Fail, steps)?)
+    }
+
     fn standing_at(&self, path: &Path) -> Option<Standing> {
         let rel = path.strip_prefix(self.dest.as_path()).ok()?;
-        self.walk(rel, &AbsentName::Fail)
+        self.walk(rel, &AbsentName::Fail, &LinkSteps::default())
             .ok()
             .flatten()
             .map(|walked| walked.standing)
@@ -322,8 +365,19 @@ fn require_listed_at(path: &Path) -> io::Result<()> {
     })
 }
 
+/// What the node the archive left holds.
+fn of_archive(node: &Node) -> (Held, OccupiedBy) {
+    let held = match node {
+        Node::Dir => Held::Dir,
+        Node::File => Held::File,
+        Node::Symlink(target) => Held::Symlink(target.clone()),
+        Node::OpaqueSymlink => Held::UnreadSymlink,
+    };
+    (held, OccupiedBy::Archive)
+}
+
 /// The components of `path`, owned, as targets read from the destination are.
-fn steps(path: &Path) -> std::vec::IntoIter<Step<OsString>> {
+fn owned_steps(path: &Path) -> std::vec::IntoIter<Step<OsString>> {
     path.components()
         .map(|component| match Step::from(component) {
             Step::Current => Step::Current,
@@ -376,7 +430,14 @@ impl<'s> NodeSource<'s> for Overlay<'_> {
             Held::Dir => Standing::Dir,
             Held::File => Standing::File,
             Held::UnreadSymlink => Standing::UnreadSymlink,
-            Held::Symlink(target) => return Ok(Looked::Link((target, by))),
+            Held::Symlink(target) => {
+                if let Some(followed) = self.followed
+                    && let Some(followed) = followed.borrow_mut().as_mut()
+                {
+                    followed.push(child);
+                }
+                return Ok(Looked::Link((target, by)));
+            }
         };
         *at = Stand {
             at: child,
@@ -389,9 +450,9 @@ impl<'s> NodeSource<'s> for Overlay<'_> {
         &'s self,
         at: &mut Stand,
         (target, by): (PathBuf, OccupiedBy),
-    ) -> Option<std::vec::IntoIter<Step<OsString>>> {
+    ) -> Option<(std::vec::IntoIter<Step<OsString>>, usize)> {
         if !has_root_or_prefix(&target) {
-            return Some(steps(&target));
+            return Some((owned_steps(&target), link_target_steps(&target)));
         }
         // Only a link of the destination may name it by an absolute path.
         if by != OccupiedBy::Existing {
@@ -399,7 +460,7 @@ impl<'s> NodeSource<'s> for Overlay<'_> {
         }
         let inside = dest_relative(&target, self.dest)?;
         at.at.clear();
-        Some(steps(&inside))
+        Some((owned_steps(&inside), link_target_steps(&inside)))
     }
 }
 
@@ -433,10 +494,7 @@ impl FsView for Overlay<'_> {
     }
 
     fn canonicalize(&self, path: &Path, root: &DestDir) -> io::Result<Containment> {
-        let Ok(rel) = path.strip_prefix(root.as_path()) else {
-            return HostFs.canonicalize(path, root);
-        };
-        self.containment(self.walk(rel, &AbsentName::Fail)?)
+        self.canonicalize_charging(path, root, &LinkSteps::default())
     }
 
     fn follow_link_target(
@@ -444,14 +502,15 @@ impl FsView for Overlay<'_> {
         path: &Path,
         start: &Path,
         root: &DestDir,
+        steps: &LinkSteps,
     ) -> io::Result<Followed> {
         let Ok(rel) = path.strip_prefix(root.as_path()) else {
-            return HostFs.follow_link_target(path, start, root);
+            return HostFs.follow_link_target(path, start, root, steps);
         };
         let start = start
             .strip_prefix(root.as_path())
             .unwrap_or_else(|_| Path::new(""));
-        match self.walk(rel, &AbsentName::Track { start })? {
+        match self.walk(rel, &AbsentName::Track { start }, steps)? {
             Some(walked) if walked.lost || !walked.tail.is_empty() => {
                 let reached = joined(&joined(root.as_path(), &walked.at), &walked.tail);
                 Ok(if walked.lost {
@@ -499,7 +558,8 @@ impl FsView for Overlay<'_> {
                 // From the destination, so the hop limit counts every link on
                 // the way.
                 Held::Symlink(_) | Held::UnreadSymlink => {
-                    match self.walk_from(Path::new(""), &prefix, &AbsentName::Fail) {
+                    let steps = LinkSteps::default();
+                    match self.walk_from(Path::new(""), &prefix, &AbsentName::Fail, &steps) {
                         Ok(Some(walked)) if walked.standing == Standing::Dir => {
                             at = walked.at;
                             continue;
@@ -548,6 +608,7 @@ mod tests {
     use crate::ArchiveError;
     use crate::LinkTarget;
     use crate::security::fs_view::CollisionRecording;
+    use crate::security::fs_view::LandingLimits;
     use crate::security::fs_view::NodeBudget;
     use crate::security::fs_view::VirtualRoot;
     use crate::types::SafePath;
@@ -555,7 +616,7 @@ mod tests {
     fn tree() -> VirtualTree {
         VirtualTree::new(
             &VirtualRoot::new(),
-            PathModel::Host,
+            LandingLimits::unbounded(PathModel::Host),
             NodeBudget::unbounded(),
             CollisionRecording::Discard,
         )
@@ -641,16 +702,19 @@ mod tests {
             target: LinkTarget::Recorded(target.into()),
         };
 
-        let at_limit = lookups(&config, "a/b/c/d", symlink("t/t/t/t"));
-        assert_eq!(
-            lookups(&config, "a/b/c/d/e", symlink("t/t/t/t/t")),
-            at_limit
-        );
-        assert!(lookups(&config, "a/b/c", symlink("t/t/t/t")) < at_limit);
+        let full = "t/t/t/t/../../../..";
+        let over = "t/t/t/t/../../../../..";
+        let at_limit = lookups(&config, "a/b/c/d", symlink(full));
+        assert_eq!(lookups(&config, "a/b/c/d/e", symlink(over)), at_limit);
+        assert!(lookups(&config, "a/b/c", symlink(full)) < at_limit);
         assert!(lookups(&config, "a/b/c/d", symlink("t/t/t")) < at_limit);
 
+        assert_eq!(
+            lookups(&hardlinks, "a", hardlink(over)),
+            lookups(&hardlinks, "a", hardlink(full))
+        );
         assert!(
-            lookups(&hardlinks, "a", hardlink("t/t/t/t/t"))
+            lookups(&hardlinks, "a", hardlink(full))
                 > lookups(&hardlinks, "a", hardlink("t/t/t/t"))
         );
         assert_eq!(

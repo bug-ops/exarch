@@ -11,6 +11,7 @@ use exarch_core::ConfigProblem;
 use exarch_core::ConfigSetting;
 use exarch_core::DecodeReuse;
 use exarch_core::DecodeReuseKind as CoreDecodeReuseKind;
+use exarch_core::DestinationPreflight as CoreDestinationPreflight;
 use exarch_core::EntryPattern;
 use exarch_core::EntrySelection;
 use exarch_core::ExistingFiles as CoreExistingFiles;
@@ -281,6 +282,31 @@ mirror_from_core!(
     [Never, WhenMarked]
 );
 
+/// Whether an extraction checks its destination before it writes.
+// Values must equal `exarch_core::DestinationPreflight::as_str`.
+#[napi(string_enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationPreflight {
+    /// Extract without a check.
+    #[napi(value = "off")]
+    Off,
+    /// Check the destination before the first write.
+    #[napi(value = "check")]
+    Check,
+}
+
+mirror_into_core!(
+    DestinationPreflight => CoreDestinationPreflight,
+    [Off, Check]
+);
+
+mirror_from_core!(
+    DestinationPreflight,
+    CoreDestinationPreflight,
+    "destination preflight",
+    [Off, Check]
+);
+
 /// How extraction stages its output before it is visible at the destination.
 ///
 /// `in_place` (the default) writes directly into the destination. `atomic`
@@ -432,7 +458,10 @@ impl SecurityConfig {
         Ok(self)
     }
 
-    /// Sets the maximum path depth.
+    /// Sets the maximum path depth: the most names in an entry's path, and in
+    /// where an entry lands when its parents run through a symlink. A symlink
+    /// or hardlink target may hold at most as many names and at most as many
+    /// `..`, counted separately.
     ///
     /// # Errors
     ///
@@ -453,6 +482,11 @@ impl SecurityConfig {
     }
 
     /// Allows or denies hardlinks.
+    ///
+    /// A hardlink is extracted as a copy of its target. On Unix a target whose
+    /// mode denies its owner read can be copied only while the run holds it
+    /// open: a run keeps the first 64 such files it writes, whether or not a
+    /// hardlink names them, and a hardlink to a later one fails.
     #[napi(js_name = "withAllowHardlinks")]
     pub fn with_allow_hardlinks(&mut self, allow: bool) -> &Self {
         self.inner.allowed.hardlinks = exarch_core::Admit::from_allowed(allow);
@@ -892,7 +926,8 @@ impl SecurityConfig {
             .map(|count| exact_f64(count.get()))
     }
 
-    /// Maximum path depth.
+    /// Maximum path depth. It bounds an entry's path, where an entry lands
+    /// through symlinks, and the names and the `..` of a link target.
     #[napi(getter)]
     pub fn get_max_path_depth(&self) -> f64 {
         exact_f64(self.inner.max_path_depth.get())
@@ -1714,10 +1749,38 @@ impl ExtractionOptions {
         self
     }
 
+    /// Sets whether the destination is checked before the first write:
+    /// `'off'` (default) or `'check'`.
+    ///
+    /// `'check'` lists the archive first and refuses, before anything is
+    /// written, what the run would be refused for in the existing destination;
+    /// the error then carries no partial-extraction counts (`filesExtracted`
+    /// and the like). `'refuse'` requires every landing to be vacant; a
+    /// `'skip'` run is not refused for an occupied file or link landing. A
+    /// destination that does not exist is not simulated, so a refusal can
+    /// follow the first write into it, and the check is advisory:
+    /// another process, a path the check cannot decide (the check passes it),
+    /// a decode error, a full disk or the total-size quota spent by the copies
+    /// hardlinks make can still fail the run.
+    ///
+    /// It costs a list pass. Only `'in_place'` extraction is checked.
+    #[napi(js_name = "withPreflight")]
+    pub fn with_preflight(&mut self, preflight: DestinationPreflight) -> &Self {
+        self.inner.preflight = preflight.into();
+        self
+    }
+
     /// Finalizes the configuration (for API consistency).
     #[napi]
     pub fn build(&self) -> &Self {
         self
+    }
+
+    /// Whether the destination is checked before the first write. A mode
+    /// newer than this binding is reported as core's token.
+    #[napi(getter, ts_return_type = "DestinationPreflight | (string & {})")]
+    pub fn get_preflight(&self) -> String {
+        self.inner.preflight.as_str().to_owned()
     }
 
     /// What happens when a destination path is already occupied. A policy
@@ -3322,6 +3385,32 @@ mod tests {
         }
         options.with_staging(Staging::AtomicReplace);
         assert_eq!(options.as_core().staging, CoreStaging::AtomicReplace);
+    }
+
+    #[test]
+    fn test_preflight_defaults_to_off_and_round_trips() {
+        let mut options = ExtractionOptions::new();
+        assert_eq!(options.get_preflight(), "off");
+        options.with_preflight(DestinationPreflight::Check);
+        assert_eq!(options.get_preflight(), "check");
+        for core in CoreDestinationPreflight::ALL {
+            let preflight = DestinationPreflight::try_from(*core).unwrap();
+            assert_eq!(CoreDestinationPreflight::from(preflight), *core);
+        }
+    }
+
+    #[test]
+    fn test_index_d_ts_preflight_union_matches_core() {
+        let values: Vec<_> = CoreDestinationPreflight::ALL
+            .iter()
+            .map(|p| format!("'{}'", p.as_str()))
+            .collect();
+        let expected = format!("export type DestinationPreflight = {}", values.join(" | "));
+        let dts = include_str!("../index.d.ts");
+        assert!(
+            dts.lines().any(|l| l == expected),
+            "index.d.ts out of sync with exarch-core, expected line:\n{expected}"
+        );
     }
 
     #[test]

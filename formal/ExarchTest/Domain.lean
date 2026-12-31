@@ -50,11 +50,19 @@ def deepLink (kind prelude : String) (depth : Nat) : String :=
   "{\"name\":\"l\",\"kind\":\"" ++ kind ++ "\",\"target\":\"" ++
   prelude ++ String.intercalate "/" (List.replicate depth "a") ++ "\"}]"
 
--- Only a symlink target has a depth limit, and its `..` components do not count.
+/-- `count` times `..`, ahead of the components of a target. -/
+def climb (count : Nat) : String := String.join (List.replicate count "../")
+
+-- A link target of either kind holds at most `max_path_depth` names and as many `..`, counted
+-- separately.
 #guard unmodeled keep (deepLink "symlink" "" 33) == some true
 #guard unmodeled keep (deepLink "symlink" "" 32) == some false
 #guard unmodeled keep (deepLink "symlink" "../" 32) == some false
-#guard unmodeled keep (deepLink "hardlink" "" 33) == some false
+#guard unmodeled keep (deepLink "hardlink" "" 33) == some true
+#guard unmodeled keep (deepLink "hardlink" "" 32) == some false
+#guard unmodeled keep (deepLink "symlink" (climb 32) 32) == some false
+#guard unmodeled keep (deepLink "symlink" (climb 33) 1) == some true
+#guard unmodeled keep (deepLink "hardlink" (climb 33) 1) == some true
 
 -- Inside the domain: a plain file, a `..` name, and a landing that a strip empties.
 #guard unmodeled keep "[{\"name\":\"a\",\"kind\":\"file\",\"content\":\"x\"}]" == some false

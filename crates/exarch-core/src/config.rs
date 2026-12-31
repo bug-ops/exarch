@@ -909,6 +909,11 @@ pub struct SecurityConfig {
     pub max_file_count: Limit<NonZeroUsize>,
 
     /// Maximum path depth allowed.
+    ///
+    /// Holds an entry's own path to this many names, and also where an entry
+    /// lands when its parents run through a symlink. A symlink or hardlink
+    /// target may hold at most this many names and at most this many `..`,
+    /// counted separately. Where a symlink points is not limited.
     pub max_path_depth: NonZeroUsize,
 
     /// Feature flags controlling what archive features are allowed.
@@ -1305,7 +1310,9 @@ impl SecurityConfig {
         self
     }
 
-    /// Sets the maximum path depth allowed.
+    /// Sets the maximum path depth allowed, for entry paths, landings reached
+    /// through a symlink and link targets; see
+    /// [`max_path_depth`](Self::max_path_depth).
     ///
     /// A [`StripComponents`](crate::StripComponents) already in
     /// [`selection`](Self::selection) was checked against the depth in force
@@ -1364,6 +1371,11 @@ impl SecurityConfig {
     }
 
     /// Enables or disables hardlinks in extracted archives.
+    ///
+    /// A hardlink is extracted as a copy of its target. On Unix a target whose
+    /// mode denies its owner read can be copied only while the run holds it
+    /// open: a run keeps the first 64 such files it writes, whether or not a
+    /// hardlink names them, and a hardlink to a later one fails.
     ///
     /// # Examples
     ///
@@ -1940,6 +1952,36 @@ impl SecurityConfig {
     }
 }
 
+closed_enum! {
+    /// Whether an extraction checks its destination before it writes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use exarch_core::DestinationPreflight;
+    ///
+    /// assert_eq!(DestinationPreflight::default(), DestinationPreflight::Off);
+    /// assert_eq!(DestinationPreflight::Check.as_str(), "check");
+    /// ```
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum DestinationPreflight {
+        /// Extract without a check.
+        #[default]
+        Off => "off",
+        /// Check the destination before the first write.
+        Check => "check",
+    }
+}
+
+impl DestinationPreflight {
+    /// Whether a run under `staging` is checked. A staged run leaves the
+    /// destination alone until it has succeeded, so it needs no check.
+    pub(crate) const fn applies_to(self, staging: Staging) -> bool {
+        matches!((self, staging), (Self::Check, Staging::InPlace))
+    }
+}
+
 /// Options controlling extraction behavior (non-security).
 ///
 /// Separate from `SecurityConfig` to keep security settings focused.
@@ -1971,6 +2013,39 @@ pub struct ExtractionOptions {
     ///
     /// Defaults to [`MarkPropagation::Never`]. See [`MarkPropagation`].
     pub mark_propagation: MarkPropagation,
+
+    /// Whether the destination is checked before the first write.
+    ///
+    /// Defaults to [`DestinationPreflight::Off`].
+    ///
+    /// Under [`DestinationPreflight::Check`] the archive is listed first and
+    /// the listing is held against the destination, as
+    /// [`ListedArchive::check_destination`](crate::ListedArchive::check_destination)
+    /// does, under [`existing_files`](Self::existing_files):
+    /// [`ExistingFiles::Refuse`] requires every landing to be vacant, and the
+    /// other policies refuse only what their run would refuse. A refusal the
+    /// check foresees is the plain typed error, never
+    /// [`ArchiveError::PartialExtraction`],
+    /// and nothing in the destination has changed. A run that passes the check
+    /// gives the result it gives without it.
+    ///
+    /// Only an existing destination is covered. An absent one is not
+    /// simulated, so a refusal can follow the first write into the directory
+    /// the run creates. The check is advisory: another process, a lookup
+    /// limit, a path the check cannot decide (the check passes it), a decode
+    /// error, a full disk or the
+    /// [`max_total_size`](crate::SecurityConfig::max_total_size) quota spent by
+    /// the copies hardlinks make can still fail the run after it wrote.
+    ///
+    /// The check costs a list pass. A TAR too large for the listing to keep is
+    /// decoded twice, and the 7z blocks that hold link targets are decoded
+    /// once more when the destination exists and symlinks are allowed.
+    ///
+    /// Ignored, without a list pass, by [`Staging::Atomic`],
+    /// [`Staging::AtomicReplace`],
+    /// [`ExtractRequest::extract_reserved`](crate::ExtractRequest::extract_reserved)
+    /// and extraction into a sink.
+    pub preflight: DestinationPreflight,
 }
 
 impl Default for ExtractionOptions {
@@ -1980,6 +2055,7 @@ impl Default for ExtractionOptions {
             existing_files: ExistingFiles::Skip,
             decode_reuse: DecodeReuse::default(),
             mark_propagation: MarkPropagation::Never,
+            preflight: DestinationPreflight::Off,
         }
     }
 }
@@ -2037,6 +2113,24 @@ impl ExtractionOptions {
     #[inline]
     pub const fn with_mark_propagation(mut self, mark_propagation: MarkPropagation) -> Self {
         self.mark_propagation = mark_propagation;
+        self
+    }
+
+    /// Chooses whether the destination is checked before the first write.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use exarch_core::DestinationPreflight;
+    /// use exarch_core::ExtractionOptions;
+    ///
+    /// let opts = ExtractionOptions::default().with_preflight(DestinationPreflight::Check);
+    /// assert_eq!(opts.preflight, DestinationPreflight::Check);
+    /// ```
+    #[must_use]
+    #[inline]
+    pub const fn with_preflight(mut self, preflight: DestinationPreflight) -> Self {
+        self.preflight = preflight;
         self
     }
 

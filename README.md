@@ -23,7 +23,7 @@ Memory-safe archive extraction and creation library with Python and Node.js bind
 - **Security-first design** — Default-deny security model with protection against path traversal, symlink attacks, zip bombs, and more
 - **Type-driven safety** — Rust's type system ensures validated paths can only be constructed through security checks
 - **Extension allowlists** — Optional `allowed_extensions` filter restricts extraction to a specific set of file extensions across TAR, ZIP, and 7z handlers
-- **Fluent configuration** — 15 `with_*` builder methods on `SecurityConfig` and 3 on `ExtractionOptions` for ergonomic setup
+- **Fluent configuration** — 15 `with_*` builder methods on `SecurityConfig` and 5 on `ExtractionOptions` for ergonomic setup
 - **In-memory processing** — `ArchiveReader`, `SinkExtractRequest` with `MemorySink`, and `CreateRequest::write` validate and build archives without a filesystem path, with in-memory functions in Python and Node.js
 - **Multi-language support** — Native bindings for Python (PyO3) and Node.js (napi-rs)
 - **Minimal unsafe code** — `unsafe` is denied by lint workspace-wide and confined to documented FFI sites (the destination access check on Unix, NT calls and token, SID and DACL calls on Windows in `exarch-core`; one `sigaction` query in `exarch-cli` on Unix)
@@ -168,6 +168,8 @@ exarch provides defense-in-depth protection against common archive vulnerabiliti
 
 > [!NOTE]
 > `verify`, `list` and `extract` judge links the same way, in the same order, so `verify` and `list` predict what `extract` does. They have no existing-files policy and do not look into the destination, so a run that overwrites, or one into a non-empty destination, can differ. A hardlink target must be a file the extraction itself wrote: a file that already exists in the destination, a directory, a link written later in the archive, or the destination root is refused, as is a target whose carrier was skipped by `ExistingFiles::Skip` or left out by the extension allowlist. A link target that climbs above the destination is an escape; one whose `..` leaves a file or a missing name cannot be resolved and is a `LINK_TARGET` security violation. When leading components are stripped, a hardlink to a place where several entries land is refused as ambiguous. TAR entries with malformed PAX records or an oversized GNU sparse map, and ZIP entries with an unsupported Unicode Path extra field, are refused.
+
+The `exarch` command line tool checks an existing destination before it extracts into it. The Rust, Python and Node.js libraries do not by default; ask with `ExtractionOptions` (`with_preflight`, `withPreflight`) to have a refusal reported before the first write. A destination that does not exist is not covered.
 
 ### CLI: Strict Verification
 

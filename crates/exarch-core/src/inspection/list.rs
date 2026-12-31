@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::io;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
@@ -15,6 +16,7 @@ use crate::ArchiveError;
 use crate::EntryEncryption;
 use crate::EntryTotal;
 use crate::ExistingFiles;
+use crate::Limit;
 use crate::ListOptions;
 use crate::Malformation;
 use crate::NoopProgress;
@@ -24,6 +26,8 @@ use crate::SecurityConfig;
 use crate::StoredTargets;
 use crate::Violation;
 use crate::VolumeIdentity;
+use crate::copy::CancelClock;
+use crate::creation::progress::check_cancelled;
 use crate::encryption::Credentials;
 #[cfg(test)]
 use crate::error::QuotaResource;
@@ -97,9 +101,9 @@ use crate::inspection::manifest::LongNameRefusal;
 use crate::inspection::manifest::ManifestEntryKind;
 use crate::inspection::manifest::ManifestEntryType;
 use crate::inspection::report::UnverifiedReason;
-use crate::listed::destination::DestinationProbe;
 use crate::listed::destination::InPlace;
 use crate::listed::destination::open_destination;
+use crate::listed::destination::replay_listed_prefix;
 use crate::reader::SeekableFormat;
 use crate::security::Compressed;
 use crate::security::EntrySize;
@@ -222,6 +226,19 @@ impl Progress<'_> {
         self.total = EntryTotal::Known(total);
     }
 
+    /// Polls the callback for a cancellation, for work that announces no
+    /// entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArchiveError::Cancelled`] when the callback asks to stop.
+    pub(crate) fn check_cancelled(&mut self) -> Result<()> {
+        match &mut self.reporter {
+            Reporter::Noop(_) => Ok(()),
+            Reporter::Callback(callback) => check_cancelled(&mut **callback),
+        }
+    }
+
     /// Announces the entry at `path`; the guard closes it when completed or
     /// dropped, including on an early `?` return.
     ///
@@ -237,6 +254,36 @@ impl Progress<'_> {
             Reporter::Callback(callback) => &mut **callback,
         };
         EntryCompleteGuard::try_start(callback, path, position)
+    }
+}
+
+/// Compressed bytes read between two cancellation polls of a link decode,
+/// small because they can expand to many times as much.
+const LINK_DECODE_POLL_INTERVAL: u64 = 64 * 1024;
+
+/// A source whose reads fail once the run is cancelled, so a decode that
+/// announces no entry stops too.
+struct UntilCancelled<'r, 'p, R> {
+    source: &'r mut R,
+    progress: &'r mut Progress<'p>,
+    read: u64,
+    clock: CancelClock,
+}
+
+impl<R: Read> Read for UntilCancelled<'_, '_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.source.read(buf)?;
+        self.read = self.read.saturating_add(count as u64);
+        if self.clock.due(self.read) && self.progress.check_cancelled().is_err() {
+            return Err(io::Error::other("cancelled"));
+        }
+        Ok(count)
+    }
+}
+
+impl<R: Seek> Seek for UntilCancelled<'_, '_, R> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.source.seek(position)
     }
 }
 
@@ -284,6 +331,17 @@ impl<'a> PassPurpose<'a> {
 
     const fn is_extraction(self) -> bool {
         matches!(self, Self::Extraction { .. })
+    }
+
+    /// Whether the run was declared to keep what exists.
+    const fn keeps_what_exists(self) -> bool {
+        matches!(
+            self,
+            Self::Extraction {
+                existing_files: Some(ExistingFiles::Skip),
+                ..
+            }
+        )
     }
 }
 
@@ -413,12 +471,16 @@ fn finish_listing(
     mode: ListMode,
 ) -> Result<()> {
     if mode == ListMode::Strict {
-        manifest.selection().require_includes_matched(
-            manifest.entries().iter().map(|entry| entry.path.as_path()),
-        )?;
+        require_matched_includes(manifest)?;
         refuse_looked_up_long_components(manifest, config)?;
     }
     Ok(())
+}
+
+fn require_matched_includes(manifest: &ArchiveManifest) -> Result<()> {
+    manifest
+        .selection()
+        .require_includes_matched(manifest.entries().iter().map(|entry| entry.path.as_path()))
 }
 
 /// What the scan of a listing fills.
@@ -510,10 +572,12 @@ fn first_refusal(
         Ok(root) => root.flatten(),
         Err(refusal) => return Some(refusal),
     };
-    let mut probe = in_place
-        .zip(root.as_ref())
-        .map(|(run, root)| DestinationProbe::new(root, config, run.existing_files));
-    manifest.first_pass_refusal(config, existing_files, probe.as_mut(), unlisted)
+    match in_place.zip(root.as_ref()) {
+        Some((run, root)) => {
+            replay_listed_prefix(manifest, config, root, run.existing_files, unlisted)
+        }
+        None => manifest.first_pass_refusal(config, existing_files, unlisted),
+    }
 }
 
 /// Charges the bytes the hardlinks of a whole listing copy, so a listing
@@ -1281,6 +1345,12 @@ fn scan_zip_entries<R: Read + Seek>(
 
         let target = if sealed {
             LinkTarget::Missing
+        } else if entry_type == ManifestEntryType::Symlink
+            && purpose.is_extraction()
+            && is_left_out(config, &path)
+        {
+            // As in `links_to_walk`, no run reads it.
+            LinkTarget::Unread
         } else if entry_type == ManifestEntryType::Symlink {
             let mut sym_entry = open_entry(archive, i, &credentials).map_err(|e| {
                 encryption_refusal(&e, &credentials).unwrap_or_else(|| {
@@ -1364,11 +1434,12 @@ pub(crate) fn list_sevenz_parsed<R: Read + Seek>(
 ) -> Result<ArchiveManifest> {
     let source_len = source.seek(SeekFrom::End(0))?;
     let mut refused_link = None;
+    let charged = quotas_of_the_run(header, source_len, config, listing.purpose);
     let listed = scan_sevenz(
         header,
         &mut source,
         source_len,
-        config,
+        &charged,
         listing,
         &mut refused_link,
     );
@@ -1385,6 +1456,36 @@ pub(crate) fn list_sevenz_parsed<R: Read + Seek>(
         }
         listed => listed,
     }
+}
+
+/// The configuration the listing before a run that keeps what exists charges
+/// its quotas under: `config`, its size limits lifted where the table
+/// pre-pass over the destination admits an archive that exceeds them. The
+/// pre-pass charges no bytes for a file the run leaves alone, and the run
+/// judges the rest itself.
+fn quotas_of_the_run<'a>(
+    header: &SevenZHeader,
+    source_len: u64,
+    config: &'a SecurityConfig,
+    purpose: PassPurpose<'_>,
+) -> Cow<'a, SecurityConfig> {
+    let Some(in_place) = purpose.in_place().filter(|_| purpose.keeps_what_exists()) else {
+        return Cow::Borrowed(config);
+    };
+    let mut total = 0_u64;
+    let within = header.files().iter().all(|file| {
+        total = total.saturating_add(file.size);
+        config.max_file_size.admits(file.size) && config.max_total_size.admits(total)
+    });
+    if within || first_sevenz_refusal(header, source_len, config, None, Some(in_place)).is_some() {
+        return Cow::Borrowed(config);
+    }
+    Cow::Owned(
+        config
+            .clone()
+            .with_max_file_size(Limit::Unbounded)
+            .with_max_total_size(Limit::Unbounded),
+    )
 }
 
 /// The listing behind [`list_sevenz_parsed`]: the file table, then the link
@@ -1408,10 +1509,29 @@ fn scan_sevenz<R: Read + Seek>(
     let ListPass {
         mode: pass_mode,
         progress,
+        purpose,
         ..
     } = listing;
+    let precedes_extraction = purpose.is_extraction();
     let targets = SevenZTargets::of(pass_mode, config.allowed.symlinks.is_allowed());
-    let mut record = |manifest: &mut ArchiveManifest, index, outcome| {
+    let mut record = |manifest: &mut ArchiveManifest, index, outcome: LinkOutcome| {
+        let outcome = match outcome {
+            // A target that cannot be decoded stays unread for a run, which
+            // decodes it itself and names the cause, a missing password among
+            // them.
+            Err(_) if precedes_extraction => return Ok(()),
+            // A run judges a decoded target itself, after the entries before
+            // it, so it is kept unjudged. An empty or oversized one comes from
+            // the file table alone.
+            Ok(StoredLinkTarget::Read(target)) if precedes_extraction && !target.is_empty() => {
+                if let Some(&position) = links.get(index) {
+                    let target = LinkTarget::classify(target, LinkKind::Symlink);
+                    manifest.set_link_target(position, target);
+                }
+                return Ok(());
+            }
+            outcome => outcome,
+        };
         record_link_target(manifest, &links, config, list_mode, index, outcome)
             .inspect_err(|_| *refused_link = Some(index))
     };
@@ -1429,14 +1549,28 @@ fn scan_sevenz<R: Read + Seek>(
             }
         }
         SevenZTargets::Free => settle_header_targets(&mut manifest)?,
-        SevenZTargets::Walk => walk_sevenz_links(
-            header,
-            source,
-            &compression,
-            config,
-            &links,
-            &mut |index, outcome| record(&mut manifest, index, outcome),
-        )?,
+        SevenZTargets::Walk => {
+            let walk_left_out = !precedes_extraction;
+            let wanted = links_to_walk(&manifest, &links, config, walk_left_out)?;
+            progress.check_cancelled()?;
+            let mut until_cancelled = UntilCancelled {
+                source,
+                progress: &mut *progress,
+                read: 0,
+                clock: CancelClock::new(LINK_DECODE_POLL_INTERVAL),
+            };
+            let walked = walk_sevenz_links(
+                header,
+                &mut until_cancelled,
+                &compression,
+                config,
+                &wanted,
+                &mut |index, outcome| record(&mut manifest, index, outcome),
+            );
+            // A cancelled decode reads as a corrupt block, so ask again.
+            progress.check_cancelled()?;
+            walked?;
+        }
         SevenZTargets::Capture(pass) => {
             settle_header_targets(&mut manifest)?;
             let capture = LinkCapture {
@@ -1446,7 +1580,12 @@ fn scan_sevenz<R: Read + Seek>(
             verify_sevenz_blocks(header, source, pass, progress, &slots, Some(capture))?;
         }
     }
-    finish_listing(&manifest, config, list_mode)?;
+    if precedes_extraction {
+        // A run judges the decoded targets itself, long names in them too.
+        require_matched_includes(&manifest)?;
+    } else {
+        finish_listing(&manifest, config, list_mode)?;
+    }
     Ok(manifest)
 }
 
@@ -1481,6 +1620,30 @@ impl<'p, 'c> SevenZTargets<'p, 'c> {
             },
         }
     }
+}
+
+/// The listed links whose targets a walk reads.
+///
+/// A listing before an extraction passes `walk_left_out` as `false`: no run
+/// reads the target of an entry the selection leaves out, so reading one there
+/// could only refuse what the run completes.
+fn links_to_walk(
+    manifest: &ArchiveManifest,
+    links: &LinkTable<EntryPosition>,
+    config: &SecurityConfig,
+    walk_left_out: bool,
+) -> Result<LinkTable<()>> {
+    let mut wanted = LinkTable::default();
+    for index in links.indices() {
+        let left_out = links
+            .get(index)
+            .and_then(|&position| manifest.entry_at(position))
+            .is_some_and(|entry| is_left_out(config, &entry.path));
+        if walk_left_out || !left_out {
+            wanted.push(index, ())?;
+        }
+    }
+    Ok(wanted)
 }
 
 /// Sets the manifest target of the listed link at archive file `index` from

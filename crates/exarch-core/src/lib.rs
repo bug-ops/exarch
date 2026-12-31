@@ -86,6 +86,7 @@ pub use config::AllowedFeatures;
 pub use config::DecodeReuse;
 pub use config::DecodeReuseKind;
 pub use config::DecompressionBudget;
+pub use config::DestinationPreflight;
 pub use config::ExistingFiles;
 pub use config::ExtractionOptions;
 pub use config::IntegrityCheck;

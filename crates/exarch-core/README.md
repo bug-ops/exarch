@@ -56,7 +56,7 @@ let config = SecurityConfig::default()
     ])?); // optional allowlist; an empty list is refused, `ExtensionFilter::Any` is the default
 ```
 
-Available builders on `SecurityConfig`: `with_max_file_size`, `with_max_total_size`, `with_max_compression_ratio`, `with_max_file_count`, `with_max_path_depth`, `with_allowed`, `with_allow_symlinks`, `with_allow_hardlinks`, `with_allow_absolute_paths`, `with_allow_world_writable`, `with_preserve_permissions`, `with_allowed_extensions`, `with_banned_path_components`, `with_allow_solid_archives`, `with_solid_archives`, `with_solid_limits`, `with_max_tar_metadata_bytes`, `with_max_decoder_memory`, `with_compressed_member_allowance`, `with_allow_windows_reserved_names`, `with_zip_consistency`, `with_tar_sparse`, `with_parallel_decode`, `with_repeated_paths`. On `ExtractionOptions`: `with_staging` (`Staging::{InPlace, Atomic, AtomicReplace}`), `with_existing_files` (`ExistingFiles::{Skip, Overwrite, Refuse}`), `with_decode_reuse`.
+Available builders on `SecurityConfig`: `with_max_file_size`, `with_max_total_size`, `with_max_compression_ratio`, `with_max_file_count`, `with_max_path_depth`, `with_allowed`, `with_allow_symlinks`, `with_allow_hardlinks`, `with_allow_absolute_paths`, `with_allow_world_writable`, `with_preserve_permissions`, `with_allowed_extensions`, `with_banned_path_components`, `with_allow_solid_archives`, `with_solid_archives`, `with_solid_limits`, `with_max_tar_metadata_bytes`, `with_max_decoder_memory`, `with_compressed_member_allowance`, `with_allow_windows_reserved_names`, `with_zip_consistency`, `with_tar_sparse`, `with_parallel_decode`, `with_repeated_paths`. On `ExtractionOptions`: `with_staging` (`Staging::{InPlace, Atomic, AtomicReplace}`), `with_existing_files` (`ExistingFiles::{Skip, Overwrite, Refuse}`), `with_preflight` (`DestinationPreflight::{Off, Check}`), `with_mark_propagation`, `with_decode_reuse`.
 
 ### Request Values
 
@@ -125,6 +125,8 @@ Failures are `Violation::Encrypted` under `SECURITY_VIOLATION` / `ENCRYPTED` wit
 By default an archive that names one path twice keeps the first copy and lets the existing-files policy decide every repeat. `with_repeated_paths(RepeatedPaths::Refuse)` rejects such an archive instead, as `Violation::RepeatedPath`.
 
 An entry that would replace something already in the destination is refused with a typed error in every format and on every host: `ArchiveError::DestinationOccupied` (a file over a directory, a directory over a file, an entry below a file, or any landing under `ExistingFiles::Refuse`) or an `EXISTING_SYMLINK` security violation (a file or link over an existing symlink under `ExistingFiles::Overwrite`). `ArchiveError::occupancy()` returns the typed details: the occupant kind of every conflicting path and, for a symlink, who made it. An archive path that is not a regular file (a FIFO, a pipe, a device) is refused up front as `ArchiveError::SourceNotAccessible`.
+
+Extraction does not check the destination before it writes unless asked: entries written before a conflict stay. `with_preflight(DestinationPreflight::Check)` on `ExtractionOptions` or `ListedExtractOptions` lists the archive first and refuses an in-place run before the first write, at the cost of a list pass. A destination that does not exist is not covered, and the check is advisory. The `exarch` command line tool checks by default.
 
 ## Archive Creation
 

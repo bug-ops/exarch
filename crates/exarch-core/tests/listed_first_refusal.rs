@@ -1269,17 +1269,14 @@ fn a_written_entry_below_a_destination_link_is_still_refused_at_the_link() {
         Entry::File("s/x.txt", 1),
         Entry::File("big.txt", 200),
     ];
-    let dir = TempDir::new().unwrap();
-    let archive = dir.path().join("a.tar");
-    std::fs::write(&archive, tar_archive(&entries)).unwrap();
-    dangling_link_to_c(dir.path());
-
-    let listed = ListRequest::new(&small_files())
-        .for_extraction_into(&archive, dir.path(), DecodeReuse::default())
-        .map(drop)
-        .unwrap_err();
-
-    assert!(listed.to_string().contains("symlink at s"), "{listed}");
+    assert_alike_into_under(
+        &small_files(),
+        "a.tar",
+        &tar_archive(&entries),
+        ExistingFiles::Skip,
+        dangling_link_to_c,
+        "path component is a symlink: s",
+    );
 }
 
 /// A directory entry at an archive link reached through another archive link

@@ -265,15 +265,19 @@ Extract an archive to the specified directory with security validation.
 | `archive_path` | `str \| Path` | Path to the archive file |
 | `output_dir` | `str \| Path` | Directory where files will be extracted |
 | `config` | `SecurityConfig` | Optional security configuration |
-| `options` | `ExtractionOptions` | Optional `ExtractionOptions().with_staging("atomic")` / `.with_existing_files("skip" \| "overwrite" \| "refuse")` |
+| `options` | `ExtractionOptions` | Optional `ExtractionOptions().with_staging("atomic")` / `.with_existing_files("skip" \| "overwrite" \| "refuse")` / `.with_preflight("off" \| "check")` |
 
 **Entries written before a conflict stay.** A conflict with what the destination
 already holds (an occupant that `existing_files` lets the entry neither skip nor
-replace, as under `"refuse"`) can be reported only when extraction reaches that
-entry. Entries written before it stay on disk and the error carries
+replace, as under `"refuse"`) is by default reported only when extraction reaches
+that entry. Entries written before it stay on disk and the error carries
 `writes = "kept"`. Unlike the `exarch` command line tool, the binding does not
-check the destination before the first write. For all-or-nothing extraction into
-a new or empty directory use `ExtractionOptions().with_staging("atomic")`.
+check the destination before the first write unless asked:
+`ExtractionOptions().with_preflight("check")` lists the archive first and
+refuses an in-place run before anything is written, at the cost of a list pass.
+The check is advisory and does not cover a destination that does not exist. For
+all-or-nothing extraction into a new or empty directory use
+`ExtractionOptions().with_staging("atomic")`.
 `extract_archive_with_progress` behaves the same way.
 
 **Returns:** `ExtractionReport`

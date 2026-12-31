@@ -18,6 +18,7 @@ use crate::SecurityConfig;
 use crate::SinkOptions;
 use crate::formats::common;
 use crate::security::fs_view::CollisionRecording;
+use crate::security::fs_view::LandingLimits;
 use crate::security::fs_view::NodeBudget;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
@@ -115,7 +116,7 @@ fn with_virtual_pre_pass(
     let root = VirtualRoot::new();
     let tree = VirtualTree::new(
         &root,
-        model,
+        LandingLimits::of(model, config),
         NodeBudget::from_config(config),
         CollisionRecording::Discard,
     );

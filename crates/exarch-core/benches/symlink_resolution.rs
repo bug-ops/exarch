@@ -2,7 +2,7 @@
 //!
 //! Two shapes of extraction that spend their time resolving link targets:
 //!
-//! - `deep_chain`: 30 chained links, each reaching a directory 31 components
+//! - `link_chain`: 30 chained links, each reaching a directory 8 components
 //!   deep through a `..`-prefixed target, with 2000 files written below the
 //!   last link; every file walks the whole chain.
 //! - `link_heavy`: 10000 link entries at depth 20, each validated against its
@@ -21,7 +21,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 const CHAIN_LINKS: usize = 30;
-const CHAIN_COMPONENTS: usize = 31;
+const CHAIN_COMPONENTS: usize = 8;
 const CHAIN_FILES: usize = 2000;
 const HEAVY_LINKS: usize = 10_000;
 const HEAVY_DEPTH: usize = 20;
@@ -55,7 +55,7 @@ fn link(builder: &mut tar::Builder<Vec<u8>>, at: &Path, target: &Path) {
         .unwrap();
 }
 
-fn deep_chain_archive() -> Vec<u8> {
+fn link_chain_archive() -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
     for index in 1..=CHAIN_LINKS {
         let dir = nested(&format!("s{index}"), CHAIN_COMPONENTS);
@@ -140,7 +140,7 @@ fn bench_shape(criterion: &mut Criterion, name: &str, bytes: &[u8]) {
 }
 
 fn benches(criterion: &mut Criterion) {
-    bench_shape(criterion, "deep_chain", &deep_chain_archive());
+    bench_shape(criterion, "link_chain", &link_chain_archive());
     bench_shape(criterion, "link_heavy", &link_heavy_archive());
 }
 

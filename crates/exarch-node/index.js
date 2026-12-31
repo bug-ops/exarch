@@ -117,6 +117,7 @@ module.exports.ExistingFiles = addon.ExistingFiles;
 module.exports.StoredTargets = addon.StoredTargets;
 module.exports.DecodeReuseKind = addon.DecodeReuseKind;
 module.exports.MarkPropagation = addon.MarkPropagation;
+module.exports.DestinationPreflight = addon.DestinationPreflight;
 module.exports.ZipConsistencyPolicy = addon.ZipConsistencyPolicy;
 module.exports.TarSparsePolicy = addon.TarSparsePolicy;
 module.exports.TarRefusal = addon.TarRefusal;

@@ -2,6 +2,7 @@
 
 pub(crate) mod bounded_read;
 pub(crate) mod chunk_search;
+pub(crate) mod collision_marks;
 pub(crate) mod common;
 pub(crate) mod compression;
 pub(crate) mod detect;
@@ -9,7 +10,12 @@ pub(crate) mod dir_walker;
 pub(crate) mod file_identity;
 pub(crate) mod handle_resolution;
 pub(crate) mod io_marker;
+#[cfg(unix)]
+pub(crate) mod kept_targets;
 pub(crate) mod le;
+#[cfg(all(test, unix))]
+#[expect(clippy::unwrap_used, reason = "tests assert by panicking")]
+mod link_steps_tests;
 pub(crate) mod occupant;
 pub(crate) mod output_root;
 pub(crate) mod pinned_dir;

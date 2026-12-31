@@ -308,6 +308,19 @@ impl<R: Read + Seek> SevenZArchive<R> {
         })
     }
 
+    /// The refusal extraction into `in_place` raises from the file table alone,
+    /// before it writes or reads a link target.
+    pub(crate) fn table_refusal(
+        &self,
+        config: &SecurityConfig,
+        in_place: InPlace<'_>,
+    ) -> Option<ArchiveError> {
+        with_destination_pre_pass(in_place, config, &mut |pre| {
+            run_pre_pass(&self.header, &self.entries, config, pre, None)
+        })
+        .err()
+    }
+
     /// Extracts into `target`.
     ///
     /// Everything that can be refused from the file table alone (ratios,

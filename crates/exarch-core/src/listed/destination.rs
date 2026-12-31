@@ -16,26 +16,20 @@
 //! run. An earlier entry may change what a later path leads to, so wherever
 //! the walk cannot answer alone, the run is replayed in [`dry_run`] over an
 //! overlay of the destination: when the walk refused, for an archive with a
-//! symlink, for a hardlink whose target may not be written, and for a refused
-//! parent of an entry the selection leaves out.
+//! symlink or with an entry the listing already refuses, for a hardlink whose
+//! target may not be written, and for a refused parent of an entry the
+//! selection leaves out.
 //!
 //! [`dry_run`]: crate::listed::dry_run
-//!
-//! [`DestinationProbe`] makes the same walk entry by entry, for a listing that
-//! failed before an in-place extraction. That run is refused either way, so the
-//! probe leaves out any refusal an earlier entry may change: below a symlink
-//! the archive makes or a directory at it, and likewise through a destination
-//! symlink that dangles until an earlier entry creates the directory it names.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
-use crate::Admit;
 use crate::ArchiveError;
 use crate::DestinationCheck;
 use crate::ExistingFiles;
+use crate::ExtensionFilter;
 use crate::OccupiedBy;
 use crate::OccupiedPath;
 use crate::OccupiedPaths;
@@ -53,28 +47,29 @@ use crate::formats::pinned_dir::Leaf;
 use crate::formats::pinned_dir::LeafBuf;
 use crate::formats::pinned_dir::PinnedRoot;
 use crate::formats::pinned_dir::VettedDir;
-use crate::inspection::ArchiveEntry;
 use crate::inspection::ArchiveManifest;
 use crate::inspection::Landing;
 use crate::inspection::LandingKind;
-use crate::inspection::LandingPath;
 use crate::inspection::LinkTarget;
 use crate::inspection::ManifestEntryKind;
-use crate::inspection::landing::push_with_parents;
+use crate::inspection::landing::landings_of;
 use crate::inspection::overlay::LookupBudget;
+use crate::listed::Kept;
+use crate::listed::ListedArchive;
 use crate::listed::dry_run::Doubt;
 use crate::listed::dry_run::Foreseen;
 use crate::listed::dry_run::hardlink_in_doubt;
+use crate::listed::dry_run::hint_rule;
 use crate::listed::dry_run::refuse_hardlink_targets;
 use crate::listed::dry_run::refuses_left_out;
 use crate::listed::dry_run::replay;
+use crate::listed::dry_run::routed;
 use crate::security::fs_view::NameRule;
 use crate::security::fs_view::Occupant;
 use crate::security::fs_view::ParentBlocker;
-use crate::security::fs_view::relative_below;
-use crate::selection::LandingName;
 use crate::selection::folded_path;
-use crate::selection::follow_links_within;
+
+pub(crate) use super::dry_run::replay_listed_prefix;
 use crate::types::DestDir;
 use crate::types::safe_path::names_a_directory;
 
@@ -84,6 +79,27 @@ use crate::types::safe_path::names_a_directory;
 pub(crate) struct InPlace<'a> {
     pub(crate) dest: &'a Path,
     pub(crate) existing_files: ExistingFiles,
+}
+
+/// What the run does with what stands at a file or link landing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Occupants {
+    /// Nothing may be there.
+    Refused,
+    /// What an in-place overwrite replaces is accepted.
+    Replaced,
+    /// Whatever is there is left in place.
+    Kept,
+}
+
+impl Occupants {
+    fn of(check: DestinationCheck, declared: Option<ExistingFiles>) -> Self {
+        match (check, declared) {
+            (DestinationCheck::Vacant, _) => Self::Refused,
+            (DestinationCheck::Replaceable, Some(ExistingFiles::Skip)) => Self::Kept,
+            (DestinationCheck::Replaceable, _) => Self::Replaced,
+        }
+    }
 }
 
 /// What a landing finds at its path.
@@ -334,40 +350,12 @@ impl<'a> Arrival<'a> {
     }
 }
 
-/// What the landings the walk already passed create, under folded names.
-#[derive(Default)]
-struct Made {
-    directories: HashSet<PathBuf>,
-    /// The symlinks of the archive.
-    links: HashSet<PathBuf>,
-}
-
-impl Made {
-    fn note(&mut self, landing: &Landing<'_>, names: NameRule) {
-        let path = folded_path(names, landing.path().as_path());
-        match Arrival::of(landing.kind()) {
-            Arrival::Directory => {
-                self.directories.insert(path);
-            }
-            Arrival::Symlink(_) => {
-                self.links.insert(path);
-            }
-            Arrival::File | Arrival::Hardlink => {}
-        }
-    }
-}
-
 /// The state of one walk over the landings.
 struct Visit<'r> {
     walker: DirWalker<'r>,
-    symlinks: Admit,
-    /// Kept by the probe of a failed listing only.
-    made: Option<Made>,
-    /// How the destination volume compares names.
-    names: NameRule,
     root: &'r PinnedRoot,
     parents: ParentCache<'r>,
-    check: DestinationCheck,
+    occupants: Occupants,
     conflicts: Vec<OccupiedPath>,
 }
 
@@ -394,31 +382,15 @@ impl Visit<'_> {
     /// Inspects one landing written at `rel`; `entry` is where the entry whose
     /// extraction creates it is written.
     fn landing(&mut self, landing: &Landing<'_>, rel: &Path, entry: &Path) -> Result<()> {
-        let mut verdict = inspect(
+        let verdict = inspect(
             self.walker,
             self.root,
             &mut self.parents,
             landing,
             rel,
             entry,
-            self.check,
+            self.occupants,
         );
-        let directory = matches!(Arrival::of(landing.kind()), Arrival::Directory);
-        // Any other I/O failure says nothing about an earlier entry.
-        let refused = match &verdict {
-            Ok(Occupancy::Free) => false,
-            Err(ArchiveError::Io(error)) => matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ),
-            Ok(Occupancy::Conflict(_)) | Err(_) => true,
-        };
-        if refused && self.is_superseded(rel, directory, self.symlinks) {
-            verdict = Ok(Occupancy::Free);
-        }
-        if let Some(made) = &mut self.made {
-            made.note(landing, self.names);
-        }
         match verdict {
             Ok(Occupancy::Free) => {}
             Ok(Occupancy::Conflict(occupant)) => {
@@ -432,54 +404,6 @@ impl Visit<'_> {
             Err(error) => return Err(error),
         }
         Ok(())
-    }
-
-    /// Whether an earlier landing changes what `rel` leads to, so what the
-    /// destination holds there now says nothing about the write phase.
-    /// `directory` tells that a directory arrives at `rel`, the only kind the
-    /// write phase puts onto a link; `followed` says whether the entry goes
-    /// through destination symlinks.
-    fn is_superseded(&self, rel: &Path, directory: bool, followed: Admit) -> bool {
-        let Some(made) = &self.made else {
-            return false;
-        };
-        let mut prefix = PathBuf::new();
-        let mut parts = rel.components().peekable();
-        while let Some(part) = parts.next() {
-            prefix.push(part);
-            if (directory || parts.peek().is_some())
-                && (made.links.contains(&folded_path(self.names, &prefix))
-                    || (followed.is_allowed() && self.is_completed_link(made, &prefix)))
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Whether `rel` is a symlink of the destination that dangles until an
-    /// earlier landing creates the directory it names inside the destination.
-    fn is_completed_link(&self, made: &Made, rel: &Path) -> bool {
-        let root = self.root.dest().as_path();
-        let target_of = |prefix: &Path| root.join(prefix).read_link().ok().map(Cow::Owned);
-        if target_of(rel).is_none() {
-            return false;
-        }
-        let Some(place) = follow_links_within(rel, target_of) else {
-            return false;
-        };
-        let place = if place.is_absolute() {
-            relative_below(&place, root)
-        } else {
-            Some(place.as_path())
-        };
-        place.is_some_and(|place| {
-            made.directories.contains(&folded_path(self.names, place))
-                && matches!(
-                    root.join(place).symlink_metadata(),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                )
-        })
     }
 }
 
@@ -502,6 +426,8 @@ pub(super) enum Forecast {
     Completes,
     Refuses,
     Undecided(Doubt),
+    /// With no policy declared, the two runs end differently.
+    Disagrees,
 }
 
 impl Forecast {
@@ -512,6 +438,59 @@ impl Forecast {
             Foreseen::Undecided(doubt) => Self::Undecided(*doubt),
         }
     }
+}
+
+/// What the runs under either policy agree on, with the refusal of the first;
+/// `None` when one completes and the other is refused.
+fn agreed(first: Foreseen, second: Foreseen) -> Option<Foreseen> {
+    match (first, second) {
+        (Foreseen::Completes, Foreseen::Completes) => Some(Foreseen::Completes),
+        (refused @ Foreseen::Refuses(_), Foreseen::Refuses(_)) => Some(refused),
+        (undecided @ Foreseen::Undecided(_), _) | (_, undecided @ Foreseen::Undecided(_)) => {
+            Some(undecided)
+        }
+        (Foreseen::Completes, Foreseen::Refuses(_))
+        | (Foreseen::Refuses(_), Foreseen::Completes) => None,
+    }
+}
+
+/// [`check`] of the listed archive. Extraction judges the whole file table of a
+/// 7z before anything else, so a refusal it finds there comes before the one
+/// the check found, unless that one names the occupied landings.
+///
+/// # Errors
+///
+/// Same as [`check`].
+pub(super) fn check_listed(
+    listed: &ListedArchive,
+    dest: &Path,
+    check_for: DestinationCheck,
+    declared: Option<ExistingFiles>,
+) -> Result<()> {
+    check(&listed.manifest, &listed.config, dest, check_for, declared).map_err(|refusal| {
+        let Kept::SevenZ(sevenz, _) = &listed.kept else {
+            return refusal;
+        };
+        if matches!(
+            refusal,
+            ArchiveError::DestinationOccupied { .. }
+                | ArchiveError::DestinationNotAccessible { .. }
+                | ArchiveError::InvalidConfiguration { .. }
+        ) {
+            return refusal;
+        }
+        let existing_files = match check_for {
+            DestinationCheck::Vacant => ExistingFiles::Refuse,
+            DestinationCheck::Replaceable => declared.unwrap_or(ExistingFiles::Overwrite),
+        };
+        let in_place = InPlace {
+            dest,
+            existing_files,
+        };
+        sevenz
+            .table_refusal(&listed.config, in_place)
+            .unwrap_or(refusal)
+    })
 }
 
 /// Refuses, before anything is written, a destination the write phase would
@@ -564,25 +543,31 @@ fn judge_within(
             standing_refused: false,
         });
     };
-    let names = NameRule::of_volume(root.dest().as_path());
-    let landings: Vec<Landing<'_>> = manifest.landings_by(config, names).collect();
-    let standing = walk(&landings, config, &root, dest, check);
+    let names = hint_rule(manifest, config, root.dest().as_path());
+    let judged = manifest.judgements_by(config, names);
+    let refused_alone = judged.iter().any(|(_, judgement)| judgement.is_err());
+    let landings = landings_of(judged);
+    let occupants = Occupants::of(check, declared);
+    let standing = walk(&landings, config, &root, dest, occupants);
     // A refused parent of a left-out entry is no verdict: an earlier entry may
     // change what it leads to.
-    let left_out = refuses_left_out(manifest, config, &root);
-    // Both need a replay: a symlink entry changes where later names lead, and
-    // the host follows a name spelled as a directory, which the walk does not.
-    let needs_replay = manifest.entries().iter().any(|entry| match entry.kind {
-        ManifestEntryKind::Symlink { .. } => true,
-        ManifestEntryKind::Directory => false,
-        ManifestEntryKind::File { .. } | ManifestEntryKind::Hardlink { .. } => {
-            names_a_directory(&entry.path)
-        }
+    let left_out = refuses_left_out(manifest, config, &root)
+        || leaves_out_below_a_file(manifest, &landings, config, names);
+    // The host follows a name spelled as a directory, which the walk does not.
+    let spelled_as_directory = manifest.entries().iter().any(|entry| {
+        !matches!(entry.kind, ManifestEntryKind::Directory) && names_a_directory(&entry.path)
     });
+    // A symlink entry changes where later names lead.
+    let has_symlinks = manifest
+        .entries()
+        .iter()
+        .any(|entry| matches!(entry.kind, ManifestEntryKind::Symlink { .. }));
     if standing.is_ok()
         && !left_out
-        && !needs_replay
-        && !hardlink_in_doubt(manifest, &landings, config, declared)
+        && !refused_alone
+        && !spelled_as_directory
+        && !has_symlinks
+        && !hardlink_in_doubt(manifest, &landings, config, declared, names)
     {
         return Ok(Judged {
             verdict: Ok(()),
@@ -591,49 +576,80 @@ fn judge_within(
         });
     }
     // With no policy declared, the run may also be one that keeps what exists.
-    let (policy, other) = match (check, declared) {
-        (DestinationCheck::Vacant, _) => (ExistingFiles::Refuse, None),
-        (DestinationCheck::Replaceable, Some(ExistingFiles::Skip)) => (ExistingFiles::Skip, None),
-        (DestinationCheck::Replaceable, Some(ExistingFiles::Overwrite | ExistingFiles::Refuse)) => {
-            (ExistingFiles::Overwrite, None)
-        }
-        (DestinationCheck::Replaceable, None) => {
-            (ExistingFiles::Overwrite, Some(ExistingFiles::Skip))
-        }
+    let (policy, other) = match (occupants, declared) {
+        (Occupants::Refused, _) => (ExistingFiles::Refuse, None),
+        (Occupants::Kept, _) => (ExistingFiles::Skip, None),
+        (Occupants::Replaced, Some(_)) => (ExistingFiles::Overwrite, None),
+        (Occupants::Replaced, None) => (ExistingFiles::Overwrite, Some(ExistingFiles::Skip)),
     };
     let standing_refused = standing.is_err();
-    // A replay decides nothing about a refusal that cannot be lifted.
-    if let Err(refusal) = &standing
-        && !may_be_admitted(refusal, config, policy, &landings, &root)
-    {
+    let may_lift = standing
+        .as_ref()
+        .is_err_and(|refusal| may_be_admitted(refusal, config, policy, &landings, &root));
+    // The static walk names every occupied landing, which a replay cannot.
+    let may_replace = !matches!(standing, Err(ArchiveError::DestinationOccupied { .. }));
+    if standing_refused && !may_lift && !may_replace {
         return Ok(Judged {
             verdict: standing,
             replayed: None,
             standing_refused,
         });
     }
-    let foreseen = replay(manifest, config, &root, policy, budget);
-    let replayed = Some(Forecast::of(&foreseen));
-    let verdict = match standing {
-        Ok(()) => match foreseen {
-            Foreseen::Refuses(refusal) => Err(refusal),
-            Foreseen::Completes | Foreseen::Undecided(_) => Ok(()),
-        },
-        Err(refusal) => {
-            let admitted = matches!(foreseen, Foreseen::Completes)
-                && other.is_none_or(|policy| {
-                    matches!(
-                        replay(manifest, config, &root, policy, budget),
-                        Foreseen::Completes
-                    )
-                });
-            if admitted { Ok(()) } else { Err(refusal) }
-        }
+    let run = |policy| replay(manifest, config, &root, policy, budget);
+    let first = run(policy);
+    let needs_other = match first {
+        Foreseen::Completes => may_lift,
+        Foreseen::Refuses(_) => may_replace,
+        Foreseen::Undecided(_) => false,
+    };
+    let foreseen = match other.filter(|_| needs_other) {
+        Some(other) => agreed(first, run(other)),
+        None => Some(first),
+    };
+    let replayed = Some(foreseen.as_ref().map_or(Forecast::Disagrees, Forecast::of));
+    let verdict = match (standing, foreseen) {
+        (Ok(()), Some(Foreseen::Refuses(refusal))) => Err(refusal),
+        (Ok(()), _) => Ok(()),
+        (Err(_), Some(Foreseen::Completes)) if may_lift => Ok(()),
+        (Err(_), Some(Foreseen::Refuses(refusal))) if may_replace => Err(refusal),
+        (Err(standing), _) => Err(standing),
     };
     Ok(Judged {
         verdict,
         replayed,
         standing_refused,
+    })
+}
+
+/// Whether an entry the run leaves out lies below a file it writes: extraction
+/// still vets the parents of such an entry.
+fn leaves_out_below_a_file(
+    manifest: &ArchiveManifest,
+    landings: &[Landing<'_>],
+    config: &SecurityConfig,
+    names: NameRule,
+) -> bool {
+    if config.selection.is_default() && config.allowed_extensions == ExtensionFilter::Any {
+        return false;
+    }
+    let files: HashSet<PathBuf> = landings
+        .iter()
+        .filter(|landing| {
+            matches!(
+                Arrival::of(landing.kind()),
+                Arrival::File | Arrival::Hardlink
+            )
+        })
+        .map(|landing| folded_path(names, landing.path().as_path()))
+        .collect();
+    manifest.entries().iter().any(|entry| {
+        routed(entry, config, |landing, left_out| {
+            left_out
+                && folded_path(names, landing.as_path())
+                    .ancestors()
+                    .skip(1)
+                    .any(|parent| files.contains(parent))
+        }) == Some(true)
     })
 }
 
@@ -689,17 +705,13 @@ fn walk(
     config: &SecurityConfig,
     root: &PinnedRoot,
     dest: &Path,
-    check: DestinationCheck,
+    occupants: Occupants,
 ) -> Result<()> {
     let mut visit = Visit {
         walker: DirWalker::new(config),
-        symlinks: config.allowed.symlinks,
-        made: None,
-        // Read for `made` only.
-        names: NameRule::Host,
         root,
         parents: ParentCache::new(),
-        check,
+        occupants,
         conflicts: Vec::new(),
     };
     // `landings()` emits an entry's new parents just before the entry, so an
@@ -742,147 +754,6 @@ fn occupied(dest: &Path, mut conflicts: Vec<OccupiedPath>) -> Result<()> {
     })
 }
 
-/// Whether the archive alone still says where the entries after one land.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LaterLandings {
-    Known,
-    /// The destination keeps something where the entry's link would be.
-    Unknown,
-}
-
-/// What an in-place extraction under `policy` finds at the destination, asked
-/// entry by entry in extraction order, so the first refusal is its own.
-pub(crate) struct DestinationProbe<'r> {
-    visit: Visit<'r>,
-    existing_files: ExistingFiles,
-    seen: HashSet<PathBuf>,
-    /// Entry landings already judged: what is there now the run made or
-    /// merged into, so a later entry there is the archive's own repeat.
-    judged: HashSet<PathBuf>,
-}
-
-impl<'r> DestinationProbe<'r> {
-    /// A probe under `existing_files` of the destination open as `root`.
-    pub(crate) fn new(
-        root: &'r PinnedRoot,
-        config: &'r SecurityConfig,
-        existing_files: ExistingFiles,
-    ) -> Self {
-        let check = match existing_files {
-            ExistingFiles::Refuse => DestinationCheck::Vacant,
-            ExistingFiles::Skip | ExistingFiles::Overwrite => DestinationCheck::Replaceable,
-        };
-        Self {
-            visit: Visit {
-                walker: DirWalker::new(config),
-                symlinks: config.allowed.symlinks,
-                made: Some(Made::default()),
-                names: NameRule::of_volume(root.dest().as_path()),
-                root,
-                parents: ParentCache::new(),
-                check,
-                conflicts: Vec::new(),
-            },
-            existing_files,
-            seen: HashSet::new(),
-            judged: HashSet::new(),
-        }
-    }
-
-    /// The destination directory, for a check run on it as it stands.
-    pub(crate) fn dest(&self) -> &DestDir {
-        self.visit.root.dest()
-    }
-
-    /// How the destination volume compares names.
-    pub(crate) const fn names(&self) -> NameRule {
-        self.visit.names
-    }
-
-    /// Whether something may be at `rel`, its last name not followed.
-    pub(crate) fn holds(&self, rel: &Path) -> bool {
-        let path = self.visit.root.dest().as_path().join(rel);
-        !matches!(
-            path.symlink_metadata(),
-            Err(error) if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            )
-        )
-    }
-
-    /// Fails where extraction refuses an entry it does not write, which would
-    /// have gone to `landing`: a parent nothing can be written through.
-    pub(crate) fn unwritten(&self, landing: &LandingName<'_>) -> Result<()> {
-        let vetted = self.visit.walker.vet_unwritten(self.visit.root, landing);
-        vetted.or_else(|refusal| {
-            // Only the parents are vetted, and `vet_unwritten` follows a
-            // contained link whatever the policy.
-            let parent = landing.as_path().parent();
-            if parent.is_some_and(|parent| self.visit.is_superseded(parent, true, Admit::Allow)) {
-                Ok(())
-            } else {
-                Err(refusal)
-            }
-        })
-    }
-
-    /// Fails with the refusal the destination gives `entry`, which lands at
-    /// `landing`, or one of the parents it creates there.
-    ///
-    /// # Errors
-    ///
-    /// Same as [`check`].
-    pub(crate) fn entry(
-        &mut self,
-        landing: LandingPath,
-        entry: &ArchiveEntry,
-    ) -> Result<LaterLandings> {
-        if landing.as_path().is_empty() {
-            return Ok(LaterLandings::Known);
-        }
-        let rel = landing.as_path().to_path_buf();
-        let by_symlink = matches!(entry.kind, ManifestEntryKind::Symlink { .. });
-        if by_symlink {
-            self.visit.refuse_link_below_link(&rel)?;
-        }
-        let later = if by_symlink
-            && self.existing_files == ExistingFiles::Skip
-            && self
-                .visit
-                .root
-                .dest()
-                .as_path()
-                .join(&rel)
-                .symlink_metadata()
-                .is_ok()
-        {
-            LaterLandings::Unknown
-        } else {
-            LaterLandings::Known
-        };
-        let mut landings = Vec::new();
-        push_with_parents(&mut landings, &mut self.seen, landing, entry);
-        for landing in &landings {
-            // `Skip` leaves whatever holds the path of a file or link.
-            let kept = self.existing_files == ExistingFiles::Skip
-                && matches!(landing.kind(), LandingKind::Entry(entry)
-                    if !matches!(entry.kind, ManifestEntryKind::Directory));
-            let repeat = !kept
-                && matches!(landing.kind(), LandingKind::Entry(_))
-                && !self.judged.insert(landing.path().as_path().to_path_buf());
-            if !kept && !repeat {
-                self.visit
-                    .landing(landing, landing.path().as_path(), &rel)?;
-                // Canonical, as extraction names its destination.
-                let dest = self.visit.root.dest().as_path();
-                occupied(dest, std::mem::take(&mut self.visit.conflicts))?;
-            }
-        }
-        Ok(later)
-    }
-}
-
 /// Whether an I/O failure only says that the path is absent or sits below a
 /// conflict already reported at one of its ancestors.
 fn is_below_a_conflict(error: &std::io::Error, any_conflict: bool) -> bool {
@@ -901,7 +772,7 @@ fn inspect<'r>(
     landing: &Landing<'_>,
     rel: &Path,
     entry: &Path,
-    check: DestinationCheck,
+    occupants: Occupants,
 ) -> Result<Occupancy> {
     let arrival = Arrival::of(landing.kind());
     let (parent, leaf) = parents.open(walker, root, rel)?;
@@ -909,11 +780,16 @@ fn inspect<'r>(
         return Ok(Occupancy::Free);
     };
     let refuse_symlink = || Err(replaces_symlink(rel, OccupiedBy::Existing));
-    let replaceable = check == DestinationCheck::Replaceable;
+    let replaceable = occupants == Occupants::Replaced;
     match (&arrival, occupant) {
         (Arrival::Directory, Occupant::Directory) => Ok(Occupancy::Free),
         (Arrival::Directory, Occupant::Symlink) => {
             vet_symlinked_directory(walker, root, landing, entry)
+        }
+        (Arrival::File | Arrival::Symlink(_) | Arrival::Hardlink, _)
+            if occupants == Occupants::Kept =>
+        {
+            Ok(Occupancy::Free)
         }
         (Arrival::File | Arrival::Symlink(_), Occupant::File) if replaceable => Ok(Occupancy::Free),
         (_, held @ (Occupant::Directory | Occupant::File)) => Ok(Occupancy::Conflict(held)),
@@ -1011,9 +887,10 @@ mod tests {
 
         below_link(verdict(plain, None));
         below_link(verdict(plain, Some(ExistingFiles::Skip)));
-        below_link(verdict(directory_first, None));
         // A skipping run keeps a directory, so the lower link is below none,
-        // also where an entry made it through another link.
+        // also where an entry made it through another link. With no policy
+        // declared the run may be that one.
+        verdict(directory_first, None).unwrap();
         verdict(directory_first, Some(ExistingFiles::Skip)).unwrap();
         let through_a_link: &[_] = &[
             ("d/c/", ""),
@@ -1084,20 +961,22 @@ mod tests {
         let archive = dir.path().join("a.tar");
         let mut builder = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_gnu();
-        header.set_mode(0o644);
+        header.set_mode(0o755);
         header.set_size(0);
+        header.set_entry_type(tar::EntryType::Directory);
         builder
-            .append_data(&mut header, "f", std::io::empty())
+            .append_data(&mut header, "b/", std::io::empty())
             .unwrap();
-        header.set_entry_type(tar::EntryType::Link);
-        builder.append_link(&mut header, "h", "f").unwrap();
+        header.set_entry_type(tar::EntryType::Regular);
+        builder
+            .append_data(&mut header, "a/f", std::io::empty())
+            .unwrap();
         std::fs::write(&archive, builder.into_inner().unwrap()).unwrap();
         let dest = dir.path().join("dest");
         std::fs::create_dir(&dest).unwrap();
-        std::fs::write(dest.join("h"), b"old").unwrap();
-        let config = SecurityConfig::default()
-            .with_allow_symlinks(true)
-            .with_allow_hardlinks(true);
+        // Dangles until the first entry creates the directory it names.
+        std::os::unix::fs::symlink("b", dest.join("a")).unwrap();
+        let config = SecurityConfig::default().with_allow_symlinks(true);
         let listed = ListRequest::new(&config)
             .for_extraction(&archive, DecodeReuse::default())
             .unwrap();
@@ -1122,7 +1001,7 @@ mod tests {
 
         let out = judged(LookupBudget::new(0));
         assert!(out.standing_refused);
-        assert_matches!(out.verdict, Err(ArchiveError::DestinationOccupied { .. }));
+        out.verdict.unwrap_err();
         assert_eq!(out.replayed, Some(Forecast::Undecided(Doubt::Io)));
     }
 
@@ -1144,19 +1023,6 @@ mod tests {
             DestinationCheck::Replaceable,
             None,
         )
-    }
-
-    #[test]
-    fn a_lookup_that_fails_for_another_reason_counts_as_held() {
-        let dest = tempfile::tempdir().unwrap();
-        std::fs::write(dest.path().join("f"), b"x").unwrap();
-        let config = SecurityConfig::default();
-        let root = open_destination(dest.path()).unwrap().unwrap();
-        let probe = DestinationProbe::new(&root, &config, ExistingFiles::Refuse);
-
-        assert!(!probe.holds(Path::new("missing")));
-        assert!(!probe.holds(Path::new("f/x")));
-        assert!(probe.holds(Path::new(&"n".repeat(300))));
     }
 
     #[test]

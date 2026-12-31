@@ -324,9 +324,19 @@ pub enum Violation {
         /// The limit.
         max: usize,
     },
-    /// A symlink target is deeper than the limit.
-    SymlinkTargetDepth {
-        /// Depth of the target.
+    /// An entry whose parents run through a symlink lands deeper than the
+    /// limit.
+    LandingDepth {
+        /// Depth of where the entry lands.
+        depth: usize,
+        /// The limit.
+        max: usize,
+    },
+    /// A link target holds more names, or more `..`, than the depth limit.
+    LinkTargetDepth {
+        /// Whether the link is a symlink or a hardlink.
+        kind: LinkKind,
+        /// The names or the `..` of the target, whichever are more.
         depth: usize,
         /// The limit.
         max: usize,
@@ -347,7 +357,8 @@ pub enum Violation {
     /// A link target could not be read, so it cannot be validated.
     LinkTargetUnreadable(LinkKind),
     /// A link target cannot be resolved inside the destination, for example
-    /// because its chain of symlinks loops.
+    /// because its chain of symlinks loops, or because resolving it goes
+    /// further through symbolic links than exarch allows.
     LinkTargetUnresolvable(LinkKind),
     /// A Windows reparse point, whose target cannot be read.
     ReparsePointTarget {
@@ -364,7 +375,8 @@ pub enum Violation {
         by: super::types::OccupiedBy,
     },
     /// A parent of the entry is a symlink that does not resolve to a
-    /// directory.
+    /// directory, which includes a parent path that goes further through
+    /// symbolic links than exarch allows.
     SymlinkParent {
         /// The entry that would be created.
         entry: Box<str>,
@@ -528,7 +540,7 @@ impl Violation {
                 Some(PolicySetting::BannedComponents)
             }
             Self::ReservedDeviceName { .. } => Some(PolicySetting::WindowsReservedNames),
-            Self::PathDepth { .. } | Self::SymlinkTargetDepth { .. } => {
+            Self::PathDepth { .. } | Self::LandingDepth { .. } | Self::LinkTargetDepth { .. } => {
                 Some(PolicySetting::MaxPathDepth)
             }
             Self::LinksNotAllowed(LinkKind::Symlink) | Self::SymlinkComponent { .. } => {
@@ -593,7 +605,9 @@ impl Violation {
             | Self::TrailingDotOrSpace { .. }
             | Self::ShortNameAlias { .. }
             | Self::StreamSeparator { .. } => C::PathName,
-            Self::PathDepth { .. } | Self::SymlinkTargetDepth { .. } => C::PathDepth,
+            Self::PathDepth { .. } | Self::LandingDepth { .. } | Self::LinkTargetDepth { .. } => {
+                C::PathDepth
+            }
             Self::LinkTargetEmpty(_)
             | Self::LinkTargetNul(_)
             | Self::LinkTargetBannedComponent { .. }
@@ -702,8 +716,12 @@ impl fmt::Display for Violation {
             Self::PathDepth { depth, max } => {
                 write!(f, "path depth {depth} exceeds maximum {max}")
             }
-            Self::SymlinkTargetDepth { depth, max } => {
-                write!(f, "symlink target depth {depth} exceeds maximum {max}")
+            Self::LandingDepth { depth, max } => write!(
+                f,
+                "entry lands {depth} levels deep through a symlink, maximum {max}"
+            ),
+            Self::LinkTargetDepth { kind, depth, max } => {
+                write!(f, "{kind} target depth {depth} exceeds maximum {max}")
             }
             Self::LinkTargetEmpty(kind) => write!(f, "{kind} target is empty"),
             Self::LinkTargetNul(kind) => write!(f, "{kind} target contains null bytes"),
@@ -892,7 +910,16 @@ mod tests {
                 Some(PolicySetting::MaxPathDepth),
             ),
             (
-                Violation::SymlinkTargetDepth { depth: 2, max: 1 },
+                Violation::LandingDepth { depth: 2, max: 1 },
+                C::PathDepth,
+                Some(PolicySetting::MaxPathDepth),
+            ),
+            (
+                Violation::LinkTargetDepth {
+                    kind: link,
+                    depth: 2,
+                    max: 1,
+                },
                 C::PathDepth,
                 Some(PolicySetting::MaxPathDepth),
             ),
@@ -1119,7 +1146,7 @@ mod tests {
     /// The text of each `one_of_each` row, in order; byte-identical to the
     /// pre-typing messages (verified by the security audit), and callers match
     /// on them, so a wording change must be a deliberate edit here.
-    const EXPECTED_TEXT: [&str; 49] = [
+    const EXPECTED_TEXT: [&str; 50] = [
         "empty path not allowed",
         "path contains null bytes: p",
         "path contains null bytes - potential security issue",
@@ -1131,6 +1158,7 @@ mod tests {
         "path component is an alternate 8.3 spelling: c",
         "path component contains ':': c",
         "path depth 2 exceeds maximum 1",
+        "entry lands 2 levels deep through a symlink, maximum 1",
         "symlink target depth 2 exceeds maximum 1",
         "symlink target is empty",
         "symlink target contains null bytes",

@@ -502,6 +502,7 @@ jobs:
           EXARCH_REQUIRE_BSDTAR: "1"
           EXARCH_REQUIRE_PRIVILEGED_TESTS: "1"
           EXARCH_REQUIRE_LANDLOCK: "1"
+          EXARCH_REQUIRE_VOLUME_MOUNT: "1"
         run: cargo nextest run --workspace --all-features --no-fail-fast --exclude exarch-python --exclude exarch-node
 
       - name: Run doctests
@@ -517,6 +518,7 @@ jobs:
           EXARCH_REQUIRE_PRIVILEGED_TESTS: "1"
           EXARCH_REQUIRE_LANDLOCK: "1"
           EXARCH_REQUIRE_CASE_SENSITIVE: "1"
+          EXARCH_REQUIRE_VOLUME_MOUNT: "1"
         run: |
           mkdir "$RUNNER_TEMP/case-sensitive"
           hdiutil create -size 1500m -fs "Case-sensitive APFS" -volname exarch-cs "$RUNNER_TEMP/cs.dmg"

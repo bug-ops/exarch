@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -25,10 +26,16 @@ use crate::OccupiedBy;
 use crate::Result;
 use crate::SecurityConfig;
 use crate::Violation;
+use crate::VolumeIdentity;
+use crate::config::Admit;
 use crate::config::Landing;
+use crate::formats::collision_marks::LinkSource;
+use crate::formats::collision_marks::Marks;
+use crate::formats::collision_marks::Trail;
 use crate::formats::common::check_entry_name_limits;
 use crate::formats::common::is_extension_allowed;
 use crate::formats::dir_walker::DirWalker;
+use crate::formats::file_identity::FileIdentity;
 use crate::formats::handle_resolution::Refusal;
 use crate::formats::occupant::KeptOccupant;
 use crate::formats::occupant::OccupantAction;
@@ -44,6 +51,7 @@ use crate::inspection::ArchiveManifest;
 use crate::inspection::LandingKind;
 use crate::inspection::LinkTarget;
 use crate::inspection::ManifestEntryKind;
+use crate::inspection::landing::UnlistedEntry;
 use crate::inspection::landing::check_link_target;
 use crate::inspection::overlay::Held;
 use crate::inspection::overlay::LookupBudget;
@@ -55,8 +63,10 @@ use crate::security::fs_view::Containment;
 use crate::security::fs_view::Followed;
 use crate::security::fs_view::FsView;
 use crate::security::fs_view::HostFs;
+use crate::security::fs_view::LandingLimits;
 use crate::security::fs_view::LinkBase;
 use crate::security::fs_view::LinkKind;
+use crate::security::fs_view::LinkSteps;
 use crate::security::fs_view::NameRule;
 use crate::security::fs_view::Node;
 use crate::security::fs_view::NodeBudget;
@@ -72,11 +82,13 @@ use crate::security::fs_view::projected_landing_within_limits;
 use crate::security::fs_view::unread_target_error;
 use crate::security::hardlink::HardlinkPlan;
 use crate::security::hardlink::HardlinkTarget;
+use crate::security::hardlink::require_hardlinks_allowed;
 use crate::security::validator::EntryPath;
 use crate::security::validator::Gated;
 use crate::security::validator::route_validated;
 use crate::selection::Collisions;
 use crate::selection::Decision;
+use crate::selection::DiskLinks;
 use crate::selection::EntryShape;
 use crate::selection::LandingClaims;
 use crate::selection::LandingName;
@@ -84,12 +96,14 @@ use crate::selection::LeftOut;
 use crate::selection::OpenedKind;
 use crate::selection::SelectionRun;
 use crate::selection::TargetMapping;
+use crate::selection::ambiguous_target;
 use crate::selection::folded_path;
 use crate::types::DestDir;
 use crate::types::SafePath;
 use crate::types::safe_path::Resolved;
 use crate::types::safe_path::Unvetted;
 use crate::types::safe_path::names_a_directory;
+use crate::types::safe_symlink::require_symlinks_allowed;
 use crate::types::safe_symlink::resolve_link_target_by_path;
 
 /// What a replay foresees of the run.
@@ -108,8 +122,6 @@ pub(super) enum Foreseen {
 pub(super) enum Doubt {
     /// A link whose target the listing did not read, or a path through one.
     UnreadLink,
-    /// A hardlink the run may refuse as ambiguous.
-    Collision,
     /// The destination or the model could not answer.
     Io,
 }
@@ -125,6 +137,11 @@ impl Doubt {
     }
 }
 
+/// Whether `error` is the host's refusal of a name for its length.
+fn is_too_long(error: &ArchiveError) -> bool {
+    matches!(error, ArchiveError::Io(cause) if cause.kind() == io::ErrorKind::InvalidFilename)
+}
+
 /// Replays the run that extracts `manifest` under `config` into `root`,
 /// keeping or replacing what is there as `existing` says.
 pub(super) fn replay(
@@ -134,7 +151,7 @@ pub(super) fn replay(
     existing: ExistingFiles,
     budget: &LookupBudget,
 ) -> Foreseen {
-    let foreseen = DryRun::new(config, root, existing, budget).run(manifest);
+    let foreseen = DryRun::new(manifest, config, root, existing, budget).run(manifest);
     // What was concluded after a refused lookup rests on names that were not
     // read, a refusal as much as a completion.
     if budget.is_spent() {
@@ -142,6 +159,65 @@ pub(super) fn replay(
             .map_or(Foreseen::Undecided(Doubt::Io), Foreseen::Refuses);
     }
     foreseen
+}
+
+/// The refusal extraction into `root` raises first for a listing that stopped:
+/// the listed entries replayed through the first pass, then `unlisted`, the
+/// entry the listing stopped inside, with the error it stopped on there, judged
+/// by what extraction checks before its quota and link target.
+///
+/// `None` where the replay cannot tell, so the listing's error stands.
+pub(crate) fn replay_listed_prefix(
+    manifest: &ArchiveManifest,
+    config: &SecurityConfig,
+    root: &PinnedRoot,
+    existing: ExistingFiles,
+    unlisted: Option<(&UnlistedEntry, &ArchiveError)>,
+) -> Option<ArchiveError> {
+    let budget = LookupBudget::for_listing(manifest.entries(), config);
+    replay_prefix_within(manifest, config, root, existing, unlisted, &budget)
+}
+
+/// [`replay_listed_prefix`] with the lookups `budget` holds.
+fn replay_prefix_within(
+    manifest: &ArchiveManifest,
+    config: &SecurityConfig,
+    root: &PinnedRoot,
+    existing: ExistingFiles,
+    unlisted: Option<(&UnlistedEntry, &ArchiveError)>,
+    budget: &LookupBudget,
+) -> Option<ArchiveError> {
+    let refusal =
+        DryRun::new(manifest, config, root, existing, budget).prefix_refusal(manifest, unlisted);
+    // What was concluded after a refused lookup rests on names that were not
+    // read.
+    refusal.filter(|_| !budget.is_spent())
+}
+
+/// The one rule the hints of a run compare names by: that of the volume of
+/// `dest`, or the folding one where an entry names a directory below it on
+/// which a folding volume is mounted. The tree of the replay decides.
+pub(super) fn hint_rule(
+    manifest: &ArchiveManifest,
+    config: &SecurityConfig,
+    dest: &Path,
+) -> NameRule {
+    let rule = NameRule::of_volume(dest);
+    if rule != NameRule::CaseSensitive {
+        return rule;
+    }
+    let mut asked = HashSet::new();
+    let folds = manifest.entries().iter().any(|entry| {
+        routed(entry, config, |landing, _| {
+            let mut dir = PathBuf::new();
+            landing.as_path().components().any(|name| {
+                dir.push(name);
+                asked.insert(dir.clone())
+                    && NameRule::of_mount(&dest.join(&dir)) == Some(NameRule::Host)
+            })
+        }) == Some(true)
+    });
+    if folds { NameRule::Host } else { rule }
 }
 
 /// The refusal of a symlink entry below a symlink entry, read from the listing
@@ -156,7 +232,7 @@ fn listed_link_below_link(
     existing: ExistingFiles,
 ) -> Option<ArchiveError> {
     let names = NameRule::of_volume(root.dest().as_path());
-    let mut named_dirs = NamedDirs::of(existing, names);
+    let mut named_dirs = NamedDirs::of(existing, names, root.dest().as_path());
     let mut links = HashSet::new();
     for entry in manifest.entries() {
         if matches!(entry.kind, ManifestEntryKind::Symlink { .. })
@@ -188,25 +264,37 @@ fn listed_link_below_link(
     None
 }
 
-/// The last names of the directories the entries so far name, for a run that
-/// keeps what exists.
+/// The directories the entries so far name, for a run that keeps what exists.
 ///
 /// Such a run passes over a link where a directory stands. An entry may have
-/// made that directory under another spelling of the place, through a link, but
-/// with the same last name. A directory of the destination needs no note, as
-/// the static walk refuses a link over it.
-struct NamedDirs {
+/// made that directory under another spelling of the place, through a symlink
+/// of the archive or of the destination; then only the names are kept to
+/// compare. A directory of the destination needs no note, as the static walk
+/// refuses a link over it.
+struct NamedDirs<'a> {
     names: NameRule,
-    last_names: HashSet<OsString>,
+    dest: &'a Path,
+    /// The symlink entries so far, folded.
+    links: HashSet<PathBuf>,
+    /// The directories named through no symlink, folded.
+    dirs: HashSet<PathBuf>,
+    /// The names of the directories named through a symlink, folded.
+    through_links: HashSet<OsString>,
+    /// Whether a spelled directory is a symlink of the destination.
+    standing: HashMap<PathBuf, bool>,
 }
 
-impl NamedDirs {
+impl<'a> NamedDirs<'a> {
     /// `None` for a run that replaces or refuses what exists, which passes over
     /// no link.
-    fn of(existing: ExistingFiles, names: NameRule) -> Option<Self> {
+    fn of(existing: ExistingFiles, names: NameRule, dest: &'a Path) -> Option<Self> {
         (existing == ExistingFiles::Skip).then(|| Self {
             names,
-            last_names: HashSet::new(),
+            dest,
+            links: HashSet::new(),
+            dirs: HashSet::new(),
+            through_links: HashSet::new(),
+            standing: HashMap::new(),
         })
     }
 
@@ -225,19 +313,52 @@ impl NamedDirs {
         } else {
             landing.parent()
         };
-        let folded = directory.map(|directory| folded_path(self.names, directory));
-        self.last_names.extend(
-            folded
-                .iter()
-                .flat_map(|folded| folded.iter())
-                .map(OsString::from),
-        );
+        if let Some(directory) = directory {
+            let folded = folded_path(self.names, directory);
+            if self.passes_link(directory, &folded) {
+                self.through_links.extend(folded.iter().map(OsString::from));
+            } else {
+                for prefix in folded.ancestors() {
+                    // A directory kept already has its parents kept.
+                    if !self.dirs.insert(prefix.to_path_buf()) {
+                        break;
+                    }
+                }
+            }
+        }
+        if matches!(entry.kind, ManifestEntryKind::Symlink { .. }) {
+            self.links.insert(folded_path(self.names, &landing));
+        }
+    }
+
+    /// Whether a symlink entry so far, or one of the destination, is among the
+    /// names of `directory`. A name that cannot be inspected counts as one.
+    fn passes_link(&mut self, directory: &Path, folded: &Path) -> bool {
+        if folded.ancestors().any(|prefix| self.links.contains(prefix)) {
+            return true;
+        }
+        directory
+            .ancestors()
+            .filter(|prefix| !prefix.is_empty())
+            .any(|prefix| {
+                if let Some(&link) = self.standing.get(prefix) {
+                    return link;
+                }
+                let link = match self.dest.join(prefix).symlink_metadata() {
+                    Ok(metadata) => metadata.is_symlink(),
+                    Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                };
+                self.standing.insert(prefix.to_path_buf(), link);
+                link
+            })
     }
 
     fn may_hold(&self, link: &Path) -> bool {
-        folded_path(self.names, link)
-            .file_name()
-            .is_some_and(|name| self.last_names.contains(name))
+        let folded = folded_path(self.names, link);
+        self.dirs.contains(&folded)
+            || folded
+                .file_name()
+                .is_some_and(|name| self.through_links.contains(name))
     }
 }
 
@@ -263,6 +384,8 @@ enum Missing {
 struct Reached {
     dir: PathBuf,
     missing: PathBuf,
+    /// What the symlinks on the way spent, for a walk that goes on below.
+    steps: LinkSteps,
 }
 
 impl ReplayFs<'_> {
@@ -272,6 +395,7 @@ impl ReplayFs<'_> {
         let mut absent = PathBuf::new();
         let mut walked = PathBuf::new();
         let mut redirected = false;
+        let steps = LinkSteps::default();
         for component in dir.components() {
             let Component::Normal(name) = component else {
                 continue;
@@ -310,18 +434,20 @@ impl ReplayFs<'_> {
                     );
                 }
                 Some((Held::Symlink(_) | Held::UnreadSymlink, by)) => {
-                    at = self.follow(&child, &walked, entry, missing, by)?;
+                    at = self.follow(&child, &walked, entry, (missing, by), &steps)?;
                     redirected = true;
                 }
             }
         }
         if redirected && missing == Missing::Create {
             let tail = entry.strip_prefix(dir).unwrap_or_else(|_| Path::new(""));
-            projected_landing_within_limits(PathModel::Host, &at.join(&absent), tail)?;
+            let limits = LandingLimits::of(PathModel::Host, self.config);
+            projected_landing_within_limits(limits, &at.join(&absent), tail)?;
         }
         Ok(Reached {
             dir: at,
             missing: absent,
+            steps,
         })
     }
 
@@ -332,12 +458,12 @@ impl ReplayFs<'_> {
         child: &Path,
         walked: &Path,
         entry: &Path,
-        missing: Missing,
-        by: OccupiedBy,
+        (missing, by): (Missing, OccupiedBy),
+        steps: &LinkSteps,
     ) -> Result<PathBuf> {
         let blocked = |blocker: ParentBlocker| blocker.error(entry, walked, by);
         let path = self.dest.as_path().join(child);
-        let found = match self.canonicalize(&path, self.dest) {
+        let found = match self.canonicalize_charging(&path, self.dest, steps) {
             Ok(Containment::Within(found)) if self.overlay.is_dir(&found) => found,
             Ok(Containment::Escapes) => return Err(blocked(ParentBlocker::Escape)),
             Ok(Containment::Within(_)) => return Err(blocked(ParentBlocker::Symlink)),
@@ -368,6 +494,25 @@ impl ReplayFs<'_> {
         self.config
             .check_banned_in(position, Landing::Entry(entry))?;
         Ok(position.to_path_buf())
+    }
+
+    /// [`FsView::canonicalize`] as part of a path that already spent `steps`.
+    fn canonicalize_charging(
+        &self,
+        path: &Path,
+        root: &DestDir,
+        steps: &LinkSteps,
+    ) -> io::Result<Containment> {
+        let outcome = self
+            .overlay
+            .canonicalize_charging(path, root, steps)
+            .and_then(|containment| {
+                if let Containment::Within(found) = &containment {
+                    self.require_read(found)?;
+                }
+                Ok(containment)
+            });
+        self.note_unread(outcome)
     }
 
     /// Fails with the unread-target error where `found` ends on a link whose
@@ -416,16 +561,7 @@ impl FsView for ReplayFs<'_> {
     }
 
     fn canonicalize(&self, path: &Path, root: &DestDir) -> io::Result<Containment> {
-        let outcome = self
-            .overlay
-            .canonicalize(path, root)
-            .and_then(|containment| {
-                if let Containment::Within(found) = &containment {
-                    self.require_read(found)?;
-                }
-                Ok(containment)
-            });
-        self.note_unread(outcome)
+        self.canonicalize_charging(path, root, &LinkSteps::default())
     }
 
     fn follow_link_target(
@@ -433,10 +569,11 @@ impl FsView for ReplayFs<'_> {
         path: &Path,
         start: &Path,
         root: &DestDir,
+        steps: &LinkSteps,
     ) -> io::Result<Followed> {
         let outcome = self
             .overlay
-            .follow_link_target(path, start, root)
+            .follow_link_target(path, start, root, steps)
             .and_then(|followed| {
                 if let Followed::Within(found) = &followed {
                     self.require_read(found)?;
@@ -490,14 +627,26 @@ struct DryRun<'a> {
     config: &'a SecurityConfig,
     root: &'a PinnedRoot,
     /// Kept by a run that keeps what exists only.
-    named_dirs: Option<NamedDirs>,
+    named_dirs: Option<NamedDirs<'a>>,
     policy: OccupantPolicy,
-    collisions: Collisions,
     claims: LandingClaims,
+    /// The rule of the destination's volume.
+    destination_rule: NameRule,
+    /// The rule of each directory asked for a volume mounted there.
+    mounted: RefCell<HashMap<PathBuf, Option<NameRule>>>,
+    /// Whether the archive alone refuses each entry for a name too long, read
+    /// on the first such error.
+    too_long: Option<Vec<bool>>,
+    /// The collision marks, keyed by folded place, of a run that keeps them.
+    marks: Option<Marks>,
+    /// The symlinks followed to the hardlink target being opened.
+    followed: RefCell<Option<Vec<PathBuf>>>,
     /// What the run made, at the places it lands on.
     tree: VirtualTree,
     /// Parents that resolved to a directory, by their spelling.
     parents: HashMap<PathBuf, PathBuf>,
+    /// The directories the run made, below which the destination holds nothing.
+    unmade: HashSet<PathBuf>,
     /// The first entry that was placed although it was not decided.
     doubt: Option<Doubt>,
     /// An entry whose place is unknown, after which nothing but a symlink
@@ -525,28 +674,48 @@ struct Deferred {
 
 impl<'a> DryRun<'a> {
     fn new(
+        manifest: &ArchiveManifest,
         config: &'a SecurityConfig,
         root: &'a PinnedRoot,
         existing: ExistingFiles,
         budget: &'a LookupBudget,
     ) -> Self {
-        let names = NameRule::of_volume(root.dest().as_path());
+        let dest = root.dest().as_path();
+        let names = hint_rule(manifest, config, dest);
+        // Only a hardlink consults the claims and the marks, so a run of an
+        // archive with none keeps neither.
+        let hardlinks = if manifest
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry.kind, ManifestEntryKind::Hardlink { .. }))
+        {
+            config.allowed.hardlinks
+        } else {
+            Admit::Refuse
+        };
+        let destination_rule = NameRule::of_volume(dest);
         Self {
             config,
             root,
-            named_dirs: NamedDirs::of(existing, names),
+            named_dirs: NamedDirs::of(existing, names, dest),
             policy: OccupantPolicy::new(existing, config.repeated_paths),
-            collisions: Collisions::of(config.allowed.hardlinks, &config.selection),
-            claims: LandingClaims::new(config.allowed.hardlinks, &config.selection)
-                .folding_as(names),
+            destination_rule,
+            mounted: RefCell::default(),
+            too_long: None,
+            marks: (Collisions::of(hardlinks, &config.selection) == Collisions::Tracked)
+                .then(Marks::default),
+            followed: RefCell::default(),
+            claims: LandingClaims::new(hardlinks, &config.selection).folding_as(names),
             tree: VirtualTree::new(
                 &VirtualRoot::new(),
-                PathModel::Host,
+                LandingLimits::of(PathModel::Host, config),
                 NodeBudget::from_config(config),
                 CollisionRecording::Discard,
             )
-            .folding_as(names),
+            .folding_as(destination_rule)
+            .judging_mounts(dest),
             parents: HashMap::new(),
+            unmade: HashSet::new(),
             doubt: None,
             lost: None,
             makes_links: false,
@@ -560,11 +729,106 @@ impl<'a> DryRun<'a> {
             // The tree holds only what the run wrote, so what it holds at an
             // occupied path has replaced the occupant.
             overlay: Overlay::new(dest, &self.tree, Some(ExistingFiles::Overwrite))
-                .within(self.budget),
+                .within(self.budget)
+                .recording(&self.followed),
             dest,
             config: self.config,
             root: self.root,
             unjudged: Cell::new(None),
+        }
+    }
+
+    /// The first pass over the listed entries, then over `unlisted`. A doubt
+    /// leaves later places unknown, so it ends the pass without a refusal.
+    fn prefix_refusal(
+        mut self,
+        manifest: &ArchiveManifest,
+        unlisted: Option<(&UnlistedEntry, &ArchiveError)>,
+    ) -> Option<ArchiveError> {
+        let entries = manifest.entries();
+        self.makes_links = entries
+            .iter()
+            .any(|entry| matches!(entry.kind, ManifestEntryKind::Symlink { .. }));
+        let mut deferred = Vec::new();
+        for (position, entry) in entries.iter().enumerate() {
+            let size = manifest.declared_size(position, entry);
+            if let Err(error) = self.first_pass(entry, size, &mut deferred) {
+                return self
+                    .doubt_of(manifest, position, &error)
+                    .is_none()
+                    .then_some(error);
+            }
+            if let Some(dirs) = &mut self.named_dirs {
+                dirs.note(entry, self.config);
+            }
+        }
+        let (unlisted, stopped_on) = unlisted?;
+        // The listing reads no destination, so a name it stopped on for its
+        // length is too long in the archive itself.
+        self.unlisted(unlisted, stopped_on).err().filter(|error| {
+            Doubt::of(error).is_none() || (is_too_long(error) && is_too_long(stopped_on))
+        })
+    }
+
+    /// The doubt `error`, raised for the entry at `position`, stands for.
+    ///
+    /// A name too long for the host is a verdict only where the archive alone
+    /// gives it: the replay also resolves by absolute path, which can be too
+    /// long only once joined to the destination, and extraction never resolves
+    /// that.
+    fn doubt_of(
+        &mut self,
+        manifest: &ArchiveManifest,
+        position: usize,
+        error: &ArchiveError,
+    ) -> Option<Doubt> {
+        let doubt = Doubt::of(error)?;
+        if !is_too_long(error) {
+            return Some(doubt);
+        }
+        let config = self.config;
+        let too_long = self.too_long.get_or_insert_with(|| {
+            manifest
+                .judgements(config, VolumeIdentity::default())
+                .map(|(_, judged)| judged.is_err_and(|refusal| is_too_long(&refusal)))
+                .collect()
+        });
+        (too_long.get(position) != Some(&true)).then_some(doubt)
+    }
+
+    /// The name, compression ratio and link policy checks extraction makes on
+    /// the entry the listing stopped inside, before it charges its quota or
+    /// reads its target; `stopped_on` is the error the listing stopped on.
+    fn unlisted(&self, entry: &UnlistedEntry, stopped_on: &ArchiveError) -> Result<()> {
+        let Some(unvetted) = self.route(&entry.path, entry.shape)? else {
+            return Ok(());
+        };
+        let landing = unvetted.as_path();
+        check_entry_name_limits(
+            PathModel::Host,
+            landing,
+            entry.shape == EntryShape::File,
+            self.config,
+        )?;
+        let view = self.view();
+        let vet_parents =
+            || view.vet_unwritten_parents(&LandingName::of_unvetted(&unvetted), view.dest);
+        match entry.shape {
+            EntryShape::Link(LinkKind::Symlink) => {
+                entry.size.check_ratio(self.config)?;
+                require_symlinks_allowed(self.config)
+            }
+            EntryShape::Link(LinkKind::Hardlink) => require_hardlinks_allowed(self.config),
+            EntryShape::File if !is_extension_allowed(landing, self.config) => vet_parents(),
+            // Extraction reserves a file's quota before its ratio, so a quota
+            // refusal of the listing stands.
+            EntryShape::File | EntryShape::Directory
+                if !matches!(stopped_on, ArchiveError::QuotaExceeded { .. }) =>
+            {
+                vet_parents()?;
+                entry.size.check_ratio(self.config)
+            }
+            EntryShape::File | EntryShape::Directory => Ok(()),
         }
     }
 
@@ -588,7 +852,7 @@ impl<'a> DryRun<'a> {
                 )
             };
             if let Err(error) = judged {
-                match Doubt::of(&error) {
+                match self.doubt_of(manifest, position, &error) {
                     Some(doubt) => {
                         self.lost.get_or_insert(doubt);
                     }
@@ -619,11 +883,13 @@ impl<'a> DryRun<'a> {
 
     /// The name of `entry` after the selection and the rewrite; `None` when the
     /// run does not write it.
-    fn route<'e>(&self, entry: &'e ArchiveEntry) -> Result<Option<Unvetted<'e, Resolved>>> {
-        let shape = entry.kind.shape();
-        EntryPath::of(&entry.path).require_directory_root(shape.node_kind())?;
-        let original =
-            SafePath::<Resolved>::original_name(&entry.path, self.config, PathModel::Host)?;
+    fn route<'e>(
+        &self,
+        path: &'e Path,
+        shape: EntryShape,
+    ) -> Result<Option<Unvetted<'e, Resolved>>> {
+        EntryPath::of(path).require_directory_root(shape.node_kind())?;
+        let original = SafePath::<Resolved>::original_name(path, self.config, PathModel::Host)?;
         let run = SelectionRun {
             selection: &self.config.selection,
             hits: None,
@@ -646,7 +912,7 @@ impl<'a> DryRun<'a> {
         size: EntrySize,
         deferred: &mut Vec<Deferred>,
     ) -> Result<()> {
-        let routed = self.route(entry);
+        let routed = self.route(&entry.path, entry.kind.shape());
         // Whether a link with an unread target admits an entry that is not
         // written is unknown; a symlink entry below one is refused all the
         // same.
@@ -697,6 +963,10 @@ impl<'a> DryRun<'a> {
                 };
                 if let Some(doubt) = unjudged {
                     self.doubt.get_or_insert(doubt);
+                }
+                if let Some(plan) = &plan {
+                    let target = plan.extracted().map(HardlinkTarget::as_path);
+                    self.claims.claim_hardlink(&landing, target);
                 }
                 deferred.push(Deferred {
                     link: landing,
@@ -763,16 +1033,20 @@ impl<'a> DryRun<'a> {
         if let Some(found) = self.parents.get(dir) {
             if found != dir {
                 let tail = entry.strip_prefix(dir).unwrap_or_else(|_| Path::new(""));
-                projected_landing_within_limits(PathModel::Host, found, tail)?;
+                let limits = LandingLimits::of(PathModel::Host, self.config);
+                projected_landing_within_limits(limits, found, tail)?;
             }
             return Ok(found.clone());
         }
-        let Reached { dir: at, missing } = self.view().walk(dir, entry, Missing::Create)?;
+        let Reached {
+            dir: at, missing, ..
+        } = self.view().walk(dir, entry, Missing::Create)?;
         let resolved = if missing.is_empty() {
             at
         } else {
             let made = at.join(missing);
             self.insert(made.clone(), Node::Dir)?;
+            self.unmade.insert(made.clone());
             made
         };
         self.parents.insert(dir.to_path_buf(), resolved.clone());
@@ -787,21 +1061,80 @@ impl<'a> DryRun<'a> {
         if let Some(name) = landing.file_name() {
             at.push(name);
         }
-        let held = self.view().overlay.held(&at)?;
+        let below_made = at.parent().is_some_and(|dir| self.unmade.contains(dir));
+        let overlay = self.view().overlay;
+        let held = if below_made {
+            overlay.delivered(&at)?
+        } else {
+            overlay.held(&at)?
+        };
         Ok((at, held))
+    }
+
+    /// The key the marks hold the place `at` under: each name as the volume of
+    /// its directory compares it.
+    fn key(&self, at: &Path) -> PathBuf {
+        let mut dir = PathBuf::new();
+        let mut rule = self.destination_rule;
+        at.components()
+            .map(|component| {
+                let name = component.as_os_str();
+                let key = rule.name_key(name).into_owned();
+                dir.push(name);
+                rule = self.rule_in(&dir, rule);
+                key
+            })
+            .collect()
+    }
+
+    /// The rule of the names in `dir`, which lies in a directory of rule
+    /// `above`.
+    fn rule_in(&self, dir: &Path, above: NameRule) -> NameRule {
+        *self
+            .mounted
+            .borrow_mut()
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| NameRule::of_mount(&self.root.dest().as_path().join(dir)))
+            .as_ref()
+            .unwrap_or(&above)
+    }
+
+    /// Marks `at` as a place several entries landed on.
+    fn mark(&mut self, at: &Path) {
+        let key = self.key(at);
+        if let Some(marks) = &mut self.marks {
+            marks.mark(FileIdentity::Unknown, &key);
+        }
+    }
+
+    /// Marks what an entry was skipped over at `at`, unless it is a directory
+    /// or the run did not make it. Returns whether it marked.
+    fn mark_skipped(&mut self, at: &Path, held: &Held, by: OccupiedBy) -> bool {
+        let marks = self.marks.is_some()
+            && by == OccupiedBy::Archive
+            && occupant(held) != Occupant::Directory;
+        if marks {
+            self.mark(at);
+        }
+        marks
     }
 
     fn insert(&mut self, at: PathBuf, node: Node) -> Result<()> {
         if at.is_empty() {
             return Ok(());
         }
+        let key = self.key(&at);
+        if let Some(marks) = &mut self.marks {
+            marks.forget(FileIdentity::Unknown, &key);
+        }
         let at = SafePath::<Resolved>::from_normalized(at)?;
         match self.tree.check_landing(&at, node) {
             // A file or link that replaces an occupant is what the run does.
             Ok(()) | Err(PlaceError::Conflict(_)) => Ok(()),
-            Err(PlaceError::Budget(_) | PlaceError::LandingTooLong) => Err(ArchiveError::Io(
-                io::Error::other("the replay tree is full"),
-            )),
+            Err(PlaceError::Budget(_)) => Err(ArchiveError::Io(io::Error::other(
+                "the replay tree is full",
+            ))),
+            Err(PlaceError::Landing(refusal)) => Err(refusal.into()),
         }
     }
 
@@ -837,7 +1170,12 @@ impl<'a> DryRun<'a> {
         let view = self.view();
         let parent = landing.parent().unwrap_or_else(|| Path::new(""));
         // A parent the run cannot open is refused by the walk that follows.
-        let Ok(Reached { mut dir, missing }) = view.walk(parent, landing, Missing::Vet) else {
+        let Ok(Reached {
+            mut dir,
+            missing,
+            steps,
+        }) = view.walk(parent, landing, Missing::Vet)
+        else {
             return Ok(());
         };
         let Some(name) = landing.file_name().filter(|_| missing.is_empty()) else {
@@ -862,7 +1200,7 @@ impl<'a> DryRun<'a> {
             return Err(OccupiedSite::Host(self.root).refuse(landing, Some(found), by));
         }
         let dest = self.root.dest();
-        match view.canonicalize(&dest.as_path().join(&dir), dest) {
+        match view.canonicalize_charging(&dest.as_path().join(&dir), dest, &steps) {
             Ok(Containment::Within(target)) if view.is_dir(&target) => Ok(()),
             Err(error) if is_unread_target_error(&error) => Err(error.into()),
             Ok(_) | Err(_) => Err(replaces_symlink(landing, by)),
@@ -912,11 +1250,16 @@ impl<'a> DryRun<'a> {
         self.claims.claim(landing);
         size.check_ratio(self.config)?;
         let (at, held) = self.place(landing)?;
+        let mut collided = false;
         if let Some((held, by)) = held {
             let found = occupant(&held);
             match self.on_occupant(EntryShape::File, landing, found, by)? {
-                OccupantAction::Skip => return Ok(()),
+                OccupantAction::Skip => {
+                    self.mark_skipped(&at, &held, by);
+                    return Ok(());
+                }
                 OccupantAction::Replace(_) => {
+                    collided = by == OccupiedBy::Archive;
                     if let Some(kept) = KeptOccupant::of(found) {
                         return Err(kept_occupant_refusal(
                             kept,
@@ -928,7 +1271,10 @@ impl<'a> DryRun<'a> {
                 }
             }
         }
-        self.insert(at, Node::File)?;
+        self.insert(at.clone(), Node::File)?;
+        if collided {
+            self.mark(&at);
+        }
         self.claims.note_written(landing);
         Ok(())
     }
@@ -966,13 +1312,20 @@ impl<'a> DryRun<'a> {
         let target = target.path();
         self.claims.claim_symlink(landing, target);
         let (at, held) = self.place(landing)?;
+        let mut collided = false;
         if let Some((held, by)) = held {
             let found = occupant(&held);
             let shape = EntryShape::Link(LinkKind::Symlink);
             let action = self.on_occupant(shape, landing, found, by)?;
             let OccupantAction::Replace(_) = action else {
+                // Two symlinks with one target are one entry twice.
+                if !matches!((&held, target), (Held::Symlink(standing), Some(target)) if standing == target)
+                {
+                    self.mark_skipped(&at, &held, by);
+                }
                 return Ok(());
             };
+            collided = found == Occupant::File && by == OccupiedBy::Archive;
             match found {
                 Occupant::Symlink => {
                     // Whether an unread target equals the standing one is
@@ -1002,7 +1355,11 @@ impl<'a> DryRun<'a> {
                 Occupant::File => {}
             }
         }
-        self.insert(at, link_node(target))
+        self.insert(at.clone(), link_node(target))?;
+        if collided {
+            self.mark(&at);
+        }
+        Ok(())
     }
 
     /// Where `target`, named by the hardlink `link`, leads right now.
@@ -1013,7 +1370,7 @@ impl<'a> DryRun<'a> {
         match view.unjudged.get() {
             Some(Doubt::UnreadLink) => return Err(unread_target_error().into()),
             // A file in the way leaves nothing to open either way.
-            Some(Doubt::Io | Doubt::Collision) | None => {}
+            Some(Doubt::Io) | None => {}
         }
         let resolved = resolved
             .map_err(|refusal| refusal.into_link_error(link, target, LinkKind::Hardlink))?;
@@ -1079,10 +1436,68 @@ impl<'a> DryRun<'a> {
         }
     }
 
+    /// Whether `landing` and `target` name one file of the replayed run.
+    fn names_one_file(&self, landing: &Path, target: &Path) -> bool {
+        let view = self.view();
+        let is_file = |path: &Path| {
+            let plain = without_current_dirs(path);
+            matches!(strict_parents(&view, &plain), Ok(Parents::Directories))
+                && matches!(view.overlay.held(&plain), Ok(Some((Held::File, _))))
+        };
+        self.key(landing) == self.key(target) && is_file(landing) && is_file(target)
+    }
+
+    /// Fails where several entries map to `target`, asked before it is opened
+    /// as the write phase asks.
+    fn require_unambiguous(&self, link: &Path, target: &Path) -> Result<()> {
+        let unread = Cell::new(false);
+        let follow = |path: &Path| match self.standing_path(link, path) {
+            Ok(found) => Some(found),
+            Err(error) => {
+                if Doubt::of(&error) == Some(Doubt::UnreadLink) {
+                    unread.set(true);
+                }
+                None
+            }
+        };
+        let judged = self.claims.require_unambiguous(
+            link,
+            target,
+            &DiskLinks::Standing {
+                follow: &follow,
+                same_file: &|landing, path| self.names_one_file(landing, path),
+            },
+        );
+        judged.map_err(|error| {
+            if unread.get() {
+                unread_target_error().into()
+            } else {
+                error
+            }
+        })
+    }
+
+    /// The symlinks `followed` to a hardlink target, as the marks see them.
+    fn trail(&mut self, followed: &[PathBuf]) -> Trail {
+        let keys: Vec<PathBuf> = followed.iter().map(|link| self.key(link)).collect();
+        let Some(marks) = &mut self.marks else {
+            return Trail::default();
+        };
+        marks.begin_walk();
+        for key in keys {
+            marks.follow(FileIdentity::Unknown, &key);
+        }
+        marks.end_walk()
+    }
+
     /// The second pass: the hardlink at `link` under `plan`.
     fn hardlink(&mut self, link: &Path, plan: &HardlinkPlan) -> Result<()> {
         let target = plan.require_extracted()?;
-        let (landing, kind, by) = self.open_target(link, target)?;
+        self.require_unambiguous(link, target.as_path())?;
+        *self.followed.borrow_mut() = self.marks.is_some().then(Vec::new);
+        let opened = self.open_target(link, target);
+        let followed = self.followed.take().unwrap_or_default();
+        let (landing, kind, by) = opened?;
         self.claims.require_written(
             link,
             target.as_path(),
@@ -1091,11 +1506,27 @@ impl<'a> DryRun<'a> {
             || by == OccupiedBy::Archive,
             |_| false,
         )?;
+        let trail = self.trail(&followed);
+        let source_key = self.key(&landing);
+        let collided = self
+            .marks
+            .as_ref()
+            .is_some_and(|marks| marks.holds(FileIdentity::Unknown, &source_key));
+        if kind == OpenedKind::Regular && (trail.crossed_collision() || collided) {
+            return Err(ambiguous_target(link, target.as_path()));
+        }
         if kind == OpenedKind::Directory {
             return Err(Malformation::HardlinkTargetDirectory {
                 target: target.as_path().to_path_buf(),
             }
             .into());
+        }
+        if let Some(marks) = &mut self.marks {
+            let source = LinkSource {
+                link: link.to_path_buf(),
+                target: target.as_path().to_path_buf(),
+            };
+            marks.note_source(FileIdentity::Unknown, &source_key, &trail, &source);
         }
         self.vet_spelled(&SafePath::<Resolved>::original_name(
             link,
@@ -1107,7 +1538,20 @@ impl<'a> DryRun<'a> {
             let found = occupant(&held);
             let shape = EntryShape::Link(LinkKind::Hardlink);
             match self.on_occupant(shape, link, found, by)? {
-                OccupantAction::Skip => {}
+                OccupantAction::Skip => {
+                    let key = self.key(&at);
+                    let own_target = (FileIdentity::Unknown, source_key.as_path());
+                    // Over its own target a hardlink repeats what it finds.
+                    if !trail.passes(FileIdentity::Unknown, &key, own_target)
+                        && self.mark_skipped(&at, &held, by)
+                        && let Some(source) = self
+                            .marks
+                            .as_ref()
+                            .and_then(|marks| marks.source_of(FileIdentity::Unknown, &key))
+                    {
+                        return Err(ambiguous_target(&source.link, &source.target));
+                    }
+                }
                 OccupantAction::Replace(permit) => {
                     return Err(refuse_hardlink_replace(
                         permit,
@@ -1122,26 +1566,64 @@ impl<'a> DryRun<'a> {
             self.insert(at, Node::File)?;
             self.claims.note_written(link);
         }
-        if self.collisions == Collisions::Tracked {
-            self.doubt.get_or_insert(Doubt::Collision);
-        }
         Ok(())
     }
 }
 
-/// Whether some hardlink entry's target is not certainly a file the run writes
-/// before it makes the link, so only a replay can tell.
+/// Whether another entry writes where a hardlink lands, under the names
+/// `names` compares. Such a link is refused or skipped as the run goes.
+fn hardlink_over_another_entry(
+    manifest: &ArchiveManifest,
+    config: &SecurityConfig,
+    names: NameRule,
+) -> bool {
+    let written = |entry: &ArchiveEntry| {
+        routed(entry, config, |landing, left_out| {
+            (!left_out).then(|| folded_path(names, landing.as_path()))
+        })
+        .flatten()
+    };
+    let is_hardlink =
+        |entry: &&ArchiveEntry| matches!(entry.kind, ManifestEntryKind::Hardlink { .. });
+    let mut claims: HashMap<PathBuf, usize> = manifest
+        .entries()
+        .iter()
+        .filter(is_hardlink)
+        .filter_map(written)
+        .map(|landing| (landing, 0))
+        .collect();
+    !claims.is_empty()
+        && manifest
+            .entries()
+            .iter()
+            .filter_map(written)
+            .any(|landing| {
+                claims.get_mut(&landing).is_some_and(|count| {
+                    *count = count.saturating_add(1);
+                    *count > 1
+                })
+            })
+}
+
+/// Whether only a replay can tell what some hardlink entry does: another entry
+/// writes where it lands, or its target is not certainly a file the run writes
+/// before it makes the link.
 ///
 /// `landings` are what the listing says extraction creates; `declared` is the
-/// existing-files policy the caller declared.
+/// existing-files policy the caller declared; `names` are compared as the
+/// volumes of the destination may.
 pub(super) fn hardlink_in_doubt(
     manifest: &ArchiveManifest,
     landings: &[crate::inspection::Landing<'_>],
     config: &SecurityConfig,
     declared: Option<ExistingFiles>,
+    names: NameRule,
 ) -> bool {
     if !config.allowed.hardlinks.is_allowed() {
         return false;
+    }
+    if hardlink_over_another_entry(manifest, config, names) {
+        return true;
     }
     let mut files: Option<HashSet<&Path>> = None;
     manifest.entries().iter().any(|entry| {
@@ -1330,5 +1812,49 @@ fn maker(by: OccupiedBy) -> Maker {
     match by {
         OccupiedBy::Archive => Maker::Run,
         OccupiedBy::Existing => Maker::Foreign,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::assert_matches;
+
+    #[cfg(unix)]
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listed_prefix_out_of_lookups_names_no_refusal() {
+        use crate::ArchiveType;
+        use crate::listed::destination::open_destination;
+
+        let dest = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/", dest.path().join("x")).unwrap();
+        let config = SecurityConfig::default().with_allow_symlinks(true);
+        let root = open_destination(dest.path()).unwrap().unwrap();
+        let mut manifest = ArchiveManifest::new(ArchiveType::Tar);
+        let link = ManifestEntryKind::Symlink {
+            target: LinkTarget::Recorded("x".into()),
+        };
+        manifest
+            .add_entry(ArchiveEntry::new("l".into(), link))
+            .unwrap();
+        let refusal = |budget: LookupBudget| {
+            replay_prefix_within(
+                &manifest,
+                &config,
+                &root,
+                ExistingFiles::Skip,
+                None,
+                &budget,
+            )
+        };
+
+        assert_matches!(
+            refusal(LookupBudget::for_listing(manifest.entries(), &config)),
+            Some(ArchiveError::SymlinkEscape { .. })
+        );
+        assert_matches!(refusal(LookupBudget::new(0)), None);
     }
 }

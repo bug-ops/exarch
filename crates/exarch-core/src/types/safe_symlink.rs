@@ -8,7 +8,7 @@ use crate::config::Landing;
 use crate::config::LinkSite;
 use crate::formats::handle_resolution::Refusal;
 use crate::security::fs_view::LinkKind;
-use crate::security::fs_view::PathModel;
+use crate::security::fs_view::LinkSteps;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -82,8 +82,8 @@ impl SafeSymlink {
     /// 3. Reject a target containing a `Prefix` or `RootDir` component (e.g.
     ///    Windows `C:\` or `C:foo` drive-relative paths), then validate the
     ///    target is relative (reject absolute symlinks)
-    /// 4. Check target components against banned components and
-    ///    `max_path_depth`
+    /// 4. Check target components against banned components, and hold its names
+    ///    and its `..`, counted separately, to `max_path_depth`
     /// 5. Verify the link's parent directory chain contains no symlinks (TOCTOU
     ///    protection)
     /// 6. Resolve target against the link's parent directory, following any
@@ -107,7 +107,8 @@ impl SafeSymlink {
     /// - Target is empty or contains NUL bytes
     /// - Target is an absolute path, or contains a Windows drive/UNC prefix
     ///   component
-    /// - Target contains a banned path component or exceeds `max_path_depth`
+    /// - Target contains a banned path component, or holds more names or more
+    ///   `..` than `max_path_depth`
     /// - Resolved target escapes the destination directory
     ///
     /// # Examples
@@ -238,16 +239,7 @@ impl<P: ParentCheck> SafeSymlink<P> {
             link,
             kind: LinkKind::Symlink,
         };
-        let target_depth = check_target_components(target, site, view.path_model(), config)?;
-
-        // Validate target depth against max_path_depth
-        if target_depth > config.max_path_depth.get() {
-            return Err(Violation::SymlinkTargetDepth {
-                depth: target_depth,
-                max: config.max_path_depth.get(),
-            }
-            .into());
-        }
+        check_target_components(target, site, LinkBase::LinkDirectory, root, config, view)?;
 
         // 3-4. Verify the parent directory chain (not the link itself, which
         // extraction skips or replaces) contains no symlinks, and resolve the
@@ -360,23 +352,72 @@ pub(crate) fn require_symlinks_allowed(config: &SecurityConfig) -> Result<()> {
         .ok_or_else(|| Violation::LinksNotAllowed(LinkKind::Symlink).into())
 }
 
-/// Checks every normal component of a link target against the path model and
-/// the banned components, and returns how many there are.
-pub(crate) fn check_target_components(
+/// Checks the components of a link target before it is resolved.
+///
+/// Every normal component passes the path model of `view` and the banned
+/// components. A target whose leading `..` alone leave the root is then refused
+/// as the escape it is. Any other target holds no more names, and no more `..`,
+/// than the depth limit, each counted on its own.
+pub(crate) fn check_target_components<V: FsView>(
     target: &Path,
     site: LinkSite<'_>,
-    model: PathModel,
+    base: LinkBase,
+    root: &V::Root,
     config: &SecurityConfig,
-) -> Result<usize> {
-    let mut count = 0_usize;
+    view: &V,
+) -> Result<()> {
+    let model = view.path_model();
+    let mut names = 0_usize;
+    let mut parents = 0_usize;
     for component in target.components() {
-        if let std::path::Component::Normal(comp) = component {
-            count = count.saturating_add(1);
-            check_component_for(model, comp, config)?;
-            config.check_component(comp, Landing::Link(site))?;
+        match component {
+            std::path::Component::Normal(comp) => {
+                names = names.saturating_add(1);
+                check_component_for(model, comp, config)?;
+                config.check_component(comp, Landing::Link(site))?;
+            }
+            std::path::Component::ParentDir => parents = parents.saturating_add(1),
+            _ => {}
         }
     }
-    Ok(count)
+    let max = config.max_path_depth.get();
+    // The most `..` a target can start with and stay inside: the directory of
+    // a link is within the depth limit, the root has no parent at all.
+    let allowed_climb = match base {
+        LinkBase::LinkDirectory => max,
+        LinkBase::Destination => 0,
+    };
+    let climb = target
+        .components()
+        .skip_while(|component| matches!(component, std::path::Component::CurDir))
+        .take_while(|component| matches!(component, std::path::Component::ParentDir))
+        .count();
+    if climb > allowed_climb {
+        // Only the run that leaves is resolved, so a parent that blocks the
+        // link is still named first.
+        let leaving: PathBuf = std::iter::repeat_n(
+            std::path::Component::ParentDir,
+            allowed_climb.saturating_add(1),
+        )
+        .collect();
+        view.resolve_link_target(site.link, &leaving, base, root)
+            .map_err(|refusal| refusal.into_link_error(site.link, target, site.kind))?;
+        let path = site.link.to_path_buf();
+        return Err(match site.kind {
+            LinkKind::Symlink => ArchiveError::SymlinkEscape { path },
+            LinkKind::Hardlink => ArchiveError::HardlinkEscape { path },
+        });
+    }
+    let depth = names.max(parents);
+    if depth > max {
+        return Err(Violation::LinkTargetDepth {
+            kind: site.kind,
+            depth,
+            max,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 /// Returns `true` when `target` contains a `Prefix` or `RootDir` component.
@@ -517,6 +558,7 @@ fn resolve_through_symlinks_in<V: FsView>(
     let dest = root.as_path();
     let mut current = start.to_path_buf();
     let mut lost = false;
+    let steps = LinkSteps::default();
 
     for component in target.components() {
         match component {
@@ -526,7 +568,7 @@ fn resolve_through_symlinks_in<V: FsView>(
                 // operates on the real filesystem topology
                 // rather than the string representation.
                 if !lost && probe_is_symlink(view, &current)? == Some(true) {
-                    current = canonical_within(view, &current, start, root, &mut lost)?;
+                    current = canonical_within(view, &current, start, root, &steps, &mut lost)?;
                 }
                 lost = lost || !(start.starts_with(&current) || view.is_dir(&current));
                 if !current.pop() {
@@ -539,7 +581,7 @@ fn resolve_through_symlinks_in<V: FsView>(
                 // Resolve the component immediately if it is a symlink so that
                 // any subsequent `..` steps use the real resolved path.
                 if !lost && probe_is_symlink(view, &current)? == Some(true) {
-                    current = canonical_within(view, &current, start, root, &mut lost)?;
+                    current = canonical_within(view, &current, start, root, &steps, &mut lost)?;
                 }
             }
             _ => {
@@ -566,9 +608,10 @@ fn canonical_within<V: FsView>(
     current: &Path,
     start: &Path,
     root: &V::Root,
+    steps: &LinkSteps,
     lost: &mut bool,
 ) -> std::result::Result<PathBuf, Refusal> {
-    match view.follow_link_target(current, start, root) {
+    match view.follow_link_target(current, start, root, steps) {
         Ok(Followed::Within(canonical)) => Ok(canonical),
         Ok(Followed::Absent(at)) => {
             *lost = true;
@@ -977,6 +1020,39 @@ mod tests {
 
         let result = SafeSymlink::validate(&link, &target, &dest, &config);
         assert_matches!(result, Err(ArchiveError::SymlinkEscape { .. }));
+    }
+
+    #[test]
+    fn a_target_that_climbs_out_first_is_an_escape_whatever_its_length() {
+        let (_temp, dest) = create_test_dest();
+        let mut config = create_config_with_symlinks().with_allow_hardlinks(true);
+        config.max_path_depth = crate::non_zero!(3);
+        let link = SafePath::validate(&PathBuf::from("a/b/link"), &dest, &config)
+            .expect("link path should be valid");
+        let symlink = |target: &str| {
+            SafeSymlink::validate(&link, Path::new(target), &dest, &config).map(drop)
+        };
+        let hardlink = |target: &str| {
+            crate::security::hardlink::validate_hardlink(&link, Path::new(target), &dest, &config)
+                .map(drop)
+        };
+
+        assert_matches!(
+            symlink("./../../../../f"),
+            Err(ArchiveError::SymlinkEscape { .. })
+        );
+        assert_matches!(
+            hardlink("../a/b/c/d"),
+            Err(ArchiveError::HardlinkEscape { .. })
+        );
+        for padded in [symlink("a/../../../../f"), hardlink("a/../b/c/d")] {
+            assert_matches!(
+                padded,
+                Err(ArchiveError::SecurityViolation {
+                    kind: Violation::LinkTargetDepth { .. }
+                })
+            );
+        }
     }
 
     // Test for symlink with banned target component

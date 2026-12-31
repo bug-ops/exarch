@@ -943,6 +943,30 @@ fn a_case_variant_target_stays_in_step_with_extraction_under_a_strip() {
     }
 }
 
+/// A case variant of a link's landing is its own target also where only other
+/// hardlinks fill that landing, or an entry of any kind claims it too.
+#[test]
+fn a_case_variant_of_a_landing_no_symlink_claims_is_judged_alike_in_every_order() {
+    if !volume_follows_platform_case() {
+        return;
+    }
+    let links = [
+        hard("x/a", "y/A"),
+        hard("x/a", "x/g"),
+        hard("x/a", "x/a"),
+        file("x/g"),
+    ];
+    let claims = [file as fn(&str) -> Item, dir, |name| sym(name, "g")]
+        .into_iter()
+        .flat_map(|claim| ["x/a", "x/A"].map(claim));
+    for extra in std::iter::once(None).chain(claims.map(Some)) {
+        let items: Vec<Item> = links.iter().cloned().chain(extra).collect();
+        for order in permutations(&items) {
+            assert_eq!(stripped_disagreement(&order), None, "{order:?}");
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(Config { cases: 96, ..property() })]
 

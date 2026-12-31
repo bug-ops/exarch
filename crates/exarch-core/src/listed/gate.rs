@@ -11,6 +11,8 @@
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
+use std::mem::Discriminant;
+use std::mem::discriminant;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -24,6 +26,7 @@ use sevenz_rust2::EncoderMethod;
 
 use super::destination::Forecast;
 use super::destination::Judged;
+use super::destination::check_listed;
 use super::destination::judge;
 use super::dry_run::Doubt;
 use super::dry_run::hardlink_in_doubt;
@@ -50,6 +53,7 @@ use crate::SecurityConfig;
 use crate::StripComponents;
 use crate::Violation;
 use crate::error::Malformation;
+use crate::security::fs_view::NameRule;
 use crate::testkit::raw_zip::RawEntry;
 use crate::testkit::raw_zip::RawZip;
 use crate::types::safe_path::names_a_directory;
@@ -678,6 +682,9 @@ fn excused_late_error(error: &ArchiveError) -> Option<&'static str> {
 struct Observed {
     listed: ListedArchive,
     judged: Judged,
+    /// What [`check_listed`] refuses with, after the precedence a 7z file
+    /// table has over the verdict.
+    refusal: Option<ArchiveError>,
     runs: Vec<Ran>,
 }
 
@@ -713,6 +720,7 @@ fn observe(case: &Case, label: &str, dir: &Path) -> Option<Observed> {
         listed.existing_files,
     )
     .unwrap();
+    let refusal = check_listed(&listed, &dest, case.check, listed.existing_files).err();
     assert!(snapshot(&dest) == before, "{label}: the check wrote");
 
     let policies: &[ExistingFiles] = match (case.check, case.declared) {
@@ -731,6 +739,7 @@ fn observe(case: &Case, label: &str, dir: &Path) -> Option<Observed> {
     Some(Observed {
         listed,
         judged,
+        refusal,
         runs,
     })
 }
@@ -838,17 +847,101 @@ fn needs_a_replay(case: &Case, listed: &ListedArchive) -> bool {
         })
 }
 
+/// Which refusal `error` is, without what it names.
+fn refusal_code(
+    error: &ArchiveError,
+) -> (Discriminant<ArchiveError>, Option<Discriminant<Violation>>) {
+    let violation = match error {
+        ArchiveError::SecurityViolation { kind } => Some(discriminant(kind)),
+        _ => None,
+    };
+    (discriminant(error), violation)
+}
+
+/// Why the check may name another refusal than the run does; `None` where it
+/// may not.
+fn other_refusal(
+    case: &Case,
+    judged: &Judged,
+    checked: &ArchiveError,
+    ran: &ArchiveError,
+) -> Option<&'static str> {
+    // Of a destination that does not exist only hardlink targets are judged.
+    if case.destination.is_none() {
+        return Some("missing_destination");
+    }
+    // The static walk names every occupied landing, which no run does.
+    if matches!(checked, ArchiveError::DestinationOccupied { .. }) {
+        return Some("every_occupied_landing");
+    }
+    if matches!(
+        judged.replayed,
+        Some(Forecast::Undecided(_) | Forecast::Disagrees)
+    ) {
+        return Some("static_verdict_stands");
+    }
+    // Known differences. The replay takes entries in listing order, which 7z
+    // extraction does not keep for links, so each can meet another first.
+    let link_refusal = |error: &ArchiveError| {
+        matches!(
+            error,
+            ArchiveError::SymlinkEscape { .. }
+                | ArchiveError::SecurityViolation {
+                    kind: Violation::SymlinkParent { .. } | Violation::ReplacesSymlink { .. },
+                }
+        )
+    };
+    let seven_z = matches!(case.format, Format::SevenStored | Format::SevenPacked);
+    if seven_z
+        && (link_refusal(checked) && link_refusal(ran)
+            || matches!(
+                (checked, ran),
+                (
+                    ArchiveError::SecurityViolation {
+                        kind: Violation::RepeatedPath { .. },
+                    },
+                    ArchiveError::SymlinkEscape { .. },
+                )
+            ))
+    {
+        return Some("known_7z_link_order");
+    }
+    // A link the run cannot resolve once made, at a place the replay already
+    // refuses.
+    if link_refusal(checked)
+        && matches!(
+            ran,
+            ArchiveError::SecurityViolation {
+                kind: Violation::LinkTargetUnresolvable(_) | Violation::SymlinkComponent { .. },
+            }
+        )
+    {
+        return Some("known_unresolvable_link");
+    }
+    None
+}
+
 /// Holds the verdict to what the runs did.
 fn check_properties(case: &Case, label: &str, observed: &Observed, tally: &mut Tally) {
     let report = |property: &str| format!("{property} {label}: {}", describe(case, observed));
     let Observed {
         listed,
         judged,
+        refusal,
         runs,
     } = observed;
     // Without a declared policy the run may be the one that overwrites.
     let primary = &runs[0];
     if let Err(error) = &judged.verdict {
+        if let Some(checked) = refusal
+            && let Some(ran) = &primary.error
+            && refusal_code(checked) != refusal_code(ran)
+        {
+            match other_refusal(case, judged, checked, ran) {
+                Some(reason) => tally.count(format!("other_refusal/{reason}")),
+                None => tally.violations.push(report("P2c")),
+            }
+        }
         if !judged.standing_refused && runs.iter().all(|ran| ran.error.is_none()) {
             if refuses_left_out_link_below_unread_link(case, listed, error) {
                 tally.count("refused_left_out_below_unread_link/completes");
@@ -872,8 +965,8 @@ fn check_properties(case: &Case, label: &str, observed: &Observed, tally: &mut T
             let reason = match other {
                 None => "no_replay",
                 Some(Forecast::Undecided(Doubt::UnreadLink)) => "unread_link",
-                Some(Forecast::Undecided(Doubt::Collision)) => "collision",
                 Some(Forecast::Undecided(Doubt::Io)) => "raw_io",
+                Some(Forecast::Disagrees) => "policy",
                 Some(Forecast::Completes | Forecast::Refuses) => "other",
             };
             if reason == "other" {
@@ -918,6 +1011,7 @@ fn count_coverage(case: &Case, observed: &Observed, tally: &mut Tally) {
         listed,
         judged,
         runs,
+        ..
     } = observed;
     let symlinks = has_symlinks(case);
     let passes = judged.verdict.is_ok();
@@ -956,7 +1050,13 @@ fn count_coverage(case: &Case, observed: &Observed, tally: &mut Tally) {
         let landings: Vec<_> = listed.manifest.landings(&listed.config).collect();
         if passes
             && runs[0].error.is_none()
-            && hardlink_in_doubt(&listed.manifest, &landings, &listed.config, case.declared)
+            && hardlink_in_doubt(
+                &listed.manifest,
+                &landings,
+                &listed.config,
+                case.declared,
+                NameRule::Host,
+            )
         {
             tally.count("symlink_free_doubt_completes");
             if case.targets.contains(&"link_inside") {

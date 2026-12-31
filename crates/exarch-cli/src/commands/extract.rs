@@ -392,6 +392,10 @@ fn advice_after_relisting(
 fn advice_after_recheck(recheck: std::result::Result<(), ArchiveError>) -> ConflictAdvice {
     match recheck {
         Ok(()) => ConflictAdvice::UseForce,
+        Err(ArchiveError::DestinationOccupied {
+            by: exarch_core::OccupiedBy::Archive,
+            ..
+        }) => ConflictAdvice::ArchiveConflict,
         Err(ArchiveError::DestinationOccupied { conflicts, .. }) => {
             ConflictAdvice::ForceCannotReplace(Unreplaced::Only(conflicts))
         }
@@ -765,6 +769,18 @@ mod tests {
             ConflictAdvice::ForceCannotReplace(Unreplaced::Only(exarch_core::OccupiedPaths::one(
                 exarch_core::OccupiedPath::new(std::path::PathBuf::from("a"), None)
             )))
+        );
+        let from_archive = ArchiveError::DestinationOccupied {
+            destination: None,
+            conflicts: exarch_core::OccupiedPaths::one(exarch_core::OccupiedPath::new(
+                std::path::PathBuf::from("x/y"),
+                None,
+            )),
+            by: exarch_core::OccupiedBy::Archive,
+        };
+        assert_eq!(
+            advice_after_recheck(Err(from_archive)),
+            ConflictAdvice::ArchiveConflict
         );
     }
 

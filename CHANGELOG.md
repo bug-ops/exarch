@@ -24,10 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Unix with symlinks allowed, `check_destination` follows a declared skip policy when deciding whether a name can be replaced (#1663).
 - `check_destination` without a declared existing-files policy can now refuse an archive that only one policy completes (#1663).
 - `exarch-cli` and `check_destination` refuse a hardlink whose target is never written before writing anything (#1663).
-- Entries that land deeper than `max_path_depth` through a symlink are refused, and hardlink targets and `..` in link targets are held to it (#PR).
-- `Violation::SymlinkTargetDepth` is now `LinkTargetDepth` with the link kind, and `Violation::LandingDepth` is added (#PR).
-- `list`, `verify` and extraction refuse a path that resolves too far through symbolic links (#PR).
-- `check_destination` and a failed `ListRequest::for_extraction_into` listing prefer the refusal extraction raises first, so some error variants and verdicts change (#PR).
+- Entries that land deeper than `max_path_depth` through a symlink are refused, and hardlink targets and `..` in link targets are held to it (#1675).
+- `Violation::SymlinkTargetDepth` is now `LinkTargetDepth` with the link kind, and `Violation::LandingDepth` is added (#1675).
+- `list`, `verify` and extraction refuse a path that resolves too far through symbolic links (#1675).
+- `check_destination` and a failed `ListRequest::for_extraction_into` listing prefer the refusal extraction raises first, so some error variants and verdicts change (#1675).
 
 ### Added
 
@@ -38,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ListRequest::for_extraction_into`: a failed listing reports the refusal an in-place extraction would raise first (#1628).
 - Python and Node: `list` and `verify` with progress for archive paths; Node also takes an `AbortSignal` (#1628).
 - Release binaries, addons and wheels embed their dependency list (`cargo auditable`) and trim build-machine paths (#1628).
-- `ExtractionOptions::preflight` and `ListedExtractOptions::preflight` check the destination before writing, also in Python and Node; off by default (#PR).
+- `ExtractionOptions::preflight` and `ListedExtractOptions::preflight` check the destination before writing, also in Python and Node; off by default (#1675).
 
 ### Changed
 
@@ -90,11 +90,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `extract --force` and `check_destination` refuse conflicts with archive symlinks and occupied parents before writing (#1663).
 - `check_destination` no longer refuses archives extraction accepts because of an unreached landing or a dangling destination link, and folds names as the destination volume does (#1663).
 - A failed listing judges link targets as the destination leaves them, including Windows short-name aliases (#1663).
-- The destination check reads 7z link targets and refuses conflicts, disallowed hardlinks and collisions before writing (#PR).
-- macOS: the destination check compares names by the case rule of each volume mounted below the destination (#PR).
-- `check_destination` of an archive with symlinks is faster (#PR).
-- `verify` no longer reports a hardlink as ambiguous under `--strip-components` when its target differs only by case and the host folds names, and `list` and `verify` of hardlinks under a strip are faster (#PR).
-- Unix: a hardlink to a file without owner read is extracted when the target is among the first 64 unreadable files of the run (#PR).
+- The destination check reads 7z link targets and refuses conflicts, disallowed hardlinks and collisions before writing (#1675).
+- macOS: the destination check compares names by the case rule of each volume mounted below the destination (#1675).
+- `check_destination` of an archive with symlinks is faster (#1675).
+- `verify` no longer reports a hardlink as ambiguous under `--strip-components` when its target differs only by case and the host folds names, and `list` and `verify` of hardlinks under a strip are faster (#1675).
+- Unix: a hardlink to a file without owner read is extracted when the target is among the first 64 unreadable files of the run (#1675).
 
 ## [0.15.0] - 2026-12-24
 

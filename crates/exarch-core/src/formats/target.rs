@@ -388,11 +388,12 @@ impl<'a> HostTarget<'a> {
         if config.allowed.hardlinks.is_allowed() {
             root.created().kept.enable();
         }
+        let core = ValidatorCore::new(config).judging_targets_on(root.dest().as_path());
         Ok(Self {
             root,
             dirs: DirWalker::new(config),
             copy_buffer: CopyBuffer::new(),
-            core: ValidatorCore::new(config),
+            core,
             config,
         })
     }

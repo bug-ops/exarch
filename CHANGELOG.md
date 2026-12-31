@@ -92,6 +92,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failed listing judges link targets as the destination leaves them, including Windows short-name aliases (#1663).
 - The destination check reads 7z link targets and refuses conflicts, disallowed hardlinks and collisions before writing (#1675).
 - macOS: the destination check compares names by the case rule of each volume mounted below the destination (#1675).
+- macOS: extraction into a case-sensitive volume no longer takes a name in another case for a hardlink target it left out or made a directory (#1675).
 - `check_destination` of an archive with symlinks is faster (#1675).
 - `verify` no longer reports a hardlink as ambiguous under `--strip-components` when its target differs only by case and the host folds names, and `list` and `verify` of hardlinks under a strip are faster (#1675).
 - Unix: a hardlink to a file without owner read is extracted when the target is among the first 64 unreadable files of the run (#1675).

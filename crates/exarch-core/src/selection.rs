@@ -1226,6 +1226,10 @@ pub(crate) struct LandingClaims {
     linked: RefCell<BTreeSet<PathBuf>>,
     /// The rule names are folded by.
     names: NameRule,
+    /// The rule of a target the run did not write as spelled, for the folded
+    /// index and the entries left out, where it is not `names`; with the
+    /// symlinks claimed under it.
+    target_names: Option<(NameRule, RefCell<Symlinks>)>,
     folded: OnceCell<RefCell<BTreeMap<PathBuf, Folded>>>,
 }
 
@@ -1252,6 +1256,7 @@ impl LandingClaims {
             hasher,
             linked: RefCell::default(),
             names: NameRule::Host,
+            target_names: None,
             folded: OnceCell::new(),
         }
     }
@@ -1261,6 +1266,29 @@ impl LandingClaims {
     pub(crate) fn folding_as(mut self, names: NameRule) -> Self {
         self.names = names;
         self
+    }
+
+    /// Judges a target the run did not write as spelled as `names` says: what
+    /// else it names, and which left-out entry it is. Symlinks are followed
+    /// and links told from their own target as before. Set before any claim.
+    #[must_use]
+    pub(crate) fn judging_targets_as(mut self, names: NameRule) -> Self {
+        if names != self.names {
+            let symlinks = Symlinks::new(self.hasher.clone());
+            self.target_names = Some((names, RefCell::new(symlinks)));
+        }
+        self
+    }
+
+    fn target_view(&self) -> (NameRule, &RefCell<Symlinks>) {
+        match &self.target_names {
+            Some((names, symlinks)) => (*names, symlinks),
+            None => (self.names, &self.symlinks),
+        }
+    }
+
+    fn target_key(&self, landing: &Path) -> PathBuf {
+        folded_path(self.target_view().0, landing)
     }
 
     /// Records that a link entry is admitted for `landing`.
@@ -1297,7 +1325,7 @@ impl LandingClaims {
     /// The folded index, built from the claims on first use; `None` where
     /// folding changes no name.
     fn folded(&self) -> Option<&RefCell<BTreeMap<PathBuf, Folded>>> {
-        self.names.folds_names().then(|| {
+        self.target_view().0.folds_names().then(|| {
             self.folded.get_or_init(|| {
                 let mut index = BTreeMap::new();
                 for (path, landed) in self.landed.borrow().iter() {
@@ -1306,10 +1334,10 @@ impl LandingClaims {
                         Landed::Written => Folded::Written(path.clone()),
                         Landed::Directory => Folded::Directory,
                     };
-                    hold(&mut index, self.folded_key(path), held);
+                    hold(&mut index, self.target_key(path), held);
                 }
                 for path in self.linked.borrow().iter() {
-                    hold(&mut index, self.folded_key(path), Folded::Link);
+                    hold(&mut index, self.target_key(path), Folded::Link);
                 }
                 RefCell::new(index)
             })
@@ -1323,7 +1351,7 @@ impl LandingClaims {
             return true;
         }
         self.folded().is_some_and(|index| {
-            let key = self.folded_key(landing);
+            let key = self.target_key(landing);
             let index = index.borrow();
             let after = (Bound::Excluded(key.as_path()), Bound::Unbounded);
             index.get(&key) == Some(&Folded::Directory)
@@ -1340,7 +1368,8 @@ impl LandingClaims {
         if !self.hardlinks.is_allowed() {
             return;
         }
-        self.left_out.borrow_mut().note(self.names, landing, why);
+        let (names, _) = self.target_view();
+        self.left_out.borrow_mut().note(names, landing, why);
     }
 
     /// The refusal of the hardlink `link` whose target `target` is absent: the
@@ -1353,10 +1382,11 @@ impl LandingClaims {
         resolved: Option<&Path>,
     ) -> ArchiveError {
         let candidates = [Some(target), resolved];
+        let (names, symlinks) = self.target_view();
         let why = self
             .left_out
             .borrow_mut()
-            .why(self.names, &self.symlinks.borrow(), candidates);
+            .why(names, &symlinks.borrow(), candidates);
         match why {
             Some(LeftOut::Allowlist) => Violation::HardlinkTargetExtensionSkipped {
                 link: crate::path_text(link).into(),
@@ -1573,6 +1603,9 @@ impl LandingClaims {
             self.symlinks
                 .borrow_mut()
                 .claim(self.names, landing, target);
+            if let Some((names, symlinks)) = &self.target_names {
+                symlinks.borrow_mut().claim(*names, landing, target);
+            }
         }
         self.count(landing, Claimant::Symlink(target));
     }
@@ -1621,7 +1654,7 @@ impl LandingClaims {
         if let Some(index) = self.folded.get() {
             hold(
                 &mut index.borrow_mut(),
-                self.folded_key(landing),
+                self.target_key(landing),
                 Folded::Written(landing.to_path_buf()),
             );
         }
@@ -1662,7 +1695,7 @@ impl LandingClaims {
         }
         let variant = self
             .folded()
-            .and_then(|index| index.borrow().get(&self.folded_key(landing)).cloned());
+            .and_then(|index| index.borrow().get(&self.target_key(landing)).cloned());
         if let Some(Folded::Written(spelling)) = &variant
             && same_file(spelling)
         {

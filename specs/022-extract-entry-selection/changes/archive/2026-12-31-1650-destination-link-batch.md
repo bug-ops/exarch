@@ -47,6 +47,16 @@ New:
 
 > on macOS and Windows they may refuse what a case-sensitive volume accepts, and can also pass a hardlink whose target differs only by case that extraction to such a volume refuses (#1669), and on Linux they cannot see a case collision.
 
+### FR-032, case rule of the destination volume (#1675)
+
+Old:
+
+> on a volume without file identity such a variant is refused (#1501, #1511);
+
+New:
+
+> on a volume without file identity such a variant is refused (#1501, #1511); on a case-sensitive macOS destination volume extraction, in place or staged, judges a target the run did not write as spelled by the volume's case rule, as `check_destination` does, so a name in another case neither makes the target a directory nor counts as left out, while symlink following and self-link detection keep the host rule; a case-folding volume mounted below such a destination is judged by the destination root's rule in extraction (#1675);
+
 ### FR-052
 
 Old:
@@ -60,3 +70,4 @@ New:
 ## Deviations
 
 - #1660 stays slightly over its performance target in one case (#1672); the `verify` case limit is accepted (#1669).
+- Approved behaviour change: extraction on a case-sensitive macOS volume follows the volume's case rule for an unwritten hardlink target. Accepted narrowing: below a case-folding volume mounted under such a destination, extraction keeps the destination root's rule and can refuse differently from the check (#1675).

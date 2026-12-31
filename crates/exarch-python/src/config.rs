@@ -8,6 +8,7 @@ use exarch_core::ConfigProblem;
 use exarch_core::ConfigSetting;
 use exarch_core::CreationConfig as CoreCreationConfig;
 use exarch_core::DecompressionBudget;
+use exarch_core::DestinationPreflight;
 use exarch_core::EntryPattern;
 use exarch_core::ExistingFiles;
 use exarch_core::Extension;
@@ -203,6 +204,11 @@ pub fn parse_existing_files(value: &str) -> PyResult<ExistingFiles> {
     parse_one(ConfigSetting::ExistingFiles, value)
 }
 
+/// Parses the string form shared with `DestinationPreflight::as_str`.
+pub fn parse_preflight(value: &str) -> PyResult<DestinationPreflight> {
+    parse_one(ConfigSetting::Preflight, value)
+}
+
 /// Parses the string form shared with `MarkPropagation::as_str`.
 pub fn parse_mark_propagation(value: &str) -> PyResult<MarkPropagation> {
     parse_one(ConfigSetting::MarkPropagation, value)
@@ -235,7 +241,9 @@ fn compression_level(level: PyInteger) -> PyResult<CompressionLevel> {
 /// * `max_file_count` - Maximum number of entries; every entry counts in every
 ///   operation and format: files, directories, links and skipped entries
 ///   (default: 10,000)
-/// * `max_path_depth` - Maximum path depth allowed (default: 32)
+/// * `max_path_depth` - Maximum path depth allowed (default: 32). It bounds an
+///   entry's path, where an entry lands through symlinks, and the names and the
+///   `..` of a link target
 /// * `preserve_permissions` - Give extracted files the archive mode exactly
 ///   instead of minus the umask (default: False)
 /// * `allowed_extensions` - List of allowed file extensions, or `None` to allow
@@ -349,7 +357,10 @@ impl PySecurityConfig {
         Ok(slf)
     }
 
-    /// Sets the maximum path depth.
+    /// Sets the maximum path depth: the most names in an entry's path, and in
+    /// where an entry lands when its parents run through a symlink. A symlink
+    /// or hardlink target may hold at most as many names and at most as many
+    /// `..`, counted separately.
     fn with_max_path_depth(
         mut slf: PyRefMut<'_, Self>,
         depth: PyInteger,
@@ -366,6 +377,11 @@ impl PySecurityConfig {
     }
 
     /// Allows or denies hardlinks.
+    ///
+    /// A hardlink is extracted as a copy of its target. On Unix a target whose
+    /// mode denies its owner read can be copied only while the run holds it
+    /// open: a run keeps the first 64 such files it writes, whether or not a
+    /// hardlink names them, and a hardlink to a later one fails.
     #[pyo3(signature = (allow=true))]
     fn with_allow_hardlinks(mut slf: PyRefMut<'_, Self>, allow: bool) -> PyRefMut<'_, Self> {
         slf.inner.allowed.hardlinks = exarch_core::Admit::from_allowed(allow);
@@ -1647,9 +1663,44 @@ impl PyExtractionOptions {
         Ok(slf)
     }
 
+    /// Sets whether the destination is checked before the first write.
+    ///
+    /// `"off"` (default) extracts without a check. `"check"` lists the archive
+    /// first and refuses, before anything is written, what the run would be
+    /// refused for in the existing destination; a skip run is not refused for
+    /// an occupied file or link landing. A destination that does not exist is
+    /// not simulated, so a refusal can follow the first write into it, and the
+    /// check is advisory: another process, a path the check cannot decide
+    /// (the check passes it), a decode error, a full disk or the total-size
+    /// quota spent by the copies hardlinks make can still fail the run. Only
+    /// `"in_place"` extraction is checked.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidConfigurationError` (`setting == "preflight"`) for any other
+    /// string.
+    fn with_preflight<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        value: &str,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        slf.inner.preflight = parse_preflight(value)?;
+        Ok(slf)
+    }
+
     /// Finalizes the configuration (for API consistency).
     fn build(slf: PyRefMut<'_, Self>) -> PyRefMut<'_, Self> {
         slf
+    }
+
+    #[getter]
+    fn get_preflight(&self) -> &'static str {
+        self.inner.preflight.as_str()
+    }
+
+    #[setter]
+    fn set_preflight(&mut self, value: &str) -> PyResult<()> {
+        self.inner.preflight = parse_preflight(value)?;
+        Ok(())
     }
 
     #[getter]
@@ -1688,10 +1739,11 @@ impl PyExtractionOptions {
     /// Returns a debug string representation.
     fn __repr__(&self) -> String {
         format!(
-            "ExtractionOptions(existing_files={:?}, staging={:?}, mark_propagation={:?})",
+            "ExtractionOptions(existing_files={:?}, staging={:?}, mark_propagation={:?}, preflight={:?})",
             self.inner.existing_files.as_str(),
             self.inner.staging.as_str(),
-            self.inner.mark_propagation.as_str()
+            self.inner.mark_propagation.as_str(),
+            self.inner.preflight.as_str()
         )
     }
 }

@@ -450,6 +450,9 @@ pub enum ConfigSetting {
     /// `mark_propagation`.
     #[napi(value = "mark_propagation")]
     MarkPropagation,
+    /// `preflight`.
+    #[napi(value = "preflight")]
+    Preflight,
 }
 
 /// Value of the `ioKind` property of an `IO_ERROR`: the `std::io::ErrorKind`
@@ -780,7 +783,8 @@ mirror_from_core!(
         EntryExclude,
         StripComponents,
         StoredTargets,
-        MarkPropagation
+        MarkPropagation,
+        Preflight
     ]
 );
 mirror_from_core!(
@@ -2088,7 +2092,8 @@ mod tests {
             EntryExclude,
             StripComponents,
             StoredTargets,
-            MarkPropagation
+            MarkPropagation,
+            Preflight
         ]
     );
 

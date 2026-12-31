@@ -63,6 +63,8 @@ use crate::types::safe_path::Unvetted;
 #[cfg(any(unix, target_os = "wasi"))]
 use crate::types::safe_path::Walked;
 
+use super::collision_marks::LinkSource;
+use super::collision_marks::Trail;
 use super::common;
 use super::dir_walker::DirWalker;
 use super::file_identity::FileIdentity;
@@ -72,8 +74,6 @@ use super::pinned_dir::Leaf;
 use super::pinned_dir::PinnedRoot;
 use super::pinned_dir::TempFileGuard;
 use super::pinned_dir::VettedDir;
-use super::run_record::LinkSource;
-use super::run_record::Trail;
 use super::source_fault::ReadFaults;
 use super::tar::sparse_expand::SparseExpand;
 use super::tar::sparse_expand::WRITES_SPARSE;
@@ -384,11 +384,16 @@ impl<'a> HostTarget<'a> {
         if Collisions::of(config.allowed.hardlinks, &config.selection) == Collisions::Tracked {
             root.created().track_collisions();
         }
+        #[cfg(unix)]
+        if config.allowed.hardlinks.is_allowed() {
+            root.created().kept.enable();
+        }
+        let core = ValidatorCore::new(config).judging_targets_on(root.dest().as_path());
         Ok(Self {
             root,
             dirs: DirWalker::new(config),
             copy_buffer: CopyBuffer::new(),
-            core: ValidatorCore::new(config),
+            core,
             config,
         })
     }
@@ -663,6 +668,8 @@ impl ExtractTarget for HostTarget<'_> {
         self.root
             .created()
             .note_file(&link_file, &link_dir, link_leaf, link.as_path());
+        #[cfg(unix)]
+        self.root.created().kept.keep(&link_file, link_mode);
         let cleanup_guard = TempFileGuard::new(&link_dir, link_leaf);
 
         // Every hardlink copies the target's real bytes to a new inode, so it
@@ -847,6 +854,8 @@ impl HostTarget<'_> {
             return Ok(());
         };
         // What the run did not make is no entry, even where a target passed it.
+        let (own_file, own_landing) = own_target;
+        let own_target = (FileIdentity::of_file(own_file), own_landing);
         if trail.passes(held.identity, link, own_target) || !record.mark_skipped(&held, link) {
             return Ok(());
         }
@@ -856,26 +865,49 @@ impl HostTarget<'_> {
         }
     }
 
-    /// Whether `landing` and `target` open one file.
+    /// Whether `landing` and `target` name one file.
     fn names_one_file(&self, landing: &Path, target: &Path) -> bool {
-        self.dirs
-            .open_resolved_parent(&self.root, target)
-            .ok()
-            .and_then(|(dir, leaf)| dir.open_read(leaf).ok())
-            .is_some_and(|read| self.names_same_file(landing, &read))
+        self.identity_at(target)
+            .is_some_and(|named| self.names_identity(landing, named))
     }
 
     /// Whether `spelling`, a landing the run wrote, names the file `opened`.
     /// Anything that cannot be opened or identified is not.
     fn names_same_file(&self, spelling: &Path, opened: &File) -> bool {
-        self.dirs
-            .open_resolved_parent(&self.root, spelling)
-            .ok()
-            .and_then(|(dir, leaf)| dir.open_read(leaf).ok())
-            .is_some_and(|written| {
-                FileIdentity::of_file(&written).check(FileIdentity::of_file(opened))
-                    == IdentityCheck::Same
-            })
+        self.names_identity(spelling, FileIdentity::of_file(opened))
+    }
+
+    fn names_identity(&self, spelling: &Path, expected: FileIdentity) -> bool {
+        self.identity_at(spelling)
+            .is_some_and(|named| named.check(expected) == IdentityCheck::Same)
+    }
+
+    /// The identity of the entry at `path`, read without opening it for
+    /// reading, which its mode may refuse; `None` for a symlink, an absent
+    /// entry or one that cannot be inspected.
+    fn identity_at(&self, path: &Path) -> Option<FileIdentity> {
+        let (dir, leaf) = self.dirs.open_resolved_parent(&self.root, path).ok()?;
+        let status = dir.status(leaf).ok()??;
+        (status.occupant != Occupant::Symlink).then_some(status.identity)
+    }
+
+    /// Opens the hardlink target `leaf`, through the handle the run kept when
+    /// the mode of the file it wrote refuses the open.
+    #[cfg_attr(
+        not(unix),
+        expect(clippy::unused_self, reason = "only Unix keeps handles")
+    )]
+    fn open_target(&self, dir: &VettedDir, leaf: Leaf<'_>) -> std::io::Result<File> {
+        let opened = dir.open_read(leaf);
+        #[cfg(unix)]
+        if let Err(error) = &opened
+            && error.kind() == std::io::ErrorKind::PermissionDenied
+            && let Ok(Some(identity)) = dir.identity(leaf)
+            && let Some(kept) = self.root.created().kept.reopen(identity)
+        {
+            return kept;
+        }
+        opened
     }
 
     /// Opens the content source of a hardlink and returns it with its `fstat`
@@ -938,7 +970,7 @@ impl HostTarget<'_> {
             }
             Err(err) => return Err(absence_as(err, missing)),
         };
-        match dir.open_read(leaf) {
+        match self.open_target(&dir, leaf) {
             Ok(file) => Ok((file, Cow::Borrowed(target.as_path()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(missing()),
             Err(e) => match dir.probe(leaf) {
@@ -995,7 +1027,7 @@ impl HostTarget<'_> {
             .dirs
             .open_resolved_parent(&self.root, &inside)
             .map_err(|e| absence_as(e, missing))?;
-        match dir.open_read(leaf) {
+        match self.open_target(&dir, leaf) {
             Ok(file) => Ok((file, Cow::Owned(inside))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(missing()),
             Err(e) => Err(ArchiveError::Io(e)),

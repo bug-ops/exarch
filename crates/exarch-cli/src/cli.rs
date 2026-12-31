@@ -669,8 +669,9 @@ pub struct ExtractArgs {
     #[arg(long, value_enum, value_name = "MODE", default_value_t = MarkPropagationArg::Never)]
     pub mark_propagation: MarkPropagationArg,
 
-    /// Maximum path depth allowed (minimum: 1; the security policy default
-    /// applies when omitted)
+    /// Maximum path depth of an entry, of where it lands through a symlink,
+    /// and of the names and the `..` of a link target (minimum: 1; the
+    /// security policy default applies when omitted)
     #[arg(long, value_name = "DEPTH")]
     pub max_path_depth: Option<usize>,
 

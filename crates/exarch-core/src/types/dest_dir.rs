@@ -325,6 +325,20 @@ pub(crate) fn keeps_case(dir: &Path) -> Option<bool> {
     }
 }
 
+/// Whether the volume mounted at `dir` keeps case apart, `None` where `dir` is
+/// no mount point. One that does not say folds it, as the host does.
+#[cfg(target_os = "macos")]
+pub(crate) fn mounted_volume_keeps_case(dir: &Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = dir.symlink_metadata().ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    let parent = dir.parent()?.symlink_metadata().ok()?;
+    (metadata.dev() != parent.dev()).then(|| keeps_case(dir) == Some(true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

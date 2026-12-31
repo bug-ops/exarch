@@ -8,6 +8,9 @@
 #![expect(clippy::disallowed_methods, reason = "test fixture setup")]
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
+#[cfg(unix)]
+#[expect(dead_code, reason = "helpers are used by only some test binaries")]
+mod common;
 #[expect(dead_code, reason = "helpers are used by only some test binaries")]
 mod sink_support;
 #[cfg(unix)]
@@ -30,6 +33,8 @@ use exarch_core::ConflictRole;
 use exarch_core::DecodeReuse;
 use exarch_core::DestinationCheck;
 #[cfg(unix)]
+use exarch_core::DestinationPreflight;
+#[cfg(unix)]
 use exarch_core::Disposition;
 #[cfg(unix)]
 use exarch_core::EntrySelection;
@@ -44,6 +49,8 @@ use exarch_core::ManifestEntryKind;
 use exarch_core::SecurityConfig;
 #[cfg(unix)]
 use exarch_core::SkipKind;
+#[cfg(unix)]
+use exarch_core::StoredTargets;
 #[cfg(unix)]
 use exarch_core::StripComponents;
 #[cfg(unix)]
@@ -610,6 +617,17 @@ fn assert_extractable_in_both_modes(
 #[track_caller]
 fn assert_refused_like_extraction(entries: &[Vec<u8>], occupy: fn(&Path)) {
     let config = SecurityConfig::default().with_allow_symlinks(true);
+    assert_refused_like_extraction_with(&config, ListOptions::default(), entries, occupy);
+}
+
+#[cfg(unix)]
+#[track_caller]
+fn assert_refused_like_extraction_with(
+    config: &SecurityConfig,
+    options: ListOptions,
+    entries: &[Vec<u8>],
+    occupy: fn(&Path),
+) {
     let dir = TempDir::new().unwrap();
     let archive = dir.path().join("a.tar");
     std::fs::write(&archive, tar_archive(entries)).unwrap();
@@ -617,18 +635,19 @@ fn assert_refused_like_extraction(entries: &[Vec<u8>], occupy: fn(&Path)) {
     occupy(dest.path());
     std::fs::write(dest.path().join("notes.txt"), b"old").unwrap();
 
-    let checked = ListRequest::new(&config)
+    let checked = ListRequest::new(config)
+        .with_options(options)
         .for_extraction(&archive, DecodeReuse::default())
         .and_then(|listed| listed.check_destination(dest.path(), DestinationCheck::Replaceable));
 
     let Err(refusal) = checked else {
-        panic!("the check passed a symlink below a symlink");
+        panic!("the check passed a run extraction refuses");
     };
     assert_eq!(
         std::fs::read(dest.path().join("notes.txt")).unwrap(),
         b"old"
     );
-    let written = ExtractRequest::new(&config)
+    let written = ExtractRequest::new(config)
         .with_options(ExtractionOptions::default().with_existing_files(ExistingFiles::Overwrite))
         .extract(&archive, dest.path())
         .unwrap_err();
@@ -1361,13 +1380,9 @@ fn a_name_spelled_as_a_directory_is_refused_where_its_link_leaves_the_destinatio
                 if matches!(partial.cause(), ArchiveError::PathTraversal { .. }),
             "{name} type {kind}"
         );
-        // The check answers with the refusal of the standing link.
         assert_matches!(
             checked,
-            Err(ArchiveError::SecurityViolation {
-                kind: exarch_core::Violation::ReplacesSymlink { .. },
-                ..
-            }),
+            Err(ArchiveError::PathTraversal { .. }),
             "{name} type {kind}"
         );
     }
@@ -1380,9 +1395,9 @@ fn a_name_spelled_as_a_directory_is_refused_where_its_link_leaves_the_destinatio
 fn a_check_of_deep_names_does_not_run_out_of_lookups() {
     let config = SecurityConfig::default().with_allow_hardlinks(true);
     let parent = "x/".repeat(29);
-    // The longer target has far more components than the depth limit, which
-    // does not bound a hardlink target.
-    for pairs in [15, 150] {
+    // The longer target is as long as the depth limit lets a hardlink target
+    // be.
+    for pairs in [15, 30] {
         let target = format!("{}a/f", "a/../".repeat(pairs));
         let mut builder = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_gnu();
@@ -1420,5 +1435,531 @@ fn a_check_of_deep_names_does_not_run_out_of_lookups() {
             ArchiveError::InvalidArchive(exarch_core::Malformation::HardlinkTargetAbsent { .. }),
             "{pairs}"
         );
+    }
+}
+
+/// A target the listing cannot decode is left to extraction, which names why.
+#[cfg(unix)]
+#[test]
+fn check_destination_leaves_a_target_that_does_not_decode_to_extraction() {
+    let bytes =
+        common::solid_copy_7z_with_crcs(&[common::RawEntry::Link("l", b"t")], &[Some(0)], None);
+    let config = SecurityConfig::default()
+        .with_allow_symlinks(true)
+        .with_allow_solid_archives(true);
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("a.7z");
+    std::fs::write(&archive, bytes).unwrap();
+    let listed = ListRequest::new(&config)
+        .with_options(ListOptions::default().with_stored_targets(StoredTargets::Read))
+        .for_extraction(&archive, DecodeReuse::default())
+        .unwrap();
+    let dest = TempDir::new().unwrap();
+
+    listed
+        .check_destination(dest.path(), DestinationCheck::Replaceable)
+        .unwrap();
+    ExtractRequest::new(&config)
+        .extract(&archive, dest.path())
+        .unwrap_err();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hardlink_over_another_entry_is_refused_before_any_write() {
+    let config = SecurityConfig::default().with_allow_hardlinks(true);
+    let (notes, a) = (tar_file("notes.txt", b"new"), tar_file("a", b"x"));
+    let link = tar_hardlink("b", "a");
+    let overwriting = ListOptions::default().with_existing_files(ExistingFiles::Overwrite);
+    for entries in [
+        vec![notes.clone(), a.clone(), tar_file("b", b"y"), link.clone()],
+        vec![notes.clone(), a.clone(), tar_hardlink("a", "a")],
+        vec![notes, a, link.clone(), link],
+    ] {
+        assert_refused_like_extraction_with(&config, overwriting, &entries, |_| {});
+    }
+}
+
+/// The destination walk refuses the symlink the landing goes through, which no
+/// run reaches: each is refused for the hardlink first.
+#[cfg(unix)]
+#[test]
+fn a_replaced_standing_refusal_names_what_extraction_names() {
+    let entries = [
+        tar_file("notes.txt", b"new"),
+        tar_hardlink("h", "notes.txt"),
+        tar_file("a/f", b"x"),
+    ];
+    assert_refused_like_extraction_with(
+        &SecurityConfig::default(),
+        ListOptions::default().with_existing_files(ExistingFiles::Overwrite),
+        &entries,
+        |dest| std::os::unix::fs::symlink(".", dest.join("a")).unwrap(),
+    );
+}
+
+/// A TAR of the file `file` holding `x` and the symlink `link` to `target`,
+/// under names of any length.
+#[cfg(unix)]
+fn tar_with_long_names(file: &str, link: &str, target: &str) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(1);
+    builder
+        .append_data(&mut header, file, b"x".as_slice())
+        .unwrap();
+    header.set_entry_type(tar::EntryType::Symlink);
+    header.set_size(0);
+    builder.append_link(&mut header, link, target).unwrap();
+    builder.into_inner().unwrap()
+}
+
+/// A path too long only once joined to the destination is one extraction never
+/// resolves, so the check does not refuse for it.
+#[cfg(unix)]
+#[test]
+fn a_path_long_only_below_its_destination_is_not_refused() {
+    let limit = if cfg!(target_os = "linux") {
+        4096
+    } else {
+        1024
+    };
+    let deep: String = ["a", "b", "c"].map(|name| name.repeat(200) + "/").concat();
+    let (file, link) = (format!("{deep}f"), format!("{deep}l"));
+    let dangling = format!("{deep}g");
+    let sevenz = common::solid_copy_7z(&[
+        common::RawEntry::File("f", b"x"),
+        common::RawEntry::Link("l", dangling.as_bytes()),
+    ]);
+    let config = SecurityConfig::default()
+        .with_allow_symlinks(true)
+        .with_allow_solid_archives(true);
+    for (name, bytes) in [
+        ("deep.tar", tar_with_long_names(&file, &link, "f")),
+        ("target.tar", tar_with_long_names("f", "l", &dangling)),
+        ("target.7z", sevenz),
+    ] {
+        for existing in [
+            ExistingFiles::Refuse,
+            ExistingFiles::Skip,
+            ExistingFiles::Overwrite,
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join(name);
+            std::fs::write(&archive, &bytes).unwrap();
+            let mut dest = dir.path().to_path_buf();
+            while dest.as_os_str().len() + deep.len() <= limit {
+                dest.push("d".repeat(100));
+            }
+            std::fs::create_dir_all(&dest).unwrap();
+            let options = ExtractionOptions::default()
+                .with_existing_files(existing)
+                .with_preflight(DestinationPreflight::Check);
+
+            let report = ExtractRequest::new(&config)
+                .with_options(options)
+                .extract(&archive, &dest)
+                .unwrap_or_else(|error| panic!("{name} {existing:?}: {error}"));
+
+            assert_eq!(report.symlinks_created, 1, "{name} {existing:?}");
+        }
+    }
+}
+
+/// A 7z link target that decodes and is then refused stays with its entry, so
+/// the check raises what extraction raises.
+#[cfg(unix)]
+#[test]
+fn a_refused_7z_link_target_is_refused_before_any_write() {
+    let config = SecurityConfig::default()
+        .with_allow_symlinks(true)
+        .with_allow_solid_archives(true);
+    let long = "x".repeat(300);
+    for target in [long.as_bytes(), b"a\0b"] {
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("a.7z");
+        let entries = [
+            common::RawEntry::File("notes.txt", b"new"),
+            common::RawEntry::Link("l", target),
+        ];
+        std::fs::write(&archive, common::solid_copy_7z(&entries)).unwrap();
+        let dest = TempDir::new().unwrap();
+        std::fs::write(dest.path().join("notes.txt"), b"old").unwrap();
+
+        let options = ListOptions::default()
+            .with_stored_targets(StoredTargets::Read)
+            .with_existing_files(ExistingFiles::Overwrite);
+        let refusal = ListRequest::new(&config)
+            .with_options(options)
+            .for_extraction(&archive, DecodeReuse::default())
+            .and_then(|listed| listed.check_destination(dest.path(), DestinationCheck::Replaceable))
+            .unwrap_err();
+        assert_eq!(
+            std::fs::read(dest.path().join("notes.txt")).unwrap(),
+            b"old"
+        );
+        let written = ExtractRequest::new(&config)
+            .with_options(
+                ExtractionOptions::default().with_existing_files(ExistingFiles::Overwrite),
+            )
+            .extract(&archive, dest.path())
+            .unwrap_err();
+        assert!(
+            written.to_string().contains(&refusal.to_string()),
+            "check: {refusal}; extraction: {written}"
+        );
+    }
+}
+
+/// Counts the polls made once every listed entry was announced, which only the
+/// link decode that follows makes, and cancels from the `cancel_from`th on.
+#[cfg(unix)]
+struct LateCancel {
+    unannounced: usize,
+    polls: usize,
+    cancel_from: usize,
+}
+
+#[cfg(unix)]
+impl exarch_core::ProgressCallback for LateCancel {
+    fn on_entry_start(&mut self, _: &Path, _: exarch_core::EntryPosition) {}
+
+    fn on_bytes_written(&mut self, _: u64) {}
+
+    fn on_entry_complete(&mut self, _: &Path) {
+        self.unannounced = self.unannounced.saturating_sub(1);
+    }
+
+    fn on_complete(&mut self) {}
+
+    fn is_cancelled(&mut self) -> bool {
+        if self.unannounced > 0 {
+            return false;
+        }
+        self.polls += 1;
+        self.polls >= self.cancel_from
+    }
+}
+
+/// A link decode drains the files before its link, so it polls as it reads and
+/// stops at a cancellation made while it runs.
+#[cfg(unix)]
+#[test]
+fn a_7z_link_decode_notices_a_cancellation() {
+    let config = SecurityConfig::default()
+        .with_allow_symlinks(true)
+        .with_allow_solid_archives(true);
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("a.7z");
+    let drained = vec![0; 1 << 20];
+    let entries = [
+        common::RawEntry::File("big", &drained),
+        common::RawEntry::Link("l", b"big"),
+    ];
+    std::fs::write(&archive, common::solid_copy_7z(&entries)).unwrap();
+    let list = |cancel_from| {
+        let mut callback = LateCancel {
+            unannounced: entries.len(),
+            polls: 0,
+            cancel_from,
+        };
+        let listed = ListRequest::new(&config)
+            .with_options(ListOptions::default().with_stored_targets(StoredTargets::Read))
+            .with_progress(&mut callback)
+            .list(&archive);
+        (listed, callback.polls)
+    };
+
+    let (listed, polls) = list(usize::MAX);
+    assert!(listed.is_ok(), "{listed:?}");
+    assert!(polls > 8, "{polls} polls over a 1 MiB decode");
+    // The second poll is the first one inside the decode.
+    assert_matches!(list(2).0, Err(ArchiveError::Cancelled));
+}
+
+/// The listing before an extraction leaves a decoded link target for the run to
+/// judge in its turn, after the files 7z extraction writes first.
+#[cfg(unix)]
+#[test]
+fn a_refused_7z_link_target_waits_for_the_files_extraction_writes_first() {
+    let config = SecurityConfig::default()
+        .with_allow_symlinks(true)
+        .with_allow_solid_archives(true);
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("a.7z");
+    let entries = [
+        common::RawEntry::Link("l", b"a\0b"),
+        common::RawEntry::File("notes.txt", b"new"),
+    ];
+    std::fs::write(&archive, common::solid_copy_7z(&entries)).unwrap();
+    let dest = TempDir::new().unwrap();
+    std::fs::write(dest.path().join("notes.txt"), b"old").unwrap();
+
+    let options = ListOptions::default()
+        .with_stored_targets(StoredTargets::Read)
+        .with_existing_files(ExistingFiles::Refuse);
+    let checked = ListRequest::new(&config)
+        .with_options(options)
+        .for_extraction(&archive, DecodeReuse::default())
+        .unwrap()
+        .check_destination(dest.path(), DestinationCheck::Replaceable)
+        .unwrap_err();
+    let written = ExtractRequest::new(&config)
+        .with_options(ExtractionOptions::default().with_existing_files(ExistingFiles::Refuse))
+        .extract(&archive, dest.path())
+        .unwrap_err();
+
+    assert_matches!(checked, ArchiveError::DestinationOccupied { .. });
+    assert!(
+        written.to_string().contains(&checked.to_string()),
+        "check: {checked}; extraction: {written}"
+    );
+}
+
+/// No run reads the target of a link the selection leaves out, so the listing
+/// before one does not either: a target that is not UTF-8 is no refusal.
+#[cfg(unix)]
+#[test]
+fn preflight_passes_a_7z_run_that_leaves_out_an_unreadable_link_target() {
+    let base = SecurityConfig::default()
+        .with_allow_symlinks(true)
+        .with_allow_solid_archives(true);
+    let link = common::RawEntry::Link("bad", b"\xff");
+    let file = common::RawEntry::File("ok", b"x");
+    for config in [
+        base.clone().try_add_exclude("bad").unwrap(),
+        base.try_add_include("ok").unwrap(),
+    ] {
+        for entries in [[link, file], [file, link]] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("a.7z");
+            std::fs::write(&archive, common::solid_copy_7z(&entries)).unwrap();
+            for preflight in [DestinationPreflight::Off, DestinationPreflight::Check] {
+                let dest = TempDir::new().unwrap();
+                let options = ExtractionOptions::default().with_preflight(preflight);
+
+                let report = ExtractRequest::new(&config)
+                    .with_options(options)
+                    .extract(&archive, dest.path())
+                    .unwrap_or_else(|error| panic!("{preflight:?}: {error}"));
+
+                assert_eq!(report.files_extracted, 1, "{preflight:?}");
+            }
+        }
+    }
+}
+
+/// The ZIP counterpart: a left-out link whose data fails its checksum or is
+/// not UTF-8.
+#[cfg(unix)]
+#[test]
+fn preflight_passes_a_zip_run_that_leaves_out_an_unreadable_link_target() {
+    let base = SecurityConfig::default().with_allow_symlinks(true);
+    let config = base.try_add_exclude("bad").unwrap();
+    let mut corrupt = sink_support::zip_symlink("bad", "x");
+    corrupt.data = b"y".to_vec();
+    let not_utf8 = sink_support::testkit::raw_zip::RawEntry {
+        external_attributes: corrupt.external_attributes,
+        ..sink_support::testkit::raw_zip::RawEntry::stored("bad", b"\xff")
+    };
+    for link in [corrupt, not_utf8] {
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("a.zip");
+        let entries = vec![link, sink_support::zip_symlink("ok", "x")];
+        std::fs::write(&archive, sink_support::zip_archive(entries)).unwrap();
+        for preflight in [DestinationPreflight::Off, DestinationPreflight::Check] {
+            let dest = TempDir::new().unwrap();
+            let options = ExtractionOptions::default().with_preflight(preflight);
+
+            let report = ExtractRequest::new(&config)
+                .with_options(options)
+                .extract(&archive, dest.path())
+                .unwrap_or_else(|error| panic!("{preflight:?}: {error}"));
+
+            assert_eq!(report.symlinks_created, 1, "{preflight:?}");
+        }
+    }
+}
+
+/// 7z extraction charges no size for a file it leaves at an occupied path, so
+/// neither does the listing its destination check reads.
+#[cfg(unix)]
+#[test]
+fn preflight_passes_a_7z_run_that_skips_an_oversized_file() {
+    let (kept, written) = ([b'k'; 30], [b'w'; 10]);
+    let entries = [
+        common::RawEntry::File("a", &kept),
+        common::RawEntry::File("b", &written),
+    ];
+    let base = SecurityConfig::default().with_allow_solid_archives(true);
+    for config in [
+        base.clone()
+            .with_max_total_size(NonZero::new(35_u64).unwrap()),
+        base.with_max_file_size(NonZero::new(20_u64).unwrap()),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("a.7z");
+        std::fs::write(&archive, common::solid_copy_7z(&entries)).unwrap();
+        for preflight in [DestinationPreflight::Off, DestinationPreflight::Check] {
+            let dest = TempDir::new().unwrap();
+            std::fs::write(dest.path().join("a"), b"old").unwrap();
+            let options = ExtractionOptions::default()
+                .with_existing_files(ExistingFiles::Skip)
+                .with_preflight(preflight);
+
+            let report = ExtractRequest::new(&config)
+                .with_options(options)
+                .extract(&archive, dest.path())
+                .unwrap();
+
+            assert_eq!(report.files_extracted, 1, "{preflight:?}");
+        }
+    }
+}
+
+/// The reverse of `acceptance_destination_mounts`: a folding volume mounted
+/// below a destination that keeps case.
+#[cfg(target_os = "macos")]
+mod folding_volume_below_a_sensitive_one {
+    use super::*;
+
+    /// A disk image attached at a directory, detached on drop.
+    struct Mounted(std::path::PathBuf);
+
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let _ = hdiutil(
+                std::process::Command::new("hdiutil")
+                    .args(["detach", "-force"])
+                    .arg(&self.0),
+            );
+        }
+    }
+
+    fn hdiutil(command: &mut std::process::Command) -> bool {
+        command
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    fn mount(
+        images: &std::path::Path,
+        filesystem: &str,
+        point: &std::path::Path,
+    ) -> Option<Mounted> {
+        let image = images.join(format!("{filesystem}.dmg"));
+        let attached = hdiutil(
+            std::process::Command::new("hdiutil")
+                .args([
+                    "create", "-size", "8m", "-volname", "exarch", "-fs", filesystem,
+                ])
+                .arg(&image),
+        ) && hdiutil(
+            std::process::Command::new("hdiutil")
+                .args(["attach", "-nobrowse", "-mountpoint"])
+                .arg(point)
+                .arg(&image),
+        );
+        assert!(
+            attached || std::env::var_os("EXARCH_REQUIRE_VOLUME_MOUNT").is_none(),
+            "EXARCH_REQUIRE_VOLUME_MOUNT is set, but no image can be mounted"
+        );
+        attached.then(|| Mounted(point.to_path_buf()))
+    }
+
+    /// A destination on `outer` with `inner` mounted at its `m`; the inner
+    /// volume is detached first.
+    struct Destination {
+        dest: std::path::PathBuf,
+        _inner: Mounted,
+        _outer: Mounted,
+        _images: tempfile::TempDir,
+    }
+
+    fn destination(outer: &str, inner: &str) -> Option<Destination> {
+        let images = tempfile::TempDir::new().unwrap();
+        let dest = images.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let outer = mount(images.path(), outer, &dest)?;
+        std::fs::create_dir(dest.join("m")).unwrap();
+        let inner = mount(images.path(), inner, &dest.join("m"))?;
+        Some(Destination {
+            dest,
+            _inner: inner,
+            _outer: outer,
+            _images: images,
+        })
+    }
+
+    /// The check of a run of `entries` into `dest` refuses exactly when the run
+    /// does, which is as `refused` says.
+    #[track_caller]
+    fn assert_check_agrees(
+        config: &SecurityConfig,
+        entries: &[Vec<u8>],
+        dest: &std::path::Path,
+        refused: bool,
+    ) {
+        let (_dir, archive, listed) = listed(entries, config);
+        let checked = listed.check_destination(dest, DestinationCheck::Replaceable);
+        assert!(!dest.join("m/a").exists(), "the check wrote");
+        let extracted = ExtractRequest::new(config)
+            .with_options(
+                ExtractionOptions::default().with_existing_files(ExistingFiles::Overwrite),
+            )
+            .extract(&archive, dest);
+
+        assert_eq!(extracted.is_err(), refused, "{extracted:?}");
+        assert_eq!(
+            checked.is_err(),
+            refused,
+            "{checked:?}; extraction: {extracted:?}"
+        );
+    }
+
+    fn stripping() -> SecurityConfig {
+        let base = SecurityConfig::default().with_allow_hardlinks(true);
+        let strip = StripComponents::new(std::num::NonZeroU64::MIN, base.max_path_depth).unwrap();
+        base.with_selection(
+            EntrySelection::default().with_rewrite(exarch_core::PathRewrite::Strip(strip)),
+        )
+    }
+
+    #[test]
+    fn check_destination_folds_case_on_the_mounted_volume() {
+        let Some(mounted) = destination("Case-sensitive HFS+", "HFS+") else {
+            return;
+        };
+        let entries = [tar_file("m/a", b"x"), tar_file("m/A/x", b"y")];
+        assert_check_agrees(&SecurityConfig::default(), &entries, &mounted.dest, true);
+    }
+
+    #[test]
+    fn check_destination_asks_the_volume_below_the_stripped_path() {
+        let Some(mounted) = destination("Case-sensitive HFS+", "HFS+") else {
+            return;
+        };
+        let entries = [
+            tar_file("p/m/a", b"x"),
+            tar_file("q/m/A", b"y"),
+            tar_hardlink("p/m/h", "p/m/a"),
+        ];
+        assert_check_agrees(&stripping(), &entries, &mounted.dest, true);
+    }
+
+    #[test]
+    fn check_destination_marks_names_apart_on_a_sensitive_mounted_volume() {
+        let Some(mounted) = destination("HFS+", "Case-sensitive HFS+") else {
+            return;
+        };
+        let entries = [
+            tar_file("p/m/a", b"x"),
+            tar_file("p/m/A", b"y"),
+            tar_file("q/m/a", b"z"),
+            tar_hardlink("p/m/h", "p/m/A"),
+        ];
+        assert_check_agrees(&stripping(), &entries, &mounted.dest, false);
     }
 }

@@ -47,6 +47,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::DecodeReuse;
+use crate::DestinationPreflight;
 use crate::ExistingFiles;
 use crate::ExtractionReport;
 use crate::ListOptions;
@@ -208,20 +209,35 @@ pub struct ListedExtractOptions {
     ///
     /// The mark is read from the handle the listing opened.
     pub mark_propagation: MarkPropagation,
+    /// Whether the destination is checked before the first write; see
+    /// [`ExtractionOptions::preflight`].
+    ///
+    /// The check reads what the listing recorded. A 7z listed with
+    /// [`StoredTargets::Skip`](crate::StoredTargets::Skip) recorded no link
+    /// targets, so list it with
+    /// [`StoredTargets::Read`](crate::StoredTargets::Read) to have them
+    /// checked.
+    pub preflight: DestinationPreflight,
 }
 
 impl Default for ListedExtractOptions {
     fn default() -> Self {
-        let options = ExtractionOptions::default();
-        Self {
-            staging: options.staging,
-            existing_files: options.existing_files,
-            mark_propagation: options.mark_propagation,
-        }
+        Self::of(&ExtractionOptions::default())
     }
 }
 
 impl ListedExtractOptions {
+    /// The options of `options` that may still vary after the listing, which
+    /// fixes the decode reuse.
+    pub(crate) const fn of(options: &ExtractionOptions) -> Self {
+        Self {
+            staging: options.staging,
+            existing_files: options.existing_files,
+            mark_propagation: options.mark_propagation,
+            preflight: options.preflight,
+        }
+    }
+
     /// Chooses how the output is staged.
     #[must_use]
     pub const fn with_staging(mut self, staging: Staging) -> Self {
@@ -241,6 +257,13 @@ impl ListedExtractOptions {
     #[must_use]
     pub const fn with_mark_propagation(mut self, mark_propagation: MarkPropagation) -> Self {
         self.mark_propagation = mark_propagation;
+        self
+    }
+
+    /// Chooses whether the destination is checked before the first write.
+    #[must_use]
+    pub const fn with_preflight(mut self, preflight: DestinationPreflight) -> Self {
+        self.preflight = preflight;
         self
     }
 }
@@ -273,10 +296,9 @@ closed_enum! {
         ///
         /// A listing told the run keeps what exists
         /// ([`ExistingFiles::Skip`]) is checked for that run instead, which
-        /// skips those occupants. This holds only on unix with symlinks
-        /// allowed; elsewhere they are refused. A listing told no policy is
-        /// checked for an overwrite run, but a refusal of the destination is
-        /// lifted only when a skip run completes too.
+        /// skips those occupants. A listing told no policy is checked for an
+        /// overwrite run, but a refusal stands or is lifted as described on
+        /// [`ListedArchive::check_destination`].
         Replaceable => "replaceable",
     }
 }
@@ -366,22 +388,42 @@ impl ListedArchive {
     /// [`DestinationCheck::Vacant`] requires every file or link landing to be
     /// empty and every directory landing to be a directory;
     /// [`DestinationCheck::Replaceable`] checks only the landings an
-    /// in-place overwrite refuses. A refusal is
+    /// in-place overwrite refuses. A refusal is meant to be the one extraction
+    /// raises first, but is not always:
     /// [`ArchiveError::DestinationOccupied`](crate::ArchiveError::DestinationOccupied)
-    /// naming the occupied landings, or the typed symlink refusal when an
-    /// existing symlink would be followed out of `dest` or a symlink landing
-    /// over an existing symlink has an unread or different archive target.
+    /// names every occupied landing, and where a run would refuse more than one
+    /// entry the check can report another of them, as with the links of a 7z
+    /// archive, which extraction makes after its files. The typed symlink
+    /// refusal is given when an existing symlink would be followed out of
+    /// `dest` or a symlink landing over an existing symlink has an unread or
+    /// different archive target.
     ///
     /// [`DestinationCheck::Replaceable`] answers for an overwrite run unless
     /// [`ListOptions::existing_files`](crate::ListOptions::existing_files)
-    /// declared [`ExistingFiles::Skip`], which extraction also defaults to.
-    /// Where an earlier entry may change what a later path leads to, the run is
-    /// replayed without writing, and passes if the replay completes. A
-    /// destination that already refuses an entry passes that way only on unix
-    /// with symlinks allowed, so a declared `Skip` can still refuse what such a
-    /// run would complete elsewhere. With no declared policy, such a refusal is
-    /// lifted only when an overwrite and a skip replay both complete; declare
-    /// [`ExistingFiles::Overwrite`] to be checked for that run alone.
+    /// declared [`ExistingFiles::Skip`], under which an occupied file or link
+    /// landing is never a refusal. Where an earlier entry may change what a
+    /// later path leads to, the run is replayed without writing. A destination
+    /// that already refuses an entry otherwise passes only on unix with
+    /// symlinks allowed, and only if the replay completes. With no declared
+    /// policy, a refusal the destination gives is lifted only when an overwrite
+    /// and a skip replay both complete, and a refusal only a replay finds
+    /// counts only when both refuse; the overwrite one is returned.
+    ///
+    /// On macOS names are compared as each volume compares them, a volume
+    /// mounted below `dest` included. Linux casefold directories and
+    /// case-insensitive mounts, and Windows case-sensitive directories and
+    /// mounted volumes, are not asked: the check applies the rule of the
+    /// platform there, and can disagree with the run for two spellings of one
+    /// name.
+    ///
+    /// A 7z archive keeps symlink targets in entry data: list it with
+    /// [`StoredTargets::Read`](crate::StoredTargets::Read) to have them judged,
+    /// otherwise a path through such a link can pass the check and fail the
+    /// run.
+    ///
+    /// A destination that does not exist is not simulated: extraction creates
+    /// it, so a late refusal replaces nothing the caller had. Only the hardlink
+    /// targets of an archive without symlinks are judged there.
     ///
     /// A replay may look up only so many names, a number that grows with the
     /// entries of the archive. One that needs more decides nothing, and the
@@ -405,17 +447,18 @@ impl ListedArchive {
     /// reaches; the I/O error of a path
     /// that could not be inspected, which is never reported as a refusal; or
     /// [`ConfigProblem::NotADirectory`](crate::ConfigProblem::NotADirectory)
-    /// when `dest` exists and is not a directory. A destination that does not
-    /// exist passes, unless an archive without symlinks has a hardlink whose
-    /// target extraction refuses.
+    /// when `dest` exists and is not a directory.
     pub fn check_destination(&self, dest: &Path, check: DestinationCheck) -> Result<()> {
-        destination::check(
-            &self.manifest,
-            &self.config,
-            dest,
-            check,
-            self.existing_files,
-        )
+        destination::check_listed(self, dest, check, self.existing_files)
+    }
+
+    /// Refuses `dest` as a run under `existing_files` would, before it writes.
+    fn preflight(&self, dest: &Path, existing_files: ExistingFiles) -> Result<()> {
+        let check = match existing_files {
+            ExistingFiles::Refuse => DestinationCheck::Vacant,
+            ExistingFiles::Skip | ExistingFiles::Overwrite => DestinationCheck::Replaceable,
+        };
+        destination::check_listed(self, dest, check, Some(existing_files))
     }
 
     /// What the list pass found in the archive.
@@ -434,15 +477,27 @@ impl ListedArchive {
     /// kept, a 7z with its parsed header and the key of an encrypted header, so
     /// that key is derived once for the listing and the extraction together.
     ///
+    /// With [`DestinationPreflight::Check`] in place, the destination is first
+    /// checked as [`check_destination`](Self::check_destination) does, for the
+    /// policy in `options` rather than the one the listing was told; see
+    /// [`ExtractionOptions::preflight`].
+    ///
     /// # Errors
     ///
-    /// Same as [`ExtractRequest`](crate::ExtractRequest).
+    /// Same as [`ExtractRequest`](crate::ExtractRequest), and, before anything
+    /// is written, any error of
+    /// [`check_destination`](Self::check_destination) when a check is asked
+    /// for.
     pub fn extract<P: AsRef<Path>>(
         self,
         output_dir: P,
         options: &ListedExtractOptions,
         progress: &mut dyn ProgressCallback,
     ) -> Result<ExtractionReport> {
+        let output_dir = output_dir.as_ref();
+        if options.preflight.applies_to(options.staging) {
+            self.preflight(output_dir, options.existing_files)?;
+        }
         let Self {
             archive,
             kept,
@@ -459,7 +514,7 @@ impl ListedArchive {
         extract_kept(
             &archive,
             kept,
-            output_dir.as_ref(),
+            output_dir,
             &config,
             &extraction,
             progress,

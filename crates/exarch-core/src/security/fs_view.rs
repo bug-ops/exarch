@@ -16,6 +16,9 @@
 //!   constant that matches `std::fs::canonicalize` on the supported hosts
 //!   (macOS 33, glibc 40, musl 39, Windows 63 unverified, other Unix 32); a
 //!   different filesystem or kernel configuration can still disagree;
+//! - independently of the hop limit, the crate limits how far a path is
+//!   resolved through symbolic links ([`LinkSteps`]); every front end applies
+//!   this limit;
 //! - name lengths use per-OS limits ([`MAX_COMPONENT_LEN`], [`MAX_PATH_LEN`]:
 //!   Linux 4095, macOS and other Unix 1023, Windows 32767 UTF-16 units); a
 //!   symlink target is checked against [`MAX_SYMLINK_TARGET_LEN`] only (Windows
@@ -42,6 +45,7 @@
 //!   overwrites existing files.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -95,6 +99,90 @@ pub(crate) const MAX_SYMLINK_HOPS: usize = 63;
 /// guess can only turn a PASS into a false FAIL.
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub(crate) const MAX_SYMLINK_HOPS: usize = 32;
+
+/// Limits how far one path is resolved through symbolic links: the most that
+/// following them may charge, see [`link_target_steps`]. The same for every
+/// front end, so it must not depend on the host.
+const MAX_LINK_STEPS: usize = 512;
+
+/// The least one followed link is charged, however short its target.
+pub(crate) const MIN_LINK_STEPS: usize = 8;
+
+/// How many bytes of a target add one to its charge.
+const TARGET_BYTES_PER_STEP: usize = 128;
+
+// A chain of as many links as the host follows stays within the limit.
+const _: () = assert!(MAX_SYMLINK_HOPS * MIN_LINK_STEPS <= MAX_LINK_STEPS);
+
+/// What one path has been charged for the symlinks followed to resolve it,
+/// against the limit of `MAX_LINK_STEPS`.
+///
+/// One path is the whole target of a link or the whole parent path of an entry,
+/// so a single value spans every walk made for it. The path's own components
+/// are not charged. A link of the destination that names it by an absolute path
+/// is charged for the part below the destination only.
+#[derive(Debug, Default)]
+pub(crate) struct LinkSteps(Cell<usize>);
+
+impl LinkSteps {
+    /// Charges the `steps` of a target about to be followed; `false` once the
+    /// path is past the limit, which is refused as a link loop is.
+    #[must_use]
+    pub(crate) fn charge(&self, steps: usize) -> bool {
+        let taken = self.0.get().saturating_add(steps);
+        self.0.set(taken);
+        taken <= link_step_limit()
+    }
+
+    /// The steps charged so far.
+    #[cfg(all(test, unix))]
+    pub(crate) const fn taken(&self) -> usize {
+        self.0.get()
+    }
+}
+
+/// What following a link is charged for its `target`: the names and `..` of
+/// the target, at least [`MIN_LINK_STEPS`], plus a share of its length as
+/// written.
+pub(crate) fn link_target_steps(target: &Path) -> usize {
+    let names = target
+        .components()
+        .filter(|component| matches!(component, Component::Normal(_) | Component::ParentDir))
+        .count();
+    names
+        .max(MIN_LINK_STEPS)
+        .saturating_add(target.as_os_str().len() / TARGET_BYTES_PER_STEP)
+}
+
+fn link_step_limit() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = injected_link_limit::get() {
+        return limit;
+    }
+    MAX_LINK_STEPS
+}
+
+/// A limit a test sets for its own thread.
+#[cfg(test)]
+pub(crate) mod injected_link_limit {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn get() -> Option<usize> {
+        LIMIT.get()
+    }
+
+    /// Runs `body` with `limit` in place of the real one.
+    #[cfg(unix)]
+    pub(crate) fn with<T>(limit: usize, body: impl FnOnce() -> T) -> T {
+        let previous = LIMIT.replace(Some(limit));
+        let _restore = std::mem::DropGuard::new(previous, |previous| LIMIT.set(previous));
+        body()
+    }
+}
 
 /// Longest single path component the host accepts (`NAME_MAX`), in bytes, or
 /// in UTF-16 units on Windows.
@@ -308,22 +396,80 @@ pub(crate) fn joined(base: &Path, tail: &Path) -> PathBuf {
     }
 }
 
-/// Refuses a landing that `model` cannot hold once `tail` is appended.
+/// What a landing may not exceed: the name lengths of a path model and the
+/// depth limit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LandingLimits {
+    model: PathModel,
+    depth: usize,
+}
+
+impl LandingLimits {
+    pub(crate) const fn of(model: PathModel, config: &SecurityConfig) -> Self {
+        Self {
+            model,
+            depth: config.max_path_depth.get(),
+        }
+    }
+
+    /// The name lengths of `model` and no depth limit.
+    #[cfg(test)]
+    pub(crate) const fn unbounded(model: PathModel) -> Self {
+        Self {
+            model,
+            depth: usize::MAX,
+        }
+    }
+}
+
+/// Why a landing is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LandingRefusal {
+    /// The path or one of its names is too long for the model.
+    TooLong,
+    /// The path holds more names than the depth limit.
+    TooDeep { depth: usize, max: usize },
+}
+
+impl From<LandingRefusal> for ArchiveError {
+    fn from(refusal: LandingRefusal) -> Self {
+        match refusal {
+            LandingRefusal::TooLong => Self::Io(name_too_long()),
+            LandingRefusal::TooDeep { depth, max } => Violation::LandingDepth { depth, max }.into(),
+        }
+    }
+}
+
+/// Refuses `landing`, the resolved parent of an entry relative to the root,
+/// when the path with `tail` appended exceeds `limits`.
 ///
-/// The single length rule for a projected landing, shared by the virtual tree
-/// and the directory walker so `verify`, the sinks and host extraction cannot
-/// disagree.
+/// The single rule for a projected landing, shared by the virtual tree, the
+/// directory walker and the destination check so `verify`, the sinks and host
+/// extraction cannot disagree.
 ///
 /// # Errors
 ///
-/// Returns the name-too-long error when the joined path or a component exceeds
-/// the model's limits.
+/// [`LandingRefusal::TooLong`] when the joined path or a component exceeds the
+/// model's limits, and only then [`LandingRefusal::TooDeep`] when it holds
+/// more names than the depth limit.
 pub(crate) fn projected_landing_within_limits(
-    model: PathModel,
+    limits: LandingLimits,
     landing: &Path,
     tail: &Path,
-) -> io::Result<()> {
-    model.check_name_lengths(&joined(landing, tail))
+) -> Result<(), LandingRefusal> {
+    let path = joined(landing, tail);
+    limits
+        .model
+        .check_name_lengths(&path)
+        .map_err(|_| LandingRefusal::TooLong)?;
+    let depth = path.components().count();
+    if depth > limits.depth {
+        return Err(LandingRefusal::TooDeep {
+            depth,
+            max: limits.depth,
+        });
+    }
+    Ok(())
 }
 
 /// A name's length in UTF-8 bytes, which is never below its length in UTF-16
@@ -530,12 +676,14 @@ pub(crate) trait FsView {
     ///
     /// # Errors
     ///
-    /// Same as [`FsView::canonicalize`].
+    /// Same as [`FsView::canonicalize`], and the loop error once the links of
+    /// the whole target exceed `steps`.
     fn follow_link_target(
         &self,
         path: &Path,
         _start: &Path,
         root: &Self::Root,
+        _steps: &LinkSteps,
     ) -> io::Result<Followed> {
         self.canonicalize(path, root).map(Followed::from)
     }
@@ -1162,8 +1310,8 @@ pub(crate) enum PlaceError {
     Conflict(Conflict),
     /// The tree is full.
     Budget(NodeBudgetExceeded),
-    /// The node landed at a path the model cannot hold.
-    LandingTooLong,
+    /// The node landed at a path past the landing limits.
+    Landing(LandingRefusal),
 }
 
 impl PlaceError {
@@ -1188,6 +1336,12 @@ impl From<io::Error> for PlaceError {
     }
 }
 
+impl From<LandingRefusal> for PlaceError {
+    fn from(refusal: LandingRefusal) -> Self {
+        Self::Landing(refusal)
+    }
+}
+
 impl From<NodeBudgetExceeded> for PlaceError {
     fn from(exceeded: NodeBudgetExceeded) -> Self {
         Self::Budget(exceeded)
@@ -1206,10 +1360,6 @@ pub(crate) enum NameRule {
     Portable,
     /// Case kept apart and canonically equivalent spellings one name, as on a
     /// case-sensitive APFS volume.
-    #[cfg_attr(
-        not(any(target_os = "macos", test)),
-        expect(dead_code, reason = "only macOS volumes are asked")
-    )]
     CaseSensitive,
 }
 
@@ -1239,6 +1389,26 @@ impl NameRule {
         #[cfg(not(target_os = "macos"))]
         let _ = path;
         Self::Host
+    }
+
+    /// The rule of the volume mounted at `dir`, `None` where `dir` is no
+    /// mount point. Only macOS is asked.
+    pub(crate) fn of_mount(dir: &Path) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            crate::types::dest_dir::mounted_volume_keeps_case(dir).map(|keeps_case| {
+                if keeps_case {
+                    Self::CaseSensitive
+                } else {
+                    Self::Host
+                }
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = dir;
+            None
+        }
     }
 
     fn fold_fn(self) -> FoldFn {
@@ -1330,6 +1500,9 @@ struct TreeNode {
     empty_merges: Vec<(PathBuf, PathBuf)>,
     /// The place of a symlink, in a tree that tracks places.
     place: Option<PlaceId>,
+    /// How names in this directory compare, on a volume mounted below the
+    /// destination; `None` for the rule of the tree.
+    fold: Option<FoldFn>,
 }
 
 impl TreeNode {
@@ -1342,6 +1515,7 @@ impl TreeNode {
             folded: HashMap::new(),
             empty_merges: Vec::new(),
             place: None,
+            fold: None,
         }
     }
 }
@@ -1509,7 +1683,12 @@ pub(crate) struct VirtualTree {
     root: PathBuf,
     nodes: Nodes,
     model: PathModel,
+    /// The most names a landing may hold.
+    max_depth: usize,
     fold: FoldFn,
+    /// The destination on disk, in a tree that asks each of its directories
+    /// whether a volume is mounted there.
+    mounts_below: Option<PathBuf>,
     budget: NodeBudget,
     recording: CollisionRecording,
     collisions: Vec<NameCollision>,
@@ -1537,15 +1716,18 @@ enum LinkOverFile {
 }
 
 impl VirtualTree {
-    /// Creates an empty tree rooted at `root` that applies `model`.
+    /// Creates an empty tree rooted at `root` that applies `limits`.
     pub(crate) fn new(
         root: &VirtualRoot,
-        model: PathModel,
+        limits: LandingLimits,
         budget: NodeBudget,
         recording: CollisionRecording,
     ) -> Self {
-        let fold = NameRule::from(model).fold_fn();
-        Self::build(root, model, fold, budget, recording)
+        let fold = NameRule::from(limits.model).fold_fn();
+        Self {
+            max_depth: limits.depth,
+            ..Self::build(root, limits.model, fold, budget, recording)
+        }
     }
 
     /// Compares names as `names` says the destination does, in place of the
@@ -1553,6 +1735,14 @@ impl VirtualTree {
     #[must_use]
     pub(crate) fn folding_as(mut self, names: NameRule) -> Self {
         self.fold = names.fold_fn();
+        self
+    }
+
+    /// Compares the names below a volume mounted in `dest`, the destination on
+    /// disk, as that volume does.
+    #[must_use]
+    pub(crate) fn judging_mounts(mut self, dest: &Path) -> Self {
+        self.mounts_below = Some(dest.to_path_buf());
         self
     }
 
@@ -1594,7 +1784,9 @@ impl VirtualTree {
             root: root.as_path().to_path_buf(),
             nodes: Nodes::new(),
             model,
+            max_depth: usize::MAX,
             fold,
+            mounts_below: None,
             budget,
             recording,
             collisions: Vec::new(),
@@ -1658,9 +1850,9 @@ impl VirtualTree {
     /// landing is checked against the model's name limits here.
     ///
     /// The returned path is relative, normalized and built only from names the
-    /// tree stored from validated entries. It is not re-checked against
-    /// `max_path_depth`: a landing reached through a link can be deeper than
-    /// the entry's own path.
+    /// tree stored from validated entries. A landing reached through a link can
+    /// be deeper than the entry's own path, so it is held to the depth limit
+    /// here too.
     ///
     /// # Errors
     ///
@@ -1668,8 +1860,8 @@ impl VirtualTree {
     /// a dangling symlink, a chain that loops or leaves the root, or an
     /// occupant the node cannot replace; the failure names what occupies the
     /// path), [`PlaceError::Budget`] when the tree is full, or
-    /// [`PlaceError::LandingTooLong`] when the landing exceeds the model's
-    /// limits.
+    /// [`PlaceError::Landing`] when the landing is too long for the model or
+    /// past the depth limit.
     pub(crate) fn project_landing<P: ParentCheck>(
         &mut self,
         rel: &SafePath<P>,
@@ -1697,9 +1889,7 @@ impl VirtualTree {
             .and_then(|l| l.existing)
             .map(|id| self.nodes.node(id).kind.occupant());
         let landing = self.landing_path(rel.as_path(), landed);
-        self.model
-            .check_name_lengths(&landing)
-            .map_err(|_| PlaceError::LandingTooLong)?;
+        self.fits(&landing)?;
         let landing = SafePath::from_normalized(landing)?;
         Ok(match occupant {
             None => Placement::New(landing),
@@ -1728,23 +1918,27 @@ impl VirtualTree {
         let landed = self.insert_node(rel.as_path(), node)?;
         if links_before || self.aliases_seen {
             let landing = self.landing_path(rel.as_path(), landed);
-            self.model
-                .check_name_lengths(&landing)
-                .map_err(|_| PlaceError::LandingTooLong)?;
+            self.fits(&landing)?;
         }
         Ok(())
     }
 
+    fn fits(&self, landing: &Path) -> Result<(), LandingRefusal> {
+        let limits = LandingLimits {
+            model: self.model,
+            depth: self.max_depth,
+        };
+        projected_landing_within_limits(limits, landing, Path::new(""))
+    }
+
     /// Refuses, before anything is inserted, a landing the model cannot hold.
     fn guard_landing(&self, rel: &Path) -> Result<(), PlaceError> {
-        let too_long = if self.links_seen {
-            self.projected_landing(rel)
-                .is_some_and(|landing| self.model.check_name_lengths(&landing).is_err())
+        if self.links_seen {
+            if let Some(landing) = self.projected_landing(rel) {
+                self.fits(&landing)?;
+            }
         } else {
-            self.model.check_name_lengths(rel).is_err()
-        };
-        if too_long {
-            return Err(PlaceError::LandingTooLong);
+            self.fits(rel)?;
         }
         Ok(())
     }
@@ -1768,11 +1962,17 @@ impl VirtualTree {
         let parent = rel.parent().unwrap_or_else(|| Path::new(""));
         let mut base = NodeId::ROOT;
         let mut hops = 0;
+        let steps = LinkSteps::default();
         let mut names = parent.components();
         let mut missing = Vec::new();
         for component in names.by_ref() {
             let step = Path::new("").components();
-            match self.walk_from(base, hops, Some(component), step, AbsentName::Fail) {
+            let start = WalkStart {
+                at: base,
+                hops,
+                steps: &steps,
+            };
+            match self.walk_from(start, Some(component), step, AbsentName::Fail) {
                 Ok(Walked {
                     end: Resolved::Inside(id),
                     hops: followed,
@@ -1950,7 +2150,13 @@ impl VirtualTree {
         let mut links = Vec::new();
         let start = Path::new("");
         let absent = AbsentName::Track { start };
-        if let Ok(walked) = self.walk_from(NodeId::ROOT, 0, None, target.components(), absent) {
+        let steps = LinkSteps::default();
+        let start = WalkStart {
+            at: NodeId::ROOT,
+            hops: 0,
+            steps: &steps,
+        };
+        if let Ok(walked) = self.walk_from(start, None, target.components(), absent) {
             if !walked.lost
                 && let Resolved::Inside(base) = walked.end
             {
@@ -2061,6 +2267,11 @@ impl VirtualTree {
     pub(crate) fn insert(&mut self, rel: &Path, node: Node) -> io::Result<()> {
         self.try_insert(rel, node)
             .map_err(|err| err.into_conflict().error)
+    }
+
+    /// Whether any symlink was ever stored.
+    pub(crate) const fn has_links(&self) -> bool {
+        self.links_seen
     }
 
     /// What an earlier entry left at `rel`, without following a link at the
@@ -2180,7 +2391,7 @@ impl VirtualTree {
         if let Some(&id) = node.children.get(name) {
             return Some(Found { id, alias: false });
         }
-        match (self.fold)(name) {
+        match (node.fold.unwrap_or(self.fold))(name) {
             Cow::Borrowed(_) => None,
             Cow::Owned(key) => node.folded.get(&key).map(|&id| Found { id, alias: true }),
         }
@@ -2188,6 +2399,16 @@ impl VirtualTree {
 
     fn child(&self, parent: NodeId, name: &OsStr) -> Option<NodeId> {
         self.lookup(parent, name).map(|found| found.id)
+    }
+
+    /// The rule of the volume mounted where the directory `node` stands.
+    fn mounted_fold(&self, node: &TreeNode) -> Option<FoldFn> {
+        let dest = self.mounts_below.as_ref()?;
+        if node.kind != Node::Dir {
+            return None;
+        }
+        let path = dest.join(self.spelled(node.parent, &[&node.name]));
+        NameRule::of_mount(&path).map(NameRule::fold_fn)
     }
 
     /// Adds a node under `parent`.
@@ -2200,8 +2421,11 @@ impl VirtualTree {
         self.budget.charge()?;
         let is_link = matches!(kind, Node::Symlink(_) | Node::OpaqueSymlink);
         self.links_seen |= is_link;
-        let id = self.nodes.push(TreeNode::new(kind, name, parent));
-        let key = match (self.fold)(name) {
+        let inherited = self.nodes.node(parent).fold;
+        let mut node = TreeNode::new(kind, name, parent);
+        node.fold = self.mounted_fold(&node).or(inherited);
+        let id = self.nodes.push(node);
+        let key = match (inherited.unwrap_or(self.fold))(name) {
             Cow::Borrowed(_) => None,
             Cow::Owned(key) => Some(key),
         };
@@ -2292,18 +2516,31 @@ impl VirtualTree {
 
     /// Resolves `path` through the tree's links.
     fn walk<'p>(&'p self, path: &'p Path, absent: AbsentName<'_>) -> io::Result<Walked<'p>> {
+        self.walk_charging(path, absent, &LinkSteps::default())
+    }
+
+    /// [`walk`](Self::walk) as part of a path that already spent `steps`.
+    fn walk_charging<'p>(
+        &'p self,
+        path: &'p Path,
+        absent: AbsentName<'_>,
+        steps: &LinkSteps,
+    ) -> io::Result<Walked<'p>> {
         let Ok(rel) = path.strip_prefix(&self.root) else {
             return Ok(Walked::outside());
         };
-        self.walk_from(NodeId::ROOT, 0, None, rel.components(), absent)
+        let start = WalkStart {
+            at: NodeId::ROOT,
+            hops: 0,
+            steps,
+        };
+        self.walk_from(start, None, rel.components(), absent)
     }
 
-    /// [`walk`](Self::walk) of `first` and then `reading` from the node `at`,
-    /// reached through `hops` symlinks.
+    /// [`walk`](Self::walk) of `first` and then `reading` from `start`.
     fn walk_from<'p>(
         &'p self,
-        at: NodeId,
-        hops: usize,
+        start: WalkStart<'_, NodeId>,
         first: Option<Component<'p>>,
         reading: Components<'p>,
         absent: AbsentName<'_>,
@@ -2311,7 +2548,7 @@ impl VirtualTree {
         let mut followed = Vec::new();
         let reached = walk_links(
             self,
-            WalkStart { at, hops },
+            start,
             first.map(Step::from),
             reading,
             absent,
@@ -2380,9 +2617,13 @@ impl<'p> NodeSource<'p> for VirtualTree {
         })
     }
 
-    fn read(&'p self, _: &mut NodeId, (_, target): (NodeId, &'p Path)) -> Option<Components<'p>> {
+    fn read(
+        &'p self,
+        _: &mut NodeId,
+        (_, target): (NodeId, &'p Path),
+    ) -> Option<(Components<'p>, usize)> {
         let outside = target.has_root() || target.components().next().is_some_and(is_prefix);
-        (!outside).then(|| target.components())
+        (!outside).then(|| (target.components(), link_target_steps(target)))
     }
 }
 
@@ -2496,13 +2737,14 @@ impl FsView for VirtualTree {
         path: &Path,
         start: &Path,
         _: &VirtualRoot,
+        steps: &LinkSteps,
     ) -> io::Result<Followed> {
         let start = start
             .strip_prefix(&self.root)
             .unwrap_or_else(|_| Path::new(""));
         let Walked {
             end, tail, lost, ..
-        } = self.walk(path, AbsentName::Track { start })?;
+        } = self.walk_charging(path, AbsentName::Track { start }, steps)?;
         match end {
             Resolved::Inside(id) if lost => {
                 Ok(Followed::Absent(self.root.join(self.spelled(id, &tail))))
@@ -2610,15 +2852,19 @@ pub(crate) trait NodeSource<'s> {
         absent: AbsentName<'_>,
     ) -> io::Result<Looked<Self::Link>>;
 
-    /// The target of `link`, met at `at`; `None` when it leaves the root.
-    fn read(&'s self, at: &mut Self::At, link: Self::Link) -> Option<Self::Reading>;
+    /// The target of `link`, met at `at`, and what following it is charged,
+    /// by [`link_target_steps`] of the target as written; `None` when it
+    /// leaves the root.
+    fn read(&'s self, at: &mut Self::At, link: Self::Link) -> Option<(Self::Reading, usize)>;
 }
 
 /// Where a walk begins.
-pub(crate) struct WalkStart<A> {
+pub(crate) struct WalkStart<'c, A> {
     pub(crate) at: A,
     /// The links already followed to reach `at`.
     pub(crate) hops: usize,
+    /// What the path the walk is part of has spent on link targets.
+    pub(crate) steps: &'c LinkSteps,
 }
 
 /// Where a walk that stayed inside the root ended.
@@ -2640,13 +2886,17 @@ pub(crate) struct WalkEnd<A, N> {
 /// over the destination.
 pub(crate) fn walk_links<'s, S: NodeSource<'s>>(
     source: &'s S,
-    start: WalkStart<S::At>,
+    start: WalkStart<'_, S::At>,
     mut first: Option<Step<S::Name>>,
     mut reading: S::Reading,
     absent: AbsentName<'_>,
     mut followed: impl FnMut(&S::Link),
 ) -> io::Result<Option<WalkEnd<S::At, S::Name>>> {
-    let WalkStart { mut at, mut hops } = start;
+    let WalkStart {
+        mut at,
+        mut hops,
+        steps,
+    } = start;
     // The paths whose symlink led to the one being read.
     let mut suspended: Vec<S::Reading> = Vec::new();
     let mut tail: Vec<S::Name> = Vec::new();
@@ -2694,9 +2944,12 @@ pub(crate) fn walk_links<'s, S: NodeSource<'s>>(
                     if hops > source.hop_limit() {
                         return Err(model_loop_error());
                     }
-                    let Some(target) = source.read(&mut at, link) else {
+                    let Some((target, charge)) = source.read(&mut at, link) else {
                         return Ok(None);
                     };
+                    if !steps.charge(charge) {
+                        return Err(model_loop_error());
+                    }
                     suspended.push(std::mem::replace(&mut reading, target));
                 }
             },
@@ -3070,7 +3323,7 @@ mod tests {
         };
         let tag = match outcome {
             Ok(()) => "accepted",
-            Err(PlaceError::LandingTooLong) => "too long",
+            Err(PlaceError::Landing(_)) => "too long",
             Err(PlaceError::Conflict(_)) => "conflict",
             Err(PlaceError::Budget(_)) => "budget",
         };
@@ -3171,7 +3424,7 @@ mod tests {
 
         let refused = t.check_landing(&long, Node::File);
 
-        assert_matches!(refused, Err(PlaceError::LandingTooLong));
+        assert_matches!(refused, Err(PlaceError::Landing(LandingRefusal::TooLong)));
         assert_eq!(t.occupant(Path::new(&name)), None);
         let fits = SafePath::for_test("dir/ok");
         assert!(t.check_landing(&fits, Node::File).is_ok());
@@ -3181,7 +3434,7 @@ mod tests {
         let through = SafePath::for_test(&format!("alias/{}", "n".repeat(MAX_PATH_LEN)));
         assert_matches!(
             t.check_landing(&through, Node::File),
-            Err(PlaceError::LandingTooLong)
+            Err(PlaceError::Landing(LandingRefusal::TooLong))
         );
     }
 
@@ -3198,7 +3451,7 @@ mod tests {
 
         let long = SafePath::for_test(&format!("alias/{}", "n".repeat(MAX_PATH_LEN)));
         let refused = t.project_landing(&long, Node::File);
-        assert_matches!(refused, Err(PlaceError::LandingTooLong));
+        assert_matches!(refused, Err(PlaceError::Landing(LandingRefusal::TooLong)));
         let name = format!("real/{}", "n".repeat(MAX_PATH_LEN));
         assert_eq!(
             t.occupant(Path::new(&name)),
@@ -3209,7 +3462,7 @@ mod tests {
             SafePath::for_test(&format!("alias/p/q/{}", "n".repeat(MAX_PATH_LEN)));
         assert_matches!(
             t.project_landing(&missing_parents, Node::File),
-            Err(PlaceError::LandingTooLong)
+            Err(PlaceError::Landing(LandingRefusal::TooLong))
         );
         assert_eq!(t.occupant(Path::new("real/p")), None);
     }
@@ -3219,7 +3472,8 @@ mod tests {
         let at_limit = crate::test_utils::path_of_len(MAX_PATH_LEN);
         let landing = Path::new(&at_limit);
         let check = |landing: &Path, tail: &str| {
-            projected_landing_within_limits(PathModel::Host, landing, Path::new(tail))
+            let limits = LandingLimits::unbounded(PathModel::Host);
+            projected_landing_within_limits(limits, landing, Path::new(tail))
         };
         assert!(check(landing, "").is_ok());
         assert!(check(landing, "x").is_err());

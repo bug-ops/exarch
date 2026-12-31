@@ -48,6 +48,7 @@ _Durability = Literal["synced", "unsynced"]
 _ExistingFiles = Literal["skip", "overwrite", "refuse"]
 _Staging = Literal["in_place", "atomic", "atomic_replace"]
 _MarkPropagation = Literal["never", "when_marked"]
+_DestinationPreflight = Literal["off", "check"]
 _MarkState = Literal[
     "not_requested", "unsupported_platform", "unmarked", "unreadable", "propagated"
 ]
@@ -206,6 +207,7 @@ _ConfigSetting = Literal[
     "strip_components",
     "stored_targets",
     "mark_propagation",
+    "preflight",
 ]
 _PolicySetting = Literal["symlinks", "hardlinks", "solid_archives", "banned_components", "max_path_depth", "windows_reserved_names", "max_tar_metadata_bytes", "repeated_paths"]  # noqa: E501  # fmt: skip
 
@@ -290,6 +292,11 @@ class SecurityConfig:
     def with_max_path_depth(self, depth: int) -> SecurityConfig:
         """Sets the maximum path depth.
 
+        It bounds the names in an entry's path, and in where an entry lands when
+        its parents run through a symlink. A symlink or hardlink target may
+        hold at most as many names and at most as many ``..``, counted
+        separately.
+
         Raises ``InvalidConfigurationError`` for zero, a negative or oversized integer;
         its ``setting`` attribute is
         ``"max_path_depth"``.
@@ -301,7 +308,14 @@ class SecurityConfig:
         ...
 
     def with_allow_hardlinks(self, allow: bool = True) -> SecurityConfig:
-        """Allows or denies hardlinks."""
+        """
+        Allows or denies hardlinks.
+
+        A hardlink is extracted as a copy of its target. On Unix a target whose
+        mode denies its owner read can be copied only while the run holds it
+        open: a run keeps the first 64 such files it writes, whether or not a
+        hardlink names them, and a hardlink to a later one fails.
+        """
         ...
 
     def with_allow_absolute_paths(self, allow: bool = True) -> SecurityConfig:
@@ -587,7 +601,12 @@ class SecurityConfig:
     def max_file_count(self, value: int) -> None: ...
     @property
     def max_path_depth(self) -> int:
-        """Maximum path depth allowed (default: 32)."""
+        """
+        Maximum path depth allowed (default: 32).
+
+        It bounds an entry's path, where an entry lands through symlinks, and
+        the names and the ``..`` of a link target.
+        """
         ...
 
     @max_path_depth.setter
@@ -926,10 +945,41 @@ class ExtractionOptions:
         """
         ...
 
+    def with_preflight(self, value: _DestinationPreflight) -> ExtractionOptions:
+        """
+        Sets whether the destination is checked before the first write.
+
+        ``"off"`` (default) extracts without a check. ``"check"`` lists the
+        archive first and refuses, before anything is written, what the run
+        would be refused for in the existing destination; the error then carries
+        no partial-extraction counts. ``"refuse"`` requires every landing to be
+        vacant; a ``"skip"`` run is not refused for an occupied file or link
+        landing. A destination that does not exist is not simulated, so a
+        refusal can follow the first write into it, and the check is advisory:
+        another process, a path the check cannot decide (the check passes it),
+        a decode error, a full disk or the total-size quota spent by the copies
+        hardlinks make can still fail the run.
+
+        It costs a list pass. Only ``"in_place"`` extraction is checked;
+        atomic staging and the in-memory functions take no check.
+
+        Raises:
+            InvalidConfigurationError: any other string
+                (``setting == "preflight"``).
+        """
+        ...
+
     def build(self) -> ExtractionOptions:
         """Finalizes the configuration."""
         ...
 
+    @property
+    def preflight(self) -> _DestinationPreflight:
+        """Whether the destination is checked first (default: ``"off"``)."""
+        ...
+
+    @preflight.setter
+    def preflight(self, value: _DestinationPreflight) -> None: ...
     @property
     def mark_propagation(self) -> _MarkPropagation:
         """Whether the download-origin mark is copied (default: ``"never"``)."""

@@ -19,6 +19,7 @@ use std::sync::Arc;
 use crate::ArchiveReader;
 use crate::ArchiveWriter;
 use crate::DecodeReuse;
+use crate::EntryPosition;
 use crate::EntrySink;
 use crate::ExtractionOptions;
 use crate::ExtractionReport;
@@ -30,6 +31,7 @@ use crate::ProgressCallback;
 use crate::Result;
 use crate::SecurityConfig;
 use crate::SinkOptions;
+use crate::StoredTargets;
 use crate::VerificationOptions;
 use crate::api::extract_to_sink_reusing;
 use crate::api::extract_validated;
@@ -49,6 +51,7 @@ use crate::inspection::ArchiveManifest;
 use crate::inspection::VerificationReport;
 use crate::inspection::list::ListPass;
 use crate::listed::ListedArchive;
+use crate::listed::ListedExtractOptions;
 use crate::listed::ListedRun;
 use crate::staging::extract_staged;
 
@@ -68,6 +71,57 @@ impl OptionalProgress<'_> {
             None => operation(&mut NoopProgress),
         }
     }
+}
+
+/// Forwards cancellation alone, so that the list pass before an extraction
+/// reports no entry to the caller's callback.
+struct CancellationOnly<'a>(&'a mut dyn ProgressCallback);
+
+impl ProgressCallback for CancellationOnly<'_> {
+    fn on_entry_start(&mut self, _path: &Path, _position: EntryPosition) {}
+
+    fn on_bytes_written(&mut self, _bytes: u64) {}
+
+    fn on_entry_complete(&mut self, _path: &Path) {}
+
+    fn on_complete(&mut self) {}
+
+    fn is_cancelled(&mut self) -> bool {
+        self.0.is_cancelled()
+    }
+}
+
+/// Lists `archive`, checks `output_dir` against the listing and extracts from
+/// what the listing kept.
+fn extract_after_check(
+    archive: &Path,
+    output_dir: &Path,
+    config: &SecurityConfig,
+    options: &ExtractionOptions,
+    progress: &mut dyn ProgressCallback,
+    credentials: Credentials,
+) -> Result<ExtractionReport> {
+    // Only the check of an existing destination compares link targets.
+    let stored_targets = if config.allowed.symlinks.is_allowed() && output_dir.exists() {
+        StoredTargets::Read
+    } else {
+        StoredTargets::Skip
+    };
+    let run = ListedRun {
+        options: ListOptions::default()
+            .with_stored_targets(stored_targets)
+            .with_existing_files(options.existing_files),
+        destination: Some(output_dir),
+    };
+    let listed = ListedArchive::list(
+        archive,
+        config,
+        run,
+        options.decode_reuse,
+        Some(&mut CancellationOnly(&mut *progress)),
+        credentials,
+    )?;
+    listed.extract(output_dir, &ListedExtractOptions::of(options), progress)
 }
 
 /// The configuration, options and optional progress callback that every
@@ -240,6 +294,16 @@ impl<'a> ExtractRequest<'a> {
         let Self(request) = self;
         let credentials = request.credentials();
         request.run(|config, options, progress| {
+            if options.preflight.applies_to(options.staging) {
+                return extract_after_check(
+                    archive.as_ref(),
+                    output_dir.as_ref(),
+                    config,
+                    &options,
+                    progress,
+                    credentials,
+                );
+            }
             extract_staged(
                 output_dir.as_ref(),
                 &options,
@@ -504,19 +568,15 @@ impl<'a> ListRequest<'a> {
     /// writes into `destination` in place
     /// ([`Staging::InPlace`](crate::Staging::InPlace)).
     ///
-    /// A successful listing is the same. A failed one reports the refusal
-    /// that extraction raises first, which can be a path already occupied in
-    /// `destination` before the entry the listing failed at, as far as this
-    /// can be told without decoding further. The occupied path is judged under
+    /// A successful listing is the same. A failed one reports the refusal that
+    /// extraction raises first among the entries listed so far and the one the
+    /// listing failed at, found by replaying them against `destination` without
+    /// creating or writing anything. An occupied path is judged under
     /// [`ListOptions::existing_files`], so set it to the policy of the later
-    /// extraction. Nothing is created or written, and a missing `destination`
-    /// holds nothing. A failed listing may report its own error instead of the
-    /// first refusal where an archive symlink leads to something the
-    /// destination holds, and from an archive symlink on whose path the
-    /// destination keeps under
-    /// [`ExistingFiles::Skip`](crate::ExistingFiles::Skip). A link target that
-    /// passes through a symlink of the destination is judged as if that symlink
-    /// did not exist.
+    /// extraction; unset, it counts as
+    /// [`ExistingFiles::Skip`](crate::ExistingFiles::Skip). A missing
+    /// `destination` holds nothing. Where the replay cannot tell, the listing's
+    /// own error stands.
     ///
     /// The report is not guaranteed for a staged extraction, which writes into
     /// an empty directory (use [`for_extraction`](Self::for_extraction)), nor

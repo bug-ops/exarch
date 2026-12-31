@@ -103,7 +103,8 @@ inductive Outside where
   | nonAscii
   /-- A NUL byte in a name or link target. -/
   | nulByte
-  /-- An entry name or symlink target deeper than the default `max_path_depth`. -/
+  /-- An entry name deeper than the default `max_path_depth`, or a link target with more names
+  or more `..` than it. -/
   | pathDepth
 
 /-- Wire text of the reason. -/
@@ -133,12 +134,18 @@ def isBanned (s : String) : Bool := (normComps s).any (fun c => bannedComponents
 /-- A text with a character beyond ASCII. -/
 def isNonAscii (s : String) : Bool := s.toList.any (fun c => c.toNat > 127)
 
+/-- A link target with more names, or more `..`, than `max_path_depth`. -/
+def isTooDeepTarget (t : String) : Bool :=
+  let cs := normComps t
+  (cs.filter (· != "..")).length > maxPathDepth || (cs.filter (· == "..")).length > maxPathDepth
+
 /-- Why a link target lies outside the domain. -/
 def targetOutside (t : String) : Option Outside :=
   if t.isEmpty then some .emptyTarget
   else if hasNul t then some .nulByte
   else if isAbsolute t then some .absoluteTarget
   else if isBanned t then some .bannedComponent
+  else if isTooDeepTarget t then some .pathDepth
   else if isNonAscii t then some .nonAscii
   else none
 
@@ -154,10 +161,7 @@ def entryOutside (e : Entry) : Option Outside :=
   else match e.kind with
     | .dir => none
     | .file _ => if (normComps e.name).isEmpty then some .emptyName else none
-    | .symlink t =>
-      if (normComps e.name).isEmpty then some .emptyName
-      else if ((normComps t).filter (· != "..")).length > maxPathDepth then some .pathDepth
-      else targetOutside t
+    | .symlink t => if (normComps e.name).isEmpty then some .emptyName else targetOutside t
     | .hardlink t => if (normComps e.name).isEmpty then some .emptyName else targetOutside t
 
 /-- A path as text. -/

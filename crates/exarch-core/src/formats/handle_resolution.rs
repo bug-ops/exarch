@@ -30,6 +30,8 @@
 //!   or, on Unix, the root as the caller wrote it (`/var/x` for
 //!   `/private/var/x`); any other spelling of the same place (a bind mount, a
 //!   `SUBST` drive, a short name, another alias) is an escape;
+//! - a path that goes further through links than [`LinkSteps`] allows is
+//!   unresolvable;
 //! - more than [`MAX_SYMLINK_HOPS`] links is unresolvable; a component that is
 //!   missing, or a file where a directory is needed, is absent
 //!   ([`Refusal::Absent`]) for the walker, and for link validation a missing
@@ -56,9 +58,11 @@ use crate::formats::short_name::AliasedName;
 use crate::formats::short_name::Spelling;
 use crate::security::fs_view::LinkBase;
 use crate::security::fs_view::LinkKind;
+use crate::security::fs_view::LinkSteps;
 use crate::security::fs_view::MAX_SYMLINK_HOPS;
 use crate::security::fs_view::Occupant;
 use crate::security::fs_view::ParentBlocker;
+use crate::security::fs_view::link_target_steps;
 use crate::security::fs_view::name_too_long;
 #[cfg(windows)]
 use crate::security::fs_view::strip_prefix_folded;
@@ -269,8 +273,10 @@ enum Existence {
 /// the window only moves the position; the ancestors are re-opened from the
 /// root, keeping the last window, only when a later component needs a handle,
 /// so a run of `..` that ends at the root opens nothing.
-pub(crate) struct LinkCursor<'r> {
+pub(crate) struct LinkCursor<'r, 's> {
     root: &'r PinnedRoot,
+    /// What the path being resolved has spent on link targets.
+    steps: &'s LinkSteps,
     /// The handle of `position`, or `None` until it is re-opened.
     dir: Option<VettedDir>,
     /// Handles of the ancestors of `position`, nearest last.
@@ -291,7 +297,7 @@ pub(crate) struct LinkCursor<'r> {
     lost: bool,
 }
 
-impl<'r> LinkCursor<'r> {
+impl<'r, 's> LinkCursor<'r, 's> {
     /// Starts at the symlink `leaf` inside `parent`, which sits at `here`
     /// below the root, and resolves it to the directory it names.
     ///
@@ -304,8 +310,9 @@ impl<'r> LinkCursor<'r> {
         parent: &VettedDir,
         here: &Path,
         leaf: Leaf<'_>,
+        steps: &'s LinkSteps,
     ) -> Resolution<(PathBuf, VettedDir)> {
-        Self::at_site_capped(root, parent, here, leaf, MAX_HELD_DIRS)
+        Self::at_site_capped(root, parent, here, leaf, steps, MAX_HELD_DIRS)
             .map(|(position, dir, _)| (position, dir))
     }
 
@@ -316,10 +323,11 @@ impl<'r> LinkCursor<'r> {
         parent: &VettedDir,
         here: &Path,
         leaf: Leaf<'_>,
+        steps: &'s LinkSteps,
         held_cap: usize,
     ) -> Resolution<(PathBuf, VettedDir, usize)> {
         let mut cursor = Self::new(
-            root,
+            (root, steps),
             parent.reopen().map_err(|e| Refusal::of_probe(&e))?,
             here.to_path_buf(),
             Existence::Required,
@@ -333,7 +341,7 @@ impl<'r> LinkCursor<'r> {
     }
 
     fn new(
-        root: &'r PinnedRoot,
+        (root, steps): (&'r PinnedRoot, &'s LinkSteps),
         dir: VettedDir,
         position: PathBuf,
         existence: Existence,
@@ -341,6 +349,7 @@ impl<'r> LinkCursor<'r> {
     ) -> Self {
         Self {
             root,
+            steps,
             dir: Some(dir),
             parents: VecDeque::new(),
             held_cap,
@@ -372,14 +381,15 @@ impl<'r> LinkCursor<'r> {
         base: LinkBase,
         target: &Path,
     ) -> Resolution<PathBuf> {
-        Self::for_target_capped(root, link, base, target, MAX_HELD_DIRS)
+        let steps = LinkSteps::default();
+        LinkCursor::for_target_capped((root, &steps), link, base, target, MAX_HELD_DIRS)
             .map(|(resolved, _)| resolved)
     }
 
     /// [`Self::for_target`] holding at most `held_cap` ancestor handles; also
     /// returns the most handles held at once.
     fn for_target_capped(
-        root: &'r PinnedRoot,
+        (root, steps): (&'r PinnedRoot, &'s LinkSteps),
         link: &Path,
         base: LinkBase,
         target: &Path,
@@ -390,7 +400,7 @@ impl<'r> LinkCursor<'r> {
             LinkBase::Destination => Path::new(""),
         };
         let mut cursor = Self::new(
-            root,
+            (root, steps),
             root.dir().reopen().map_err(|e| Refusal::of_probe(&e))?,
             PathBuf::new(),
             Existence::LexicalTail {
@@ -582,6 +592,9 @@ impl<'r> LinkCursor<'r> {
         } else {
             target
         };
+        if !self.steps.charge(link_target_steps(&relative)) {
+            return Err(Refusal::Unresolvable);
+        }
         self.pending.push_front(Step::LinkEnd);
         self.active_links = self
             .active_links
@@ -682,6 +695,13 @@ impl<'r> LinkCursor<'r> {
 #[expect(clippy::unwrap_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
+    use crate::inspection::overlay::Overlay;
+    use crate::security::fs_view::FsView;
+    use crate::security::fs_view::ModelRoot;
+    use crate::security::fs_view::Node;
+    use crate::security::fs_view::VirtualRoot;
+    use crate::security::fs_view::VirtualTree;
+    use proptest::prelude::*;
     use std::assert_matches;
     use std::ffi::OsStr;
     use std::os::unix::fs::symlink;
@@ -908,8 +928,10 @@ mod tests {
         let tree = fixture(&["p/q/r", "p/s"], &[], &[("p/q/r/l", "../../s")]);
         let parent = open(&tree, "p/q/r");
 
+        let steps = LinkSteps::default();
         let (position, dir) =
-            LinkCursor::at_site(&tree.root, &parent, Path::new("p/q/r"), leaf("l")).unwrap();
+            LinkCursor::at_site(&tree.root, &parent, Path::new("p/q/r"), leaf("l"), &steps)
+                .unwrap();
 
         assert_eq!(position, Path::new("p/s"));
         assert_eq!(dir.probe(leaf("missing")).unwrap(), None);
@@ -923,8 +945,14 @@ mod tests {
             &[("to_dir", "d"), ("to_file", "f"), ("to_missing", "nope/x")],
         );
         let at = |name: &str| {
-            LinkCursor::at_site(&tree.root, tree.root.dir(), Path::new(""), leaf(name))
-                .map(|(position, _)| position)
+            LinkCursor::at_site(
+                &tree.root,
+                tree.root.dir(),
+                Path::new(""),
+                leaf(name),
+                &LinkSteps::default(),
+            )
+            .map(|(position, _)| position)
         };
         assert_eq!(at("to_dir").unwrap(), Path::new("d"));
         assert_matches!(at("to_file"), Err(Refusal::Absent));
@@ -940,7 +968,7 @@ mod tests {
         let up = format!("{}x", "../".repeat(DEPTH));
 
         let (capped, peak) = LinkCursor::for_target_capped(
-            &tree.root,
+            (&tree.root, &LinkSteps::default()),
             Path::new(&link),
             LinkBase::LinkDirectory,
             Path::new(&up),
@@ -948,7 +976,7 @@ mod tests {
         )
         .unwrap();
         let (uncapped, wide) = LinkCursor::for_target_capped(
-            &tree.root,
+            (&tree.root, &LinkSteps::default()),
             Path::new(&link),
             LinkBase::LinkDirectory,
             Path::new(&up),
@@ -969,7 +997,7 @@ mod tests {
         let tree = fixture(&[&deep], &[], &[]);
 
         let (resolved, peak) = LinkCursor::for_target_capped(
-            &tree.root,
+            (&tree.root, &LinkSteps::default()),
             Path::new(&format!("{deep}/l")),
             LinkBase::LinkDirectory,
             Path::new("x"),
@@ -990,8 +1018,9 @@ mod tests {
         symlink(&up, tree.path.join(&deep).join("l")).unwrap();
         let parent = open(&tree, &deep);
 
+        let steps = LinkSteps::default();
         let (position, _, peak) =
-            LinkCursor::at_site_capped(&tree.root, &parent, Path::new(&deep), leaf("l"), 4)
+            LinkCursor::at_site_capped(&tree.root, &parent, Path::new(&deep), leaf("l"), &steps, 4)
                 .unwrap();
 
         assert_eq!(position, Path::new(&vec!["d"; 40].join("/")));
@@ -1034,5 +1063,127 @@ mod tests {
         let refs: Vec<(&str, &str)> = long.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
         let tree = fixture(&["D1"], &[], &refs);
         assert_matches!(resolve(&tree, "l", "c0/x"), Err(Refusal::Unresolvable));
+    }
+
+    /// A piece of a random link target: a name, `..`, `.`, `./.`, repeated
+    /// `./` or a long name.
+    fn part() -> impl Strategy<Value = String> {
+        let short = prop::sample::select(vec!["a", "c", "x", "..", ".", "./."]);
+        prop_oneof![
+            8 => short.prop_map(str::to_owned),
+            1 => (1usize..100).prop_map(|runs| format!("{}.", "./".repeat(runs))),
+            1 => (100usize..200).prop_map(|len| "n".repeat(len)),
+        ]
+    }
+
+    /// The targets of `l0` to `l4`, each naming at most one later link, so no
+    /// walk loops or nears the hop limit; `true` writes it as an absolute path
+    /// of the destination on disk.
+    fn link_targets() -> impl Strategy<Value = Vec<(String, bool)>> {
+        let link = |index: usize| {
+            let later = if index + 1 < LINKS {
+                prop::option::of(index + 1..LINKS).boxed()
+            } else {
+                Just(None).boxed()
+            };
+            (
+                prop::collection::vec(part(), 0..3),
+                later,
+                prop::collection::vec(part(), 0..3),
+                any::<bool>(),
+                any::<bool>(),
+            )
+                .prop_map(|(mut head, next, tail, trailing, absolute)| {
+                    head.extend(next.map(|next| format!("l{next}")));
+                    head.extend(tail);
+                    if head.is_empty() {
+                        head.push("a".to_owned());
+                    }
+                    let mut target = head.join("/");
+                    if trailing {
+                        target.push('/');
+                    }
+                    (target, absolute)
+                })
+        };
+        (0..LINKS).map(link).collect::<Vec<_>>()
+    }
+
+    const LINKS: usize = 5;
+
+    fn probe_path() -> impl Strategy<Value = String> {
+        let component = prop_oneof![part(), (0..LINKS).prop_map(|index| format!("l{index}")),];
+        prop::collection::vec(component, 1..5).prop_map(|parts| parts.join("/"))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(200))]
+
+        #[test]
+        fn every_walker_charges_a_path_the_same(
+            links in link_targets(),
+            probe in probe_path(),
+        ) {
+            let dirs = ["a/c", "c"];
+            let tree = fixture(&dirs, &[], &[]);
+            let mut model = VirtualTree::for_test(&VirtualRoot::new());
+            for dir in dirs {
+                model.insert(Path::new(dir), Node::Dir).unwrap();
+            }
+            for (index, (target, absolute)) in links.iter().enumerate() {
+                let name = format!("l{index}");
+                let on_disk = if *absolute {
+                    tree.path.join(target)
+                } else {
+                    PathBuf::from(target)
+                };
+                symlink(&on_disk, tree.path.join(&name)).unwrap();
+                // A tree holds no absolute target: it gets the part of one
+                // below the destination, which is what the others charge.
+                let held = if *absolute {
+                    dest_relative(&on_disk, tree.root.dest()).unwrap()
+                } else {
+                    on_disk
+                };
+                model
+                    .insert(Path::new(&name), Node::Symlink(held))
+                    .unwrap();
+            }
+
+            let by_cursor = LinkSteps::default();
+            let resolved = LinkCursor::for_target_capped(
+                (&tree.root, &by_cursor),
+                Path::new("probe"),
+                LinkBase::Destination,
+                Path::new(&probe),
+                MAX_HELD_DIRS,
+            );
+            let dest = tree.root.dest();
+            let empty = VirtualTree::for_test(&VirtualRoot::new());
+            let by_overlay = LinkSteps::default();
+            Overlay::new(dest, &empty, None)
+                .walk_target(Path::new(&probe), &by_overlay)
+                .ok();
+            let root = VirtualRoot::new();
+            let by_model = LinkSteps::default();
+            model
+                .follow_link_target(
+                    &root.as_path().join(&probe),
+                    root.as_path(),
+                    &root,
+                    &by_model,
+                )
+                .ok();
+
+            let taken = [by_overlay.taken(), by_model.taken()];
+            prop_assert_eq!(
+                taken,
+                [by_cursor.taken(); 2],
+                "links {:?}, probe {}, cursor {:?}",
+                links,
+                probe,
+                resolved.map(|(position, _)| position)
+            );
+        }
     }
 }

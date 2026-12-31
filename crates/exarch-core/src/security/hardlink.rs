@@ -19,6 +19,7 @@ use crate::security::fs_view::HostFs;
 use crate::security::fs_view::LinkBase;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::ModelRoot;
+use crate::security::fs_view::Node;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
 use crate::security::fs_view::relative_below;
@@ -399,7 +400,7 @@ pub(crate) fn check_target_in<V: FsView>(
         link: link_path,
         kind: LinkKind::Hardlink,
     };
-    check_target_components(target, site, view.path_model(), config)?;
+    check_target_components(target, site, LinkBase::Destination, root, config, view)?;
 
     // Resolve target against destination, following any on-disk symlinks
     // encountered during traversal.
@@ -469,7 +470,16 @@ pub(crate) fn resolve_on_tree<'p>(
     tree: &VirtualTree,
 ) -> Result<&'p HardlinkTarget> {
     let target = plan.require_extracted()?;
-    claims.require_unambiguous(link.entry, target.as_path(), &DiskLinks::Unknown)?;
+    claims.require_unambiguous(
+        link.entry,
+        target.as_path(),
+        &DiskLinks::Unknown {
+            stands: &|path| tree.exists(&root.as_path().join(path)),
+        },
+    )?;
+    if is_file_without_links(target.as_path(), tree) {
+        return Ok(target);
+    }
     let mut resolved = None;
     check_target_in(link.landing, target.as_path(), root, config, tree)
         .and_then(|checked| {
@@ -486,6 +496,16 @@ pub(crate) fn resolve_on_tree<'p>(
             other => other,
         })?;
     Ok(target)
+}
+
+/// Whether `target` names a file of a tree without symlinks by names alone.
+/// The first pass judged the path itself, so nothing is left to resolve.
+fn is_file_without_links(target: &Path, tree: &VirtualTree) -> bool {
+    !tree.has_links()
+        && target
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+        && matches!(tree.node_at(target), Some(Node::File))
 }
 
 /// Fails when a symlink on the way to `target` is a place several entries

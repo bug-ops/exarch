@@ -28,6 +28,7 @@ use crate::security::context::ValidationContext;
 use crate::security::fs_view::FsView;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::ModelRoot as _;
+use crate::security::fs_view::NameRule;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
 use crate::security::fs_view::first_blocking_ancestor;
@@ -329,6 +330,17 @@ impl<'a> ValidatorCore<'a> {
             include_hits: IncludeHits::of(&config.selection),
             claims: LandingClaims::new(config.allowed.hardlinks, &config.selection),
         }
+    }
+
+    /// Judges a hardlink target as a check of `dest` does, keeping case apart
+    /// where the volume of `dest` does.
+    #[must_use]
+    pub(crate) fn judging_targets_on(mut self, dest: &Path) -> Self {
+        if self.config.allowed.hardlinks.is_allowed() {
+            let names = NameRule::of_volume(dest);
+            self.claims = self.claims.judging_targets_as(names);
+        }
+        self
     }
 
     /// The target of a hardlink the second pass materializes, once the

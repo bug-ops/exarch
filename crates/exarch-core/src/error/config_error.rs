@@ -111,6 +111,8 @@ closed_enum! {
         StoredTargets => "stored_targets",
         /// The download-origin mark policy of an extraction.
         MarkPropagation => "mark_propagation",
+        /// The destination preflight of an extraction.
+        Preflight => "preflight",
     }
 }
 
@@ -180,6 +182,7 @@ impl ConfigSetting {
             | Self::MaxKdfWork
             | Self::CompressedMemberAllowance
             | Self::StripPrefix
+            | Self::Preflight
             | Self::Durability
             | Self::MaxBytes => self.as_str(),
         }

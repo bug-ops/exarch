@@ -615,6 +615,8 @@ mod imp {
     #[cfg(unix)]
     use crate::formats::file_identity::IdentityCheck;
     use crate::formats::file_identity::IdentityKey;
+    #[cfg(unix)]
+    use crate::formats::kept_targets;
     use crate::formats::occupant::ReplacePermit;
     use crate::security::fs_view::Occupant;
     use crate::security::permissions::CreateMode;
@@ -1032,10 +1034,20 @@ mod imp {
                     rustix::fs::RawMode::try_from(mode.as_u32() | 0o600).unwrap_or(0o600),
                 ),
             };
+            // A file its own mode seals can be copied by a later hardlink only
+            // through the handle that created it.
+            #[cfg(unix)]
+            let access = if kept_targets::lacks_owner_read(mode) {
+                OFlags::RDWR
+            } else {
+                OFlags::WRONLY
+            };
+            #[cfg(not(unix))]
+            let access = OFlags::WRONLY;
             let fd = rustix::fs::openat(
                 &self.0,
                 name.as_os_str(),
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                access | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 creation,
             )?;
             Ok((File::from(fd), PendingMode(mode)))

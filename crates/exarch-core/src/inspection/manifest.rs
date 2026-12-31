@@ -612,7 +612,11 @@ pub enum LinkTarget {
     /// The archive stores a target that was not read: a 7z target kept in
     /// compressed entry data, left alone by a listing that skips stored
     /// targets (the default), by a verification without an integrity check, or
-    /// by an integrity pass whose budget or admission limits did not reach it
+    /// by an integrity pass whose budget or admission limits did not reach it.
+    /// A listing made for an extraction
+    /// ([`ListRequest::for_extraction`](crate::ListRequest::for_extraction))
+    /// also leaves unread the target of a ZIP or 7z symlink that the selection
+    /// leaves out
     Unread,
 
     /// The archive stores a target that could not be read: a 7z reparse point

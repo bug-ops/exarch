@@ -19,6 +19,8 @@ use exarch_core::DecodeReuse;
 use exarch_core::DestinationCheck;
 use exarch_core::ErrorCode;
 use exarch_core::ExistingFiles;
+use exarch_core::Extension;
+use exarch_core::ExtensionFilter;
 use exarch_core::ExtractRequest;
 use exarch_core::ExtractionOptions;
 use exarch_core::ListOptions;
@@ -152,4 +154,54 @@ fn check_refuses_a_hardlink_to_another_spelling_of_the_written_file() {
     };
     assert_eq!(refusal.error_code(), ErrorCode::InvalidArchive, "{refusal}");
     assert!(!dest.exists());
+}
+
+/// An entry the run leaves out under another spelling is not the target: the
+/// link names nothing, in the check as in the run.
+#[test]
+fn a_left_out_entry_of_another_case_is_not_a_hardlink_target() {
+    if !case_sensitive() {
+        return;
+    }
+    let entries = [tar_file("cased", b"x"), tar_hardlink("h.txt", "CASED")];
+    let config = SecurityConfig::default()
+        .with_allow_hardlinks(true)
+        .with_allowed_extensions(
+            ExtensionFilter::only(vec![Extension::try_from("txt").unwrap()]).unwrap(),
+        );
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("a.tar");
+    std::fs::write(&archive, tar_archive(&entries)).unwrap();
+    let dest = dir.path().join("dest");
+    std::fs::create_dir(&dest).unwrap();
+
+    let checked = ListRequest::new(&config)
+        .for_extraction(&archive, DecodeReuse::default())
+        .and_then(|listed| listed.check_destination(&dest, DestinationCheck::Replaceable));
+    let extracted = ExtractRequest::new(&config).extract(&archive, &dest);
+
+    let check = checked.expect_err("the check passed a hardlink to a name nothing writes");
+    let run = match extracted.expect_err("the run made a hardlink to a name nothing writes") {
+        ArchiveError::PartialExtraction(partial) => partial.into_parts().0,
+        other => other,
+    };
+    assert_eq!(check.error_code(), ErrorCode::InvalidArchive, "{check}");
+    assert_eq!(run.error_code(), ErrorCode::InvalidArchive, "{run}");
+}
+
+/// `F/a` makes a directory of `F`, not of the file `f` the run leaves to the
+/// directory standing there.
+#[test]
+fn a_directory_of_another_case_does_not_make_a_hardlink_target_one() {
+    if !case_sensitive() {
+        return;
+    }
+    let entries = [
+        tar_file("f", b"x"),
+        tar_hardlink("h", "f"),
+        tar_file("F/a", b"y"),
+    ];
+    assert_agrees(&entries, ExistingFiles::Skip, |dest| {
+        std::fs::create_dir(dest.join("f")).unwrap();
+    });
 }

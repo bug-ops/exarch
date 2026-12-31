@@ -153,9 +153,31 @@ fn check_refuses_an_archive_symlink_that_conflicts_with_a_directory_link_made_be
         tar_symlink("s/l", "x"),
         tar_symlink("s", "d"),
     ];
-    for declared in [None, Some(ExistingFiles::Overwrite)] {
-        assert_refused(&entries, &links_allowed(), declared, |_| {});
-    }
+    assert_refused(
+        &entries,
+        &links_allowed(),
+        Some(ExistingFiles::Overwrite),
+        |_| {},
+    );
+    // With no policy declared, the run may be the one that keeps the directory
+    // and completes.
+    assert_completes(
+        &entries,
+        &links_allowed(),
+        DestinationCheck::Replaceable,
+        ExistingFiles::Skip,
+        |_| {},
+    );
+    let unpoliced = run(
+        &entries,
+        &links_allowed(),
+        DestinationCheck::Replaceable,
+        None,
+        |_| {},
+    );
+    unpoliced
+        .checked
+        .expect("the check passes what one policy completes");
 }
 
 #[test]

@@ -153,7 +153,7 @@ exarch extract --atomic --force archive.tar.gz /var/www/current
 | `--max-file-size` | 50M | Maximum single file size (supports K/M/G/T suffixes, either case) |
 | `--max-compression-ratio` | 100 | Maximum compression ratio (zip bomb protection); does not apply to solid 7z blocks, which use a fixed 1000x limit |
 | `--allowed-extensions` | — | Extract only entries whose extension is in the allowlist (repeatable; comma-separated values accepted; leading dots optional). A hardlink whose target is left out is refused as `SECURITY_VIOLATION` / `LINK_TARGET`; `list` and `verify` do not take this option |
-| `--max-path-depth` | 32 | Maximum path depth for extracted entries |
+| `--max-path-depth` | 32 | Maximum path depth of an entry, of where it lands through a symlink, and of the names and the `..` of a link target |
 | `--banned-component` | `.git`, `.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `.env` | Banned path component (repeatable; comma-separated values accepted; replaces the default ban list when provided; an exactly empty value `""` allows all) |
 | `--allow-absolute-paths` | false | Allow entries with absolute paths (stripped to relative on extraction) |
 | `--allow-symlinks` | false | Allow symlinks (within extraction directory) |

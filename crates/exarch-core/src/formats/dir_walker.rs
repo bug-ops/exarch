@@ -39,11 +39,12 @@ use crate::formats::pinned_dir::Leaf;
 use crate::formats::pinned_dir::PinnedRoot;
 use crate::formats::pinned_dir::VettedDir;
 use crate::formats::short_name;
+use crate::security::fs_view::LandingLimits;
+use crate::security::fs_view::LinkSteps;
 use crate::security::fs_view::Occupant;
 use crate::security::fs_view::ParentBlocker;
 use crate::security::fs_view::PathModel;
 use crate::security::fs_view::joined;
-use crate::security::fs_view::name_too_long;
 use crate::security::fs_view::projected_landing_within_limits;
 use crate::selection::LandingName;
 use crate::types::SafePath;
@@ -345,7 +346,7 @@ impl<'c> DirWalker<'c> {
         let (dir_ref, landing) = self.walk(root, dir, entry, missing, links)?;
         if let Some(landing) = landing {
             let tail = entry.strip_prefix(dir).unwrap_or_else(|_| Path::new(""));
-            projected_landing_within_limits(PathModel::Host, &landing, tail)?;
+            projected_landing_within_limits(self.landing_limits(), &landing, tail)?;
         }
         Ok(dir_ref)
     }
@@ -370,6 +371,7 @@ impl<'c> DirWalker<'c> {
         let mut current: Option<DirRef<'r>> = None;
         let tail = entry.strip_prefix(dir).unwrap_or_else(|_| Path::new(""));
         let mut components = dir.components();
+        let steps = LinkSteps::default();
         while let Some(component) = components.next() {
             let Some(leaf) = Leaf::from_component(component) else {
                 if matches!(component, std::path::Component::CurDir) {
@@ -384,7 +386,12 @@ impl<'c> DirWalker<'c> {
             let here = landing
                 .as_deref()
                 .unwrap_or_else(|| walked.parent().unwrap_or_else(|| Path::new("")));
-            let site = LinkSite { parent, leaf, here };
+            let site = LinkSite {
+                parent,
+                leaf,
+                here,
+                steps: &steps,
+            };
             let hop = self.step(root, &site, &walked, entry, missing, links)?;
             let redirected = hop.resolved.is_some();
             match (hop.resolved, landing.as_mut()) {
@@ -397,7 +404,7 @@ impl<'c> DirWalker<'c> {
                     // Nothing is written, so the landing has no length to fit.
                     root.vetted_parent().redirected();
                 } else {
-                    Self::ensure_fits(&hop.dir, landing, components.as_path(), tail)?;
+                    self.ensure_fits(&hop.dir, landing, components.as_path(), tail)?;
                 }
             }
             current = Some(hop.dir);
@@ -406,18 +413,20 @@ impl<'c> DirWalker<'c> {
     }
 
     /// Refuses, before anything is created below a symlink target, a landing
-    /// that no later component can bring under the host path limit.
+    /// that no later component can bring within the landing limits.
     ///
     /// The rest of the path may still cross another symlink, which resets the
     /// landing; only when it provably ends here is the projected length final.
-    fn ensure_fits(at: &VettedDir, landing: &Path, rest: &Path, tail: &Path) -> Result<()> {
+    fn ensure_fits(self, at: &VettedDir, landing: &Path, rest: &Path, tail: &Path) -> Result<()> {
         let projected = joined(landing, rest);
-        if projected_landing_within_limits(PathModel::Host, &projected, tail).is_ok()
-            || !Self::ends_here(at, rest)
-        {
-            return Ok(());
+        match projected_landing_within_limits(self.landing_limits(), &projected, tail) {
+            Err(refusal) if Self::ends_here(at, rest) => Err(refusal.into()),
+            _ => Ok(()),
         }
-        Err(ArchiveError::Io(name_too_long()))
+    }
+
+    fn landing_limits(self) -> LandingLimits {
+        LandingLimits::of(PathModel::Host, self.config)
     }
 
     /// Whether `rest` below `at` holds no symlink, file or unreadable entry, so
@@ -595,6 +604,8 @@ struct LinkSite<'a> {
     parent: &'a VettedDir,
     leaf: Leaf<'a>,
     here: &'a Path,
+    /// What the walked path has spent on link targets.
+    steps: &'a LinkSteps,
 }
 
 /// What a pre-existing symlink among the parent components turns out to be.
@@ -617,7 +628,7 @@ impl Followed {
     /// so the verdict never depends on how long the destination's own absolute
     /// path is, and the walk continues in the cursor's final handle.
     fn of(root: &PinnedRoot, site: &LinkSite<'_>) -> Self {
-        match LinkCursor::at_site(root, site.parent, site.here, site.leaf) {
+        match LinkCursor::at_site(root, site.parent, site.here, site.leaf, site.steps) {
             Ok((position, dir)) => Self::Inside {
                 position,
                 dir: Some(dir),

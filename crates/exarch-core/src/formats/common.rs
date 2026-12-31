@@ -901,9 +901,12 @@ fn open_output_slot<'a>(
     root: &'a PinnedRoot,
 ) -> Result<Option<OutputSlot<'a>>> {
     let marking = root.marking();
-    match create_file(dir, leaf, write.mode, ModeTiming::of(marking)) {
+    let mode = write.mode;
+    match create_file(dir, leaf, mode, ModeTiming::of(marking)) {
         Ok((file, pending)) => {
             root.created().note_file(&file, dir, leaf, rel);
+            #[cfg(unix)]
+            root.created().kept.keep(&file, mode);
             Ok(Some(OutputSlot {
                 file,
                 copy: write.into_copy(pending, marking),
@@ -926,6 +929,8 @@ fn open_output_slot<'a>(
             let (temp, file, copy) = write
                 .create_temp_sibling(dir, leaf, marking, &permit, TempLeaf::next)
                 .map_err(|e| replace_error(rel, &e))?;
+            #[cfg(unix)]
+            root.created().kept.keep(&file, mode);
             Ok(Some(OutputSlot {
                 file,
                 copy,

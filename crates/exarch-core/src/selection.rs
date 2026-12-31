@@ -51,8 +51,10 @@ use crate::pattern::EntryPattern;
 use crate::pattern::PatternList;
 use crate::pattern::normalized;
 use crate::security::fs_view::LinkKind;
+use crate::security::fs_view::LinkSteps;
 use crate::security::fs_view::MAX_SYMLINK_HOPS;
 use crate::security::fs_view::NameRule;
+use crate::security::fs_view::link_target_steps;
 use crate::security::hardlink::NotExtractedTarget;
 use crate::security::hardlink::hardlink_target_missing;
 use crate::security::validator::NodeKind;
@@ -84,8 +86,9 @@ struct Walked {
     /// walk has no rule.
     folded: HashedPath,
     hops: usize,
-    /// Whether a `..` climbed above the start of the walk.
-    climbed: bool,
+    /// Whether the links went further than [`LinkSteps`] allows; none is
+    /// followed from then on.
+    overlong: bool,
 }
 
 impl Walked {
@@ -95,50 +98,18 @@ impl Walked {
             path: HashedPath::empty(hasher.clone()),
             folded: HashedPath::empty(hasher.clone()),
             hops: 0,
-            climbed: false,
+            overlong: false,
         }
     }
 }
 
-/// `path` with every link `target_of` knows followed, each target taken from
-/// the directory its link lies in, as far as [`MAX_SYMLINK_HOPS`] goes.
+/// `path`, taken from where `walked` stands, with every link `target_of` knows
+/// followed, each target taken from the directory its link lies in, at most
+/// `limit` links and no further than [`LinkSteps`] allows.
 ///
-/// A `..` above the start of `path` is dropped, and an absolute target starts
-/// over at its root, so the caller judges whether the result stays inside.
-pub(crate) fn follow_links<'a>(
-    path: &'a Path,
-    mut target_of: impl FnMut(&Path) -> Option<Cow<'a, Path>>,
-) -> PathBuf {
-    follow_from(
-        Walked::default(),
-        path,
-        None,
-        MAX_SYMLINK_HOPS,
-        |prefix, _| target_of(prefix.as_path()),
-    )
-    .path
-    .into_path()
-}
-
-/// [`follow_links`] for a walk that must stay below the start of `path`; `None`
-/// when a `..` climbs above it.
-pub(crate) fn follow_links_within<'a>(
-    path: &'a Path,
-    mut target_of: impl FnMut(&Path) -> Option<Cow<'a, Path>>,
-) -> Option<PathBuf> {
-    let walked = follow_from(
-        Walked::default(),
-        path,
-        None,
-        MAX_SYMLINK_HOPS,
-        |prefix, _| target_of(prefix.as_path()),
-    );
-    (!walked.climbed).then(|| walked.path.into_path())
-}
-
-/// [`follow_links`] for `path` taken from where `walked` stands, following at
-/// most `limit` links. With a `folding` rule, `target_of` also gets the folded
-/// names of each prefix.
+/// A `..` above the start is dropped, and an absolute target starts over at its
+/// root, so the caller judges whether the result stays inside. With a
+/// `folding` rule, `target_of` also gets the folded names of each prefix.
 fn follow_from<'a>(
     mut walked: Walked,
     path: &'a Path,
@@ -152,11 +123,12 @@ fn follow_from<'a>(
             .map(|component| Cow::Borrowed(component.as_os_str()))
     };
     let mut rest: Vec<Cow<'a, OsStr>> = parts(path).collect();
+    let steps = LinkSteps::default();
     while let Some(part) = rest.pop() {
         match Path::new(&*part).components().next() {
             None | Some(Component::CurDir) => {}
             Some(Component::ParentDir) => {
-                walked.climbed |= !walked.path.pop();
+                walked.path.pop();
                 walked.folded.pop();
             }
             Some(_) => {
@@ -165,8 +137,13 @@ fn follow_from<'a>(
                     walked.folded.push(&names.name_key(&part));
                 }
                 if walked.hops < limit
+                    && !walked.overlong
                     && let Some(target) = target_of(&mut walked.path, &mut walked.folded)
                 {
+                    if !steps.charge(link_target_steps(&target)) {
+                        walked.overlong = true;
+                        continue;
+                    }
                     walked.hops = walked.hops.saturating_add(1);
                     walked.path.pop();
                     walked.folded.pop();
@@ -220,13 +197,14 @@ fn followed_place<'a>(
         *bytes = bytes.saturating_sub(target.as_os_str().len());
         (*bytes > 0).then_some(Cow::Borrowed(target))
     });
+    let overlong = walked.overlong;
     let place = if folding.is_some() {
         walked.folded
     } else {
         walked.path
     }
     .into_path();
-    (*bytes > 0 && (1..=MAX_SYMLINK_HOPS).contains(&walked.hops)).then_some(place)
+    (*bytes > 0 && !overlong && (1..=MAX_SYMLINK_HOPS).contains(&walked.hops)).then_some(place)
 }
 
 /// The entries the run left out. Only membership is ever asked, so they are
@@ -1145,8 +1123,11 @@ pub(crate) fn ambiguous_target(link: &Path, target: &Path) -> ArchiveError {
 
 /// The symlinks standing where a run writes, which its claims do not all hold.
 pub(crate) enum DiskLinks<'a> {
-    /// The run has no destination.
-    Unknown,
+    /// The run has no destination, only the entries it has landed.
+    Unknown {
+        /// Whether anything stands at a path relative to the destination.
+        stands: &'a dyn Fn(&Path) -> bool,
+    },
     /// The run writes into a destination.
     Standing {
         /// Where a path relative to the destination leads on disk; `None` when
@@ -1245,6 +1226,10 @@ pub(crate) struct LandingClaims {
     linked: RefCell<BTreeSet<PathBuf>>,
     /// The rule names are folded by.
     names: NameRule,
+    /// The rule of a target the run did not write as spelled, for the folded
+    /// index and the entries left out, where it is not `names`; with the
+    /// symlinks claimed under it.
+    target_names: Option<(NameRule, RefCell<Symlinks>)>,
     folded: OnceCell<RefCell<BTreeMap<PathBuf, Folded>>>,
 }
 
@@ -1271,6 +1256,7 @@ impl LandingClaims {
             hasher,
             linked: RefCell::default(),
             names: NameRule::Host,
+            target_names: None,
             folded: OnceCell::new(),
         }
     }
@@ -1280,6 +1266,29 @@ impl LandingClaims {
     pub(crate) fn folding_as(mut self, names: NameRule) -> Self {
         self.names = names;
         self
+    }
+
+    /// Judges a target the run did not write as spelled as `names` says: what
+    /// else it names, and which left-out entry it is. Symlinks are followed
+    /// and links told from their own target as before. Set before any claim.
+    #[must_use]
+    pub(crate) fn judging_targets_as(mut self, names: NameRule) -> Self {
+        if names != self.names {
+            let symlinks = Symlinks::new(self.hasher.clone());
+            self.target_names = Some((names, RefCell::new(symlinks)));
+        }
+        self
+    }
+
+    fn target_view(&self) -> (NameRule, &RefCell<Symlinks>) {
+        match &self.target_names {
+            Some((names, symlinks)) => (*names, symlinks),
+            None => (self.names, &self.symlinks),
+        }
+    }
+
+    fn target_key(&self, landing: &Path) -> PathBuf {
+        folded_path(self.target_view().0, landing)
     }
 
     /// Records that a link entry is admitted for `landing`.
@@ -1316,7 +1325,7 @@ impl LandingClaims {
     /// The folded index, built from the claims on first use; `None` where
     /// folding changes no name.
     fn folded(&self) -> Option<&RefCell<BTreeMap<PathBuf, Folded>>> {
-        self.names.folds_names().then(|| {
+        self.target_view().0.folds_names().then(|| {
             self.folded.get_or_init(|| {
                 let mut index = BTreeMap::new();
                 for (path, landed) in self.landed.borrow().iter() {
@@ -1325,10 +1334,10 @@ impl LandingClaims {
                         Landed::Written => Folded::Written(path.clone()),
                         Landed::Directory => Folded::Directory,
                     };
-                    hold(&mut index, self.folded_key(path), held);
+                    hold(&mut index, self.target_key(path), held);
                 }
                 for path in self.linked.borrow().iter() {
-                    hold(&mut index, self.folded_key(path), Folded::Link);
+                    hold(&mut index, self.target_key(path), Folded::Link);
                 }
                 RefCell::new(index)
             })
@@ -1342,7 +1351,7 @@ impl LandingClaims {
             return true;
         }
         self.folded().is_some_and(|index| {
-            let key = self.folded_key(landing);
+            let key = self.target_key(landing);
             let index = index.borrow();
             let after = (Bound::Excluded(key.as_path()), Bound::Unbounded);
             index.get(&key) == Some(&Folded::Directory)
@@ -1359,7 +1368,8 @@ impl LandingClaims {
         if !self.hardlinks.is_allowed() {
             return;
         }
-        self.left_out.borrow_mut().note(self.names, landing, why);
+        let (names, _) = self.target_view();
+        self.left_out.borrow_mut().note(names, landing, why);
     }
 
     /// The refusal of the hardlink `link` whose target `target` is absent: the
@@ -1372,10 +1382,11 @@ impl LandingClaims {
         resolved: Option<&Path>,
     ) -> ArchiveError {
         let candidates = [Some(target), resolved];
+        let (names, symlinks) = self.target_view();
         let why = self
             .left_out
             .borrow_mut()
-            .why(self.names, &self.symlinks.borrow(), candidates);
+            .why(names, &symlinks.borrow(), candidates);
         match why {
             Some(LeftOut::Allowlist) => Violation::HardlinkTargetExtensionSkipped {
                 link: crate::path_text(link).into(),
@@ -1423,18 +1434,28 @@ impl LandingClaims {
         a == b || (self.names.folds_names() && self.folded_key(a) == self.folded_key(b))
     }
 
-    /// Whether a destination that folds names would open a file or directory
-    /// entry at `landing` under any spelling: one landed there, and no symlink
-    /// that could stand in its place.
-    fn holds_content(&self, landing: &Path) -> bool {
-        let key = self.folded_key(landing);
-        self.symlinks.borrow().by_landing.get(&key).is_none()
-            && self.folded().is_some_and(|index| {
-                matches!(
-                    index.borrow().get(&key),
-                    Some(Folded::Claimed | Folded::Written(_) | Folded::Directory)
-                )
-            })
+    /// Whether a symlink entry claims `landing` under any spelling, so that
+    /// another spelling of it may name something else than the content there.
+    fn symlink_claims(&self, landing: &Path) -> bool {
+        let symlinks = self.symlinks.borrow();
+        !symlinks.names.is_empty() && symlinks.by_landing.get(&self.folded_key(landing)).is_some()
+    }
+
+    /// [`sits_on_target`] through the symlinks the entries name, for a pending
+    /// link, whose two paths differ: with no symlink claimed, plain names lead
+    /// nowhere else, so there is nothing to follow.
+    fn sits_on_target_through_entries(&self, landing: &Path, target: &Path) -> bool {
+        let followable = !self.symlinks.borrow().names.is_empty()
+            || !target
+                .components()
+                .all(|component| matches!(component, Component::Normal(_)));
+        followable
+            && sits_on_target(
+                landing,
+                target,
+                |path| Some(self.followed(path)),
+                |a, b| a == b,
+            )
     }
 
     /// Counts the pending hardlinks that do not sit on their own target,
@@ -1442,43 +1463,68 @@ impl LandingClaims {
     /// `asked` is the target about to be judged.
     fn count_pending_links(&self, asked: &Path, disk: &DiskLinks<'_>) {
         let mut colliding = self.pending_links.take();
-        let follow = |path: &Path| Some(self.followed(path));
         // All judged before any is counted, so their order does not matter.
         match disk {
-            DiskLinks::Unknown => colliding.retain(|(landing, target)| {
-                let as_spelled = sits_on_target(landing, target, follow, |a, b| a == b);
-                let as_folded = self.spelled_alike(landing, target) && self.holds_content(landing);
-                !(as_spelled || as_folded)
-            }),
+            // A variant of a landing no symlink claims opens whatever stands
+            // there, as `same_file` finds on a volume.
+            DiskLinks::Unknown { stands } => {
+                colliding.retain(|(landing, target)| {
+                    !self.sits_on_target_through_entries(landing, target)
+                });
+                self.judge_case_variants(
+                    &mut colliding,
+                    asked,
+                    |landing| !self.symlink_claims(landing),
+                    |_| stands(asked),
+                );
+            }
             DiskLinks::Standing {
                 follow: standing,
                 same_file,
             } => {
                 colliding.retain(|(landing, target)| {
-                    !sits_on_target(landing, target, follow, |a, b| a == b)
+                    !self.sits_on_target_through_entries(landing, target)
                 });
-                let mut variants = self.case_variants.borrow_mut();
-                colliding.retain(|(landing, target)| {
-                    let variant = self.spelled_alike(landing, target);
-                    if variant {
-                        variants
-                            .entry(landing.clone())
-                            .or_default()
-                            .push(target.clone());
-                    }
-                    !variant
-                });
+                self.judge_case_variants(
+                    &mut colliding,
+                    asked,
+                    |_| true,
+                    |target| same_file(asked, target),
+                );
                 self.drop_standing_self_links(&mut colliding, standing);
-                // Each link is asked once, and only about its own landing.
-                for target in variants.remove(asked).unwrap_or_default() {
-                    if !same_file(asked, &target) {
-                        colliding.push((asked.to_path_buf(), target));
-                    }
-                }
             }
         }
         for (landing, _) in colliding {
             self.count(&landing, Claimant::Content);
+        }
+    }
+
+    /// Takes the `pending` links over another spelling of their own landing
+    /// that `waits` for it to be asked, and returns to `pending` those over
+    /// `asked` that are not its `own`. Each link is asked once, and only about
+    /// its own landing.
+    fn judge_case_variants(
+        &self,
+        pending: &mut Vec<(PathBuf, PathBuf)>,
+        asked: &Path,
+        waits: impl Fn(&Path) -> bool,
+        own: impl Fn(&Path) -> bool,
+    ) {
+        let mut variants = self.case_variants.borrow_mut();
+        pending.retain(|(landing, target)| {
+            let variant = self.spelled_alike(landing, target) && waits(landing);
+            if variant {
+                variants
+                    .entry(landing.clone())
+                    .or_default()
+                    .push(target.clone());
+            }
+            !variant
+        });
+        for target in variants.remove(asked).unwrap_or_default() {
+            if !own(&target) {
+                pending.push((asked.to_path_buf(), target));
+            }
         }
     }
 
@@ -1557,6 +1603,9 @@ impl LandingClaims {
             self.symlinks
                 .borrow_mut()
                 .claim(self.names, landing, target);
+            if let Some((names, symlinks)) = &self.target_names {
+                symlinks.borrow_mut().claim(*names, landing, target);
+            }
         }
         self.count(landing, Claimant::Symlink(target));
     }
@@ -1605,7 +1654,7 @@ impl LandingClaims {
         if let Some(index) = self.folded.get() {
             hold(
                 &mut index.borrow_mut(),
-                self.folded_key(landing),
+                self.target_key(landing),
                 Folded::Written(landing.to_path_buf()),
             );
         }
@@ -1646,7 +1695,7 @@ impl LandingClaims {
         }
         let variant = self
             .folded()
-            .and_then(|index| index.borrow().get(&self.folded_key(landing)).cloned());
+            .and_then(|index| index.borrow().get(&self.target_key(landing)).cloned());
         if let Some(Folded::Written(spelling)) = &variant
             && same_file(spelling)
         {
@@ -2172,7 +2221,10 @@ mod tests {
             follow: &through_s,
             same_file: &apart,
         };
-        for (disk, collides) in [(DiskLinks::Unknown, true), (standing, false)] {
+        for (disk, collides) in [
+            (DiskLinks::Unknown { stands: &|_| false }, true),
+            (standing, false),
+        ] {
             let claims = LandingClaims::new(Admit::Allow, &selection);
             claims.claim(Path::new("x"));
             claims.claim_hardlink(Path::new("x"), Some(Path::new("s/x")));
@@ -2247,7 +2299,10 @@ mod tests {
             );
         }
 
-        for model in [PathModel::Portable, PathModel::Host] {
+        for (model, stands) in [PathModel::Portable, PathModel::Host]
+            .into_iter()
+            .flat_map(|model| [(model, true), (model, false)])
+        {
             let claims = LandingClaims {
                 names: model.into(),
                 ..LandingClaims::new(Admit::Allow, &selection)
@@ -2255,10 +2310,19 @@ mod tests {
             claims.claim(Path::new("x"));
             claims.claim_hardlink(Path::new("x"), Some(Path::new("X")));
 
-            let judged =
-                claims.require_unambiguous(Path::new("h"), Path::new("x"), &DiskLinks::Unknown);
+            let judged = claims.require_unambiguous(
+                Path::new("h"),
+                Path::new("x"),
+                &DiskLinks::Unknown {
+                    stands: &|_| stands,
+                },
+            );
 
-            assert_eq!(judged.is_ok(), model.folds_names(), "{model:?}");
+            assert_eq!(
+                judged.is_ok(),
+                stands && model.folds_names(),
+                "{model:?} {stands}"
+            );
         }
     }
 

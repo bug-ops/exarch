@@ -4,7 +4,9 @@ Context for explaining refusals. A rejection for any reason here is the pipeline
 
 ## Defaults
 
-50 MiB per file, 500 MiB total, 100x compression ratio, 10,000 files, path depth 32. Symlinks, hardlinks, and absolute paths are rejected unless allowed. The world-write bit is removed from extracted files unless allowed. setuid/setgid/sticky are always stripped on Unix, regardless of `--preserve-permissions`.
+50 MiB per file, 500 MiB total, 100x compression ratio, 10,000 files, path depth 32. The path depth bounds an entry's path, where an entry lands when its parents run through a symlink, and, counted separately, the names and the `..` of a link target; where a symlink points is not limited. Symlinks, hardlinks, and absolute paths are rejected unless allowed. The world-write bit is removed from extracted files unless allowed. setuid/setgid/sticky are always stripped on Unix, regardless of `--preserve-permissions`.
+
+A hardlink is extracted as a copy of its target. On Unix a target whose mode denies the owner read can be copied only while the run holds it open: with hardlinks allowed it keeps the first 64 such files, and a hardlink to a later one fails with `Permission denied` after entries were written.
 
 ## Paths (all formats, ZIP included)
 

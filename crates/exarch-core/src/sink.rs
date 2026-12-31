@@ -59,6 +59,7 @@ use crate::security::admitted::ValidatedHardlink;
 use crate::security::fs_view::CollisionRecording;
 use crate::security::fs_view::Containment;
 use crate::security::fs_view::FsView as _;
+use crate::security::fs_view::LandingLimits;
 use crate::security::fs_view::LinkKind;
 use crate::security::fs_view::ModelRoot as _;
 use crate::security::fs_view::Node;
@@ -68,7 +69,6 @@ use crate::security::fs_view::PathModel;
 use crate::security::fs_view::PlaceError;
 use crate::security::fs_view::VirtualRoot;
 use crate::security::fs_view::VirtualTree;
-use crate::security::fs_view::name_too_long;
 use crate::security::hardlink::HardlinkPlan;
 use crate::security::hardlink::hardlink_target_missing;
 use crate::security::permissions::CreateMode;
@@ -633,7 +633,7 @@ impl<'a, S: EntrySink> SinkTarget<'a, S> {
         let model = sink.path_model();
         let tree = VirtualTree::new(
             &root,
-            model,
+            LandingLimits::of(model, config),
             NodeBudget::from_config(config),
             CollisionRecording::Discard,
         )
@@ -784,7 +784,7 @@ pub(crate) fn place_error(error: PlaceError) -> ArchiveError {
     match error {
         PlaceError::Conflict(conflict) => conflict.into_archive_error(),
         PlaceError::Budget(exceeded) => exceeded.into(),
-        PlaceError::LandingTooLong => ArchiveError::Io(name_too_long()),
+        PlaceError::Landing(refusal) => refusal.into(),
     }
 }
 

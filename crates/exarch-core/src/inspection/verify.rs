@@ -52,6 +52,7 @@ use crate::security::fs_view::CollisionKind;
 use crate::security::fs_view::CollisionRecording;
 use crate::security::fs_view::Conflict;
 use crate::security::fs_view::FsView;
+use crate::security::fs_view::LandingLimits;
 use crate::security::fs_view::ModelRoot as _;
 use crate::security::fs_view::NameCollision;
 use crate::security::fs_view::Node;
@@ -119,7 +120,7 @@ pub(crate) fn verify_manifest_with_structure(
     verify_with_tree(manifest, config, structure, integrity, |root| {
         VirtualTree::new(
             root,
-            PathModel::Host,
+            LandingLimits::of(PathModel::Host, config),
             NodeBudget::from_config(config),
             CollisionRecording::Record,
         )
@@ -838,10 +839,9 @@ fn place_error_issue(
         PlaceError::Budget(exceeded) => {
             VerificationIssue::from_error(&exceeded.into(), Some(entry.path.clone()))
         }
-        PlaceError::LandingTooLong => VerificationIssue::from_error(
-            &ArchiveError::Io(name_too_long()),
-            Some(entry.path.clone()),
-        ),
+        PlaceError::Landing(refusal) => {
+            VerificationIssue::from_error(&refusal.into(), Some(entry.path.clone()))
+        }
     }
 }
 
@@ -1515,7 +1515,7 @@ mod tests {
             |root| {
                 VirtualTree::new(
                     root,
-                    PathModel::Host,
+                    LandingLimits::of(PathModel::Host, &config),
                     NodeBudget::from_config(&config),
                     CollisionRecording::Record,
                 )

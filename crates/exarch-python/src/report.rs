@@ -1897,6 +1897,11 @@ mod tests {
                 exarch_core::Staging::as_str,
             ),
             literal_line(
+                "_DestinationPreflight",
+                exarch_core::DestinationPreflight::ALL,
+                exarch_core::DestinationPreflight::as_str,
+            ),
+            literal_line(
                 "_MarkPropagation",
                 exarch_core::MarkPropagation::ALL,
                 exarch_core::MarkPropagation::as_str,
